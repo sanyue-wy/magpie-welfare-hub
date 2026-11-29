@@ -41,7 +41,7 @@ $bun = Join-Path $bun 'magpie-bun.exe'
 ```
 
 测试只访问本机随机端口 Mock 上游与 Mock 远端，**不访问任何真实公益站**。
-DPAPI 加解密使用真实 PowerShell 跑往返。当前结果：**62 pass / 0 fail**。
+DPAPI 加解密使用真实 PowerShell 跑往返。当前结果：**63 pass / 0 fail**。
 
 ### 构建发布入口
 
@@ -141,7 +141,10 @@ Key”，不会曲解为普通失败。
 ## 安全
 
 - Service 只监听 `127.0.0.1`，校验 `Host ∈ {127.0.0.1, localhost, ::1}`；
-  `Origin` 只接受同源、`null` 或不带。
+  `Origin` 接受同源、本机回环代理 origin（`magpie web`）或 `null`，其他拒绝。
+  页面与 API 全部使用相对路径，因此在 `magpie web` 的
+  `/_magpie/plugin/<id>/_magpie/service/` 代理前缀下仍能正确加载；API 路由对
+  允许的 origin 返回 CORS 预检头，HTML 壳不返回 CORS。
 - 页面壳不下发长期 bearer：`/` 只注入 60 秒一次性 nonce，页面 JS 用它调用
   `POST /api/session` 换 24 小时会话令牌（仅存内存）；长期 master token 只用于
   测试/自动化，且不再支持 `?token=` 查询参数。页面与 API 均不使用 Cookie，
@@ -177,7 +180,7 @@ contracts/      api.md（Magpie 插件契约）与 remote.md（远端契约）
 src/shared/     时间、HTTP、脱敏、DPAPI、锁、设置、路径
 src/service/    Magpie 入口、HTTP Service、台账、签到、余额、测活、Magpie CLI、远端
 src/cli/        独立补签入口
-page/           index.html 启动页 + app.html/app.js/app.css 双模式页面
+page/           index.html + boot.js 启动页，app.html/app.js/app.css 双模式页面
 scripts/        build.ts、run-checkin.ps1、register-checkin-task.ps1
 tests/          bun test（Mock 上游/远端 + 真实 DPAPI）
 docs/REPORT.md  阶段报告、验收对照、独立进程评估、已知限制

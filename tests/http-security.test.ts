@@ -84,9 +84,11 @@ describe("HTTP auth and headers", () => {
     expect(r.json.ok).toBe(true);
   });
 
-  test("Origin: null is accepted, a foreign Origin is rejected", async () => {
+  test("Origin: null and local proxy origins are accepted; a foreign Origin is rejected", async () => {
     const ok = await api(t.app, "/api/sites", { origin: "null" });
     expect(ok.status).toBe(200);
+    const proxy = await api(t.app, "/api/sites", { origin: "http://127.0.0.1:45200" });
+    expect(proxy.status).toBe(200);
     const bad = await api(t.app, "/api/sites", { origin: "https://evil.example" });
     expect(bad.status).toBe(403);
     expect(bad.json.error.code).toBe("origin_not_allowed");
@@ -104,6 +106,25 @@ describe("HTTP auth and headers", () => {
       },
     });
     expect(res.status).toBe(201);
+  });
+
+  test("CORS preflight works for API, but the HTML shell never gets CORS", async () => {
+    const pre = await fetch(`${base(t.app)}/api/session`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "null",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type",
+      },
+    });
+    expect(pre.status).toBe(204);
+    expect(pre.headers.get("access-control-allow-origin")).toBe("null");
+    expect(pre.headers.get("access-control-allow-methods") || "").toContain("POST");
+    expect((pre.headers.get("access-control-allow-headers") || "").toLowerCase()).toContain("content-type");
+
+    const page = await fetch(`${base(t.app)}/`, { headers: { Origin: "null" } });
+    expect(page.status).toBe(200);
+    expect(page.headers.get("access-control-allow-origin")).toBeNull();
   });
 
   test("Host header must be loopback", async () => {
@@ -162,8 +183,8 @@ describe("page shell", () => {
     expect(html).toContain('name="welfare-nonce"');
     expect(html).not.toContain("__PLUGIN_NONCE__");
     expect(/name="welfare-nonce" content="[^"]{20,}"/.test(html)).toBe(true);
-    expect(html).toContain('rel="stylesheet" href="/assets/app.css"');
-    expect(html).toContain('<script src="/assets/app.js" defer></script>');
+    expect(html).toContain('rel="stylesheet" href="assets/app.css"');
+    expect(html).toContain('<script src="assets/app.js" defer></script>');
   });
 
   test("CSS carries both light and dark theme palettes and no external CDN", async () => {
@@ -177,7 +198,9 @@ describe("page shell", () => {
 
   test("JS exchanges the nonce for a session token, omits credentials, uses noopener noreferrer", async () => {
     const js = await (await fetch(`${base(t.app)}/assets/app.js`)).text();
-    expect(js).toContain("/api/session");
+    expect(js).toContain('new URL("./", location.href)');
+    expect(js).toContain('apiUrl("api/session")');
+    expect(js).not.toContain("new URL(path, location.origin)");
     expect(js).toContain("welfare-nonce");
     expect(js).not.toContain("welfare-token");
     expect(js).not.toContain("searchParams.get(\"token\")");
@@ -188,13 +211,19 @@ describe("page shell", () => {
     expect(js).not.toContain("https://cdn");
   });
 
-  test("launcher page follows the Magpie theme signal", async () => {
+  test("launcher uses Magpie's bridge and an external boot script (no inline JS)", async () => {
     const { readFile } = await import("node:fs/promises");
     const { join } = await import("node:path");
-    const launcher = await readFile(join(import.meta.dir, "..", "page", "index.html"), "utf8");
-    expect(launcher).toContain("window.magpie?.ready");
-    expect(launcher).toContain('searchParams.set("theme"');
-    expect(launcher).toContain('searchParams.set("uiOrigin"');
-    expect(launcher).toContain("window.magpie?.service");
+    const pageDir = join(import.meta.dir, "..", "page");
+    const launcher = await readFile(join(pageDir, "index.html"), "utf8");
+    const boot = await readFile(join(pageDir, "boot.js"), "utf8");
+    expect(launcher).toContain('<script src="_magpie/bridge.js"></script>');
+    expect(launcher).toContain('<script src="boot.js"></script>');
+    expect(launcher).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
+    expect(boot).toContain("window.magpie?.ready");
+    expect(boot).toContain('searchParams.set("theme"');
+    expect(boot).toContain('searchParams.set("uiOrigin"');
+    expect(boot).toContain("window.magpie?.service");
+    expect(boot).toContain("location.replace(url.href)");
   });
 });

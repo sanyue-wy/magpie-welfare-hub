@@ -14,7 +14,7 @@ import { redact } from "../shared/redact.ts";
 import { Vault, aclAlreadyHardened, hardenDataDir, markAclDone } from "../shared/vault.ts";
 import { readSettings, saveSettings } from "../shared/settings.ts";
 import { dayKey } from "../shared/time.ts";
-import { isPlainObject, parseHttpUrl } from "../shared/validate.ts";
+import { isLoopbackHost, isPlainObject, parseHttpUrl } from "../shared/validate.ts";
 import { ApiError, SiteStore } from "./store.ts";
 import {
   type CheckinContext,
@@ -280,6 +280,14 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
 
     if (!path.startsWith("/api/")) {
       return jsonError(404, "not_found", "Not found", undefined, headers);
+    }
+
+    // magpie web frames are opaque (Origin: null), so preflighted JSON/custom
+    // header requests need CORS on the API routes only. Never add CORS to the
+    // HTML shell: that would let a sandboxed page read the nonce.
+    Object.assign(headers, corsHeaders(request.headers.get("origin")));
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers });
     }
 
     if (path === "/api/health" && request.method === "GET") {
@@ -598,6 +606,17 @@ function baseHeaders(): Record<string, string> {
   };
 }
 
+function corsHeaders(origin: string | null): Record<string, string> {
+  if (!origin) return {};
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-Plugin-Token",
+    "Access-Control-Max-Age": "600",
+    Vary: "Origin",
+  };
+}
+
 function jsonResponse(data: unknown, headers: Record<string, string>, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -625,8 +644,13 @@ function originAllowed(origin: string | null, request: Request): boolean {
   if (!origin || origin === "null") return true;
   try {
     const o = new URL(origin);
+    if (o.protocol !== "http:" && o.protocol !== "https:") return false;
     const reqUrl = new URL(request.url);
-    return o.origin === reqUrl.origin;
+    if (o.origin === reqUrl.origin) return true;
+    // magpie web proxies the service from its own loopback origin
+    // (e.g. http://127.0.0.1:45200). Any loopback origin is a local UI; remote
+    // origins still fail. Host validation separately blocks DNS rebinding.
+    return isLoopbackHost(o.hostname);
   } catch {
     return false;
   }

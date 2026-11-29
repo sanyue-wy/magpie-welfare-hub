@@ -103,12 +103,16 @@ location.replace(url.href);
 
 ### 页面分层
 
-- `page/index.html` 是 Magpie 加载的**启动页**（`magpie.page.file`），只做主题/
-  端口解析与 `location.replace(serviceUrl)`；它从 `window.magpie.service` 或
-  `http://127.0.0.1:<port>/` 取目标，并附 `theme`、`lang`、`uiOrigin`。
+- `page/index.html` 是 Magpie 加载的**启动页**（`magpie.page.file`），先加载
+  `_magpie/bridge.js`，再由外部 `page/boot.js` 做主题/端口解析与
+  `location.replace(serviceUrl)`。**不得使用内联脚本**：Magpie 的 CSP 会拦截，
+  页面会一直停在“正在连接…”。
 - Service 在 `/` 与 `/index.html` 返回 `page/app.html`，把
   `__PLUGIN_NONCE__` 替换成一次性页面 nonce（60 秒有效，用后即焚）；
   `/assets/app.js`、`/assets/app.css` 由 Service 从 `page/` 读取。
+- `page/app.html` 的 CSS/JS 与页面内的 API 调用全部使用**相对路径**。`magpie web`
+  会把 Service 代理到 `/_magpie/plugin/<id>/_magpie/service/`，根路径
+  `/assets`、`/api` 会绕过代理；相对路径在桌面根路径与 web 代理前缀下都成立。
 - 页面 JS 读取 nonce 后调用 `POST /api/session` 换取 24 小时会话令牌，只存在
   内存中；长期 master token 绝不写入 HTML。这样未鉴权的页面壳不会泄露 bearer。
 - `main` 指向 `dist/plugin.js`（由 `bun run build` 生成）；开发时也可直接用
@@ -134,10 +138,15 @@ location.replace(url.href);
 - `/api/session` 不需要令牌，但要求 nonce 未过期且未被使用；失败返回
   `401 invalid_nonce`。它只回 session token，不回 master token。
 - `/api/health` 不需要令牌，仅返回 `{ok, app, version, protocol}`。
-- `Origin` 校验：缺省、`null`、或与自身 origin 相同
-  （`http://127.0.0.1:<port>` / `http://localhost:<port>`）放行；其他 `403
-  origin_not_allowed`。这样既支持 Magpie 沙箱的 `Origin: null`，也支持桌面端
-  同源 POST。
+- `Origin` 校验：缺省、`null`、与自身 origin 相同，或任意本机回环 origin
+  （`magpie web` 代理，如 `http://127.0.0.1:45200`）放行；其他 `403
+  origin_not_allowed`。Host 校验仍只允许回环，因此不会因放宽 Origin 而接受
+  公网来源。
+- `magpie web` 的 iframe 是 opaque origin（`Origin: null`），带
+  `X-Plugin-Token` 和 JSON 的请求会触发 CORS 预检。`/api/*` 对所有允许的
+  origin 返回 `Access-Control-Allow-Origin`、方法、`Content-Type`、
+  `X-Plugin-Token` 与 `OPTIONS 204`；**HTML 壳与静态资源不返回 CORS**，避免
+  沙箱页面读取 nonce。
 
 ### 响应头
 

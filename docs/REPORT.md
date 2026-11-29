@@ -95,14 +95,15 @@ src/service/
   remote.ts                      SSH 隧道 + /api/channels/sync + DELETE 409
   env.ts                         Bun 动态探测
 src/cli/checkin.ts               独立补签入口（--dry-run 可选）
-page/index.html                  启动页（复盘 fingerprint boot.js）
-page/app.html                    双模式应用壳（token meta 由 Service 注入）
+page/index.html                  启动页（加载 _magpie/bridge.js + boot.js，无内联脚本）
+page/boot.js                     启动页逻辑（主题/端口/service 跳转）
+page/app.html                    双模式应用壳（nonce meta 由 Service 注入）
 page/app.css                     浅青白 / 青曜深色双主题
 page/app.js                      全部交互，无外链、无 innerHTML
 scripts/build.ts                 Bun.build → dist/plugin.js
 scripts/run-checkin.ps1          UTF-8 BOM；运行时动态找 bun
 scripts/register-checkin-task.ps1 注册/卸载每日计划任务
-tests/                           9 个测试文件，62 项
+tests/                           9 个测试文件，63 项
 dist/plugin.js                   已构建的 Magpie 入口
 ```
 
@@ -117,10 +118,10 @@ dist/plugin.js                   已构建的 Magpie 入口
 真实输出：
 
 ```
- 62 pass
+ 63 pass
  0 fail
- 282 expect() calls
-Ran 62 tests across 9 files. [55.80s]
+ 295 expect() calls
+Ran 63 tests across 9 files. [55.32s]
 ```
 
 | 提示词验收项 | 覆盖位置 |
@@ -140,7 +141,9 @@ Ran 62 tests across 9 files. [55.80s]
 | 模板导入：伪条目展开、codex-relay→codexrelay、不覆盖 | `tests/sync-magpie.test.ts` |
 | 本地 Magpie 桩添删、只碰台账 id | `tests/sync-magpie.test.ts` |
 | 远端契约同步、剔除 409、非 https/私网拒绝 | `tests/remote.test.ts` |
-| 无 Cookie、`Origin: null` 可读写、缺 token 401 | `tests/http-security.test.ts` |
+| 无 Cookie、`Origin: null`/本机代理可读写、缺 token 401 | `tests/http-security.test.ts` |
+| API CORS 预检可用，HTML 壳不返回 CORS | `tests/http-security.test.ts` |
+| 启动页走 `_magpie/bridge.js` + 外部脚本，无内联 JS | `tests/http-security.test.ts` |
 | 页面壳只下发一次性 nonce；nonce 换会话令牌、单次使用、master 不落 HTML | `tests/http-security.test.ts` |
 | 站点 origin/baseUrl 强制 https（本机回环除外） | `tests/unit.test.ts`、`tests/remote.test.ts` |
 | 响应含 `Referrer-Policy: no-referrer`、CSP 放行 `'self'` | `tests/http-security.test.ts` |
@@ -178,8 +181,12 @@ Bun 进程里 `Bun.serve`，所有 I/O 异步、带超时，请求与定时任�
 - `magpie plugin add "C:\Users\wy\Desktop\scripts\mgpie-TokenHub"` 成功，
   `magpie plugin list` 显示该目录为 `Welfare Hub` 页面插件；
 - Magpie host 自动拉起 Service，监听 `127.0.0.1:4391`；
+- 启动页改为官方结构：加载 `_magpie/bridge.js` + 外部 `page/boot.js`，不再使用
+  内联脚本（Magpie CSP 会拦截内联脚本，导致卡在“正在连接…”）；
+- 页面与 API 使用相对路径，API 路由对允许的 loopback/`null` origin 返回 CORS
+  预检头，适配 `magpie web` 的 `/_magpie/plugin/<id>/_magpie/service/` 代理；
 - 实测 `GET /`、`/assets/app.css`、`/assets/app.js`、`/api/health` 均为 200；
-  页面通过 nonce → `/api/session` 握手后显示“已连接”，UTC+8 日期正确；
+  桌面与 `magpie web` 均显示“已连接”，UTC+8 日期正确；
 - 浅色/深色主题切换均正常，浏览器控制台无错误；
 - 已注册计划任务 `MagpieWelfareHubCheckin`（每天 08:05），手动触发一次
   `LastTaskResult=0`，日志显示“自动补签完成：检查 0，成功 0，失败 0”。

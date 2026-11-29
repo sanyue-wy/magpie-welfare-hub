@@ -50,9 +50,17 @@
     toastTimer = setTimeout(() => box.classList.remove("show"), bad ? 6500 : 3800);
   }
 
+  // Under magpie web the page is served through a path-prefixed proxy such as
+  // /_magpie/plugin/<id>/_magpie/service/. Resolve every API/asset URL relative
+  // to this directory so it stays on the proxy in web mode and at / in desktop.
+  const APP_BASE = new URL("./", location.href);
+  function apiUrl(path) {
+    return new URL(String(path).replace(/^\/+/, ""), APP_BASE);
+  }
+
   async function openSession() {
     if (!PAGE_NONCE) throw new Error("页面 nonce 缺失，请刷新");
-    const res = await fetch("/api/session", {
+    const res = await fetch(apiUrl("api/session"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ nonce: PAGE_NONCE }),
@@ -68,7 +76,7 @@
   }
 
   async function api(path, opts = {}) {
-    const url = new URL(path, location.origin);
+    const url = apiUrl(path);
     if (opts.query) for (const [k, v] of Object.entries(opts.query)) if (v !== undefined) url.searchParams.set(k, v);
     const headers = { "X-Plugin-Token": API_TOKEN };
     let body;

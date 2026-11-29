@@ -2188,6 +2188,10 @@ async function createApp(opts = {}) {
     if (!path.startsWith("/api/")) {
       return jsonError(404, "not_found", "Not found", undefined, headers);
     }
+    Object.assign(headers, corsHeaders(request.headers.get("origin")));
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers });
+    }
     if (path === "/api/health" && request.method === "GET") {
       return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "0.1.0", protocol: 1 }, headers);
     }
@@ -2466,6 +2470,17 @@ function baseHeaders() {
     "Cache-Control": "no-store"
   };
 }
+function corsHeaders(origin) {
+  if (!origin)
+    return {};
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-Plugin-Token",
+    "Access-Control-Max-Age": "600",
+    Vary: "Origin"
+  };
+}
 function jsonResponse(data, headers, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -2486,8 +2501,12 @@ function originAllowed(origin, request) {
     return true;
   try {
     const o = new URL(origin);
+    if (o.protocol !== "http:" && o.protocol !== "https:")
+      return false;
     const reqUrl = new URL(request.url);
-    return o.origin === reqUrl.origin;
+    if (o.origin === reqUrl.origin)
+      return true;
+    return isLoopbackHost(o.hostname);
   } catch {
     return false;
   }
