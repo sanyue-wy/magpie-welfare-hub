@@ -41,7 +41,7 @@ $bun = Join-Path $bun 'magpie-bun.exe'
 ```
 
 测试只访问本机随机端口 Mock 上游与 Mock 远端，**不访问任何真实公益站**。
-DPAPI 加解密使用真实 PowerShell 跑往返。当前结果：**59 pass / 0 fail**。
+DPAPI 加解密使用真实 PowerShell 跑往返。当前结果：**62 pass / 0 fail**。
 
 ### 构建发布入口
 
@@ -141,8 +141,13 @@ Key”，不会曲解为普通失败。
 
 - Service 只监听 `127.0.0.1`，校验 `Host ∈ {127.0.0.1, localhost, ::1}`；
   `Origin` 只接受同源、`null` 或不带。
-- 页面/API 用 `X-Plugin-Token`（或独立浏览器兜底 `?token=`）；不使用 Cookie，
+- 页面壳不下发长期 bearer：`/` 只注入 60 秒一次性 nonce，页面 JS 用它调用
+  `POST /api/session` 换 24 小时会话令牌（仅存内存）；长期 master token 只用于
+  测试/自动化，且不再支持 `?token=` 查询参数。页面与 API 均不使用 Cookie，
   不返回 `Set-Cookie`。
+- 站点 `origin` / `baseUrl` 携带 Key 时必须为 `https`；仅 `127.0.0.1`、
+  `localhost`、`::1` 等本机回环地址允许 `http` 调试。远端推送额外要求
+  `https` 公网地址。
 - 所有响应带 `Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`、
   `Cache-Control: no-store`；页面 CSP 放行 `'self'` 与校验过的本机 origin，
   无外链 CDN、无内联脚本。

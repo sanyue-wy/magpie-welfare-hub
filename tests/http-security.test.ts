@@ -42,9 +42,40 @@ describe("HTTP auth and headers", () => {
     expect(Array.isArray(r.json.sites)).toBe(true);
   });
 
-  test("query token works for the standalone browser fallback", async () => {
+  test("master token is no longer accepted via query string", async () => {
     const r = await fetch(`${base(t.app)}/api/health?token=${encodeURIComponent(t.app.token)}`);
-    expect(r.status).toBe(200);
+    expect(r.status).toBe(200); // /api/health is public anyway
+    const sites = await fetch(`${base(t.app)}/api/sites?token=${encodeURIComponent(t.app.token)}`);
+    expect(sites.status).toBe(401);
+  });
+
+  test("page nonce is single-use and issues a working session token", async () => {
+    const page = await fetch(`${base(t.app)}/`, { headers: { Origin: "null" } });
+    const html = await page.text();
+    expect(html).not.toContain(t.app.token);
+    const nonce = /name="welfare-nonce" content="([^"]+)"/.exec(html)?.[1];
+    expect(nonce).toBeTruthy();
+
+    const handshake = () =>
+      fetch(`${base(t.app)}/api/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: base(t.app) },
+        body: JSON.stringify({ nonce }),
+      });
+    const first = await handshake();
+    expect(first.status).toBe(200);
+    const session = await first.json();
+    expect(typeof session.token).toBe("string");
+    expect(session.token).not.toBe(t.app.token);
+
+    const authed = await fetch(`${base(t.app)}/api/sites`, {
+      headers: { "X-Plugin-Token": session.token, Origin: "null" },
+    });
+    expect(authed.status).toBe(200);
+
+    const second = await handshake();
+    expect(second.status).toBe(401);
+    expect((await second.json()).error.code).toBe("invalid_nonce");
   });
 
   test("health is unauthenticated", async () => {
@@ -118,7 +149,7 @@ describe("HTTP auth and headers", () => {
 });
 
 describe("page shell", () => {
-  test("HTML injects the live token and CSP while keeping no placeholder", async () => {
+  test("HTML injects a one-time nonce (never the master token) and CSP", async () => {
     const r = await fetch(`${base(t.app)}/`, { headers: { Origin: "null" } });
     expect(r.status).toBe(200);
     expect(r.headers.get("referrer-policy")).toBe("no-referrer");
@@ -127,8 +158,10 @@ describe("page shell", () => {
     expect(csp).toContain("connect-src");
     expect(csp).toContain("object-src 'none'");
     const html = await r.text();
-    expect(html).toContain(`content="${t.app.token}"`);
-    expect(html).not.toContain("__PLUGIN_TOKEN__");
+    expect(html).not.toContain(t.app.token);
+    expect(html).toContain('name="welfare-nonce"');
+    expect(html).not.toContain("__PLUGIN_NONCE__");
+    expect(/name="welfare-nonce" content="[^"]{20,}"/.test(html)).toBe(true);
     expect(html).toContain('rel="stylesheet" href="/assets/app.css"');
     expect(html).toContain('<script src="/assets/app.js" defer></script>');
   });
@@ -142,8 +175,12 @@ describe("page shell", () => {
     expect(css).not.toContain("@import url(http");
   });
 
-  test("JS sends X-Plugin-Token, omits credentials, uses noopener noreferrer", async () => {
+  test("JS exchanges the nonce for a session token, omits credentials, uses noopener noreferrer", async () => {
     const js = await (await fetch(`${base(t.app)}/assets/app.js`)).text();
+    expect(js).toContain("/api/session");
+    expect(js).toContain("welfare-nonce");
+    expect(js).not.toContain("welfare-token");
+    expect(js).not.toContain("searchParams.get(\"token\")");
     expect(js).toContain("X-Plugin-Token");
     expect(js).toContain('credentials: "omit"');
     expect(js).toContain('rel: "noopener noreferrer"');

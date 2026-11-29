@@ -445,11 +445,18 @@ function isPrivateHost(hostname) {
   }
   return false;
 }
+function isLoopbackHost(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || host === "0.0.0.0" || /^127\./.test(host) || host.endsWith(".localhost");
+}
 function normalizeOrigin(raw) {
   const parsed = parseHttpUrl(raw, { allowPrivate: true });
   if (parsed.issue || !parsed.url)
     return { issue: parsed.issue };
   const url = parsed.url;
+  if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) {
+    return { issue: "\u4E3A\u4FDD\u62A4 API Key\uFF0C\u7AD9\u70B9\u5FC5\u987B\u4F7F\u7528 https\uFF08\u4EC5\u672C\u673A\u56DE\u73AF\u5730\u5740\u5141\u8BB8 http \u8C03\u8BD5\uFF09" };
+  }
   url.pathname = "";
   url.search = "";
   url.hash = "";
@@ -1992,6 +1999,8 @@ function compareVersionsDesc(a, b) {
 }
 
 // src/service/app.ts
+var PAGE_NONCE_TTL_MS = 60000;
+var SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 async function createApp(opts = {}) {
   const dataDir = opts.dataDir ?? resolveDataDir();
   const paths = pathsFor(dataDir);
@@ -2021,6 +2030,49 @@ async function createApp(opts = {}) {
   });
   const port = opts.port ?? 0;
   const hostname = opts.hostname ?? "127.0.0.1";
+  const pageNonces = new Map;
+  const sessionTokens = new Map;
+  function prune(map, at, limit) {
+    for (const [key, expiresAt] of map)
+      if (expiresAt <= at)
+        map.delete(key);
+    while (map.size > limit) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined)
+        break;
+      map.delete(oldest);
+    }
+  }
+  function issueNonce() {
+    const at = now();
+    prune(pageNonces, at, 256);
+    const nonce = randomBytes(32).toString("base64url");
+    pageNonces.set(nonce, at + PAGE_NONCE_TTL_MS);
+    return nonce;
+  }
+  function issueSession() {
+    const at = now();
+    prune(sessionTokens, at, 128);
+    const session = randomBytes(32).toString("base64url");
+    const expiresAt = at + SESSION_TTL_MS;
+    sessionTokens.set(session, expiresAt);
+    return { token: session, expiresAt };
+  }
+  function isAuthorized(request) {
+    const supplied = request.headers.get("x-plugin-token") ?? "";
+    if (!supplied)
+      return false;
+    if (tokensEqual(supplied, token))
+      return true;
+    const expiresAt = sessionTokens.get(supplied);
+    if (!expiresAt)
+      return false;
+    if (expiresAt <= now()) {
+      sessionTokens.delete(supplied);
+      return false;
+    }
+    return true;
+  }
   const handler = async (request) => {
     try {
       return await route(request);
@@ -2114,7 +2166,7 @@ async function createApp(opts = {}) {
       return jsonError(403, "origin_not_allowed", "\u53EA\u63A5\u53D7\u540C\u6E90\u3001Origin: null \u6216\u4E0D\u5E26 Origin \u7684\u8BF7\u6C42", undefined, headers);
     }
     if (request.method === "GET" && (path === "/" || path === "/index.html")) {
-      const html = await renderAppHtml(pageRoot, actualPort, url, token);
+      const html = await renderAppHtml(pageRoot, issueNonce());
       return new Response(html, {
         status: 200,
         headers: {
@@ -2139,7 +2191,20 @@ async function createApp(opts = {}) {
     if (path === "/api/health" && request.method === "GET") {
       return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "0.1.0", protocol: 1 }, headers);
     }
-    if (!checkToken(request, url, token)) {
+    if (path === "/api/session" && request.method === "POST") {
+      const body = await readBody(request);
+      const nonce = typeof body.nonce === "string" ? body.nonce : "";
+      const expiresAt = nonce ? pageNonces.get(nonce) : undefined;
+      if (!nonce || expiresAt === undefined || expiresAt <= now()) {
+        if (nonce)
+          pageNonces.delete(nonce);
+        return jsonError(401, "invalid_nonce", "\u9875\u9762 nonce \u65E0\u6548\u6216\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u5237\u65B0\u9875\u9762", undefined, headers);
+      }
+      pageNonces.delete(nonce);
+      const session = issueSession();
+      return jsonResponse({ token: session.token, expiresAt: new Date(session.expiresAt).toISOString() }, headers);
+    }
+    if (!isAuthorized(request)) {
       return jsonError(401, "unauthorized", "\u7F3A\u5C11\u6216\u9519\u8BEF\u7684 X-Plugin-Token", undefined, headers);
     }
     const parts = path.split("/").filter(Boolean);
@@ -2427,8 +2492,7 @@ function originAllowed(origin, request) {
     return false;
   }
 }
-function checkToken(request, url, expected) {
-  const supplied = request.headers.get("x-plugin-token") ?? url.searchParams.get("token") ?? "";
+function tokensEqual(supplied, expected) {
   if (!supplied || !expected)
     return false;
   const a = Buffer.from(supplied);
@@ -2462,10 +2526,10 @@ function cspFor(port, url) {
     `object-src 'none'`
   ].join("; ");
 }
-async function renderAppHtml(pageRoot, port, url, token) {
+async function renderAppHtml(pageRoot, nonce) {
   const file = join3(pageRoot, "app.html");
   const raw = await readFile5(file, "utf8");
-  return raw.replaceAll("__PLUGIN_TOKEN__", escapeHtml(token));
+  return raw.replaceAll("__PLUGIN_NONCE__", escapeHtml(nonce));
 }
 function escapeHtml(s) {
   const map = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };

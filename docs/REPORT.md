@@ -57,7 +57,7 @@ Service 入口为 `export default { id, server }`，`server()` 内用 `Bun.serve
 3. Service 原样返回 HTML，页面 JS 读 `location.search`。
 
 独立浏览器访问时以 `prefers-color-scheme` 兜底。本插件完整复刻该链路
-（`page/index.html` 启动页 + Service 注入 token 的 `page/app.html`）。
+（`page/index.html` 启动页 + Service 注入一次性 nonce 的 `page/app.html`）。
 
 ### Bun 动态寻址规律
 
@@ -102,7 +102,7 @@ page/app.js                      全部交互，无外链、无 innerHTML
 scripts/build.ts                 Bun.build → dist/plugin.js
 scripts/run-checkin.ps1          UTF-8 BOM；运行时动态找 bun
 scripts/register-checkin-task.ps1 注册/卸载每日计划任务
-tests/                           9 个测试文件，59 项
+tests/                           9 个测试文件，62 项
 dist/plugin.js                   已构建的 Magpie 入口
 ```
 
@@ -117,10 +117,10 @@ dist/plugin.js                   已构建的 Magpie 入口
 真实输出：
 
 ```
- 59 pass
+ 62 pass
  0 fail
- 262 expect() calls
-Ran 59 tests across 9 files. [55.97s]
+ 282 expect() calls
+Ran 62 tests across 9 files. [55.80s]
 ```
 
 | 提示词验收项 | 覆盖位置 |
@@ -141,6 +141,8 @@ Ran 59 tests across 9 files. [55.97s]
 | 本地 Magpie 桩添删、只碰台账 id | `tests/sync-magpie.test.ts` |
 | 远端契约同步、剔除 409、非 https/私网拒绝 | `tests/remote.test.ts` |
 | 无 Cookie、`Origin: null` 可读写、缺 token 401 | `tests/http-security.test.ts` |
+| 页面壳只下发一次性 nonce；nonce 换会话令牌、单次使用、master 不落 HTML | `tests/http-security.test.ts` |
+| 站点 origin/baseUrl 强制 https（本机回环除外） | `tests/unit.test.ts`、`tests/remote.test.ts` |
 | 响应含 `Referrer-Policy: no-referrer`、CSP 放行 `'self'` | `tests/http-security.test.ts` |
 | 双主题、无外链 CDN、外链 `rel="noopener noreferrer"` | `tests/http-security.test.ts` |
 | DPAPI 真实 PowerShell 往返、磁盘无明文 | `tests/vault.test.ts` |
@@ -210,7 +212,7 @@ HTML/CSS/JS 断言、`dist/plugin.js` 入口冒烟、PowerShell 包装器真实�
 ```powershell
 $bun = "$env:USERPROFILE\.cache\magpie\bun\1.4.5\magpie-bun.exe"
 
-& $bun test                 # 59 项
+& $bun test                 # 62 项
 & $bun run build            # dist/plugin.js
 & $bun src/service/standalone.ts   # http://127.0.0.1:4391/
 & $bun src/cli/checkin.ts --dry-run

@@ -71,6 +71,12 @@ describe("URL and id validation", () => {
     expect(normalizeOrigin("ftp://example.com").issue).toBeTruthy();
   });
 
+  test("site origins are https-only except loopback debugging", () => {
+    expect(normalizeOrigin("http://example.com").issue).toContain("https");
+    expect(normalizeOrigin("http://127.0.0.1:8787").origin).toBe("http://127.0.0.1:8787");
+    expect(normalizeOrigin("http://localhost:8787").origin).toBe("http://localhost:8787");
+  });
+
   test("site id regex", () => {
     expect(validateSiteId("codex-relay")).toBeNull();
     expect(validateSiteId("A")?.field).toBe("id");

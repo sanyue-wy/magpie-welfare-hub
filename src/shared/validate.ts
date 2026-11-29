@@ -51,10 +51,19 @@ export function isPrivateHost(hostname: string): boolean {
   return false;
 }
 
+/** True only for the loopback interface; used to permit plain HTTP for local debugging. */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || host === "0.0.0.0" || /^127\./.test(host) || host.endsWith(".localhost");
+}
+
 export function normalizeOrigin(raw: string): { origin?: string; issue?: string } {
   const parsed = parseHttpUrl(raw, { allowPrivate: true });
   if (parsed.issue || !parsed.url) return { issue: parsed.issue };
   const url = parsed.url;
+  if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) {
+    return { issue: "为保护 API Key，站点必须使用 https（仅本机回环地址允许 http 调试）" };
+  }
   url.pathname = "";
   url.search = "";
   url.hash = "";

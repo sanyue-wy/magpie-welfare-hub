@@ -31,6 +31,9 @@ import { MagpieCli, type CliRunner } from "./magpie.ts";
 import { removeRemote, syncSite, type TunnelHandle } from "./remote.ts";
 import { detectBun } from "./env.ts";
 
+const PAGE_NONCE_TTL_MS = 60_000;
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
 export interface AppOptions {
   dataDir?: string;
   port?: number;
@@ -92,6 +95,51 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
 
   const port = opts.port ?? 0;
   const hostname = opts.hostname ?? "127.0.0.1";
+
+  // The page shell is public (loopback + Host/Origin checked), so it must never
+  // carry the long-lived master token. It gets a 60s one-time nonce and trades
+  // it for a short-lived session token via POST /api/session.
+  const pageNonces = new Map<string, number>();
+  const sessionTokens = new Map<string, number>();
+
+  function prune(map: Map<string, number>, at: number, limit: number): void {
+    for (const [key, expiresAt] of map) if (expiresAt <= at) map.delete(key);
+    while (map.size > limit) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  function issueNonce(): string {
+    const at = now();
+    prune(pageNonces, at, 256);
+    const nonce = randomBytes(32).toString("base64url");
+    pageNonces.set(nonce, at + PAGE_NONCE_TTL_MS);
+    return nonce;
+  }
+
+  function issueSession(): { token: string; expiresAt: number } {
+    const at = now();
+    prune(sessionTokens, at, 128);
+    const session = randomBytes(32).toString("base64url");
+    const expiresAt = at + SESSION_TTL_MS;
+    sessionTokens.set(session, expiresAt);
+    return { token: session, expiresAt };
+  }
+
+  function isAuthorized(request: Request): boolean {
+    const supplied = request.headers.get("x-plugin-token") ?? "";
+    if (!supplied) return false;
+    if (tokensEqual(supplied, token)) return true;
+    const expiresAt = sessionTokens.get(supplied);
+    if (!expiresAt) return false;
+    if (expiresAt <= now()) {
+      sessionTokens.delete(supplied);
+      return false;
+    }
+    return true;
+  }
 
   const handler = async (request: Request): Promise<Response> => {
     try {
@@ -210,7 +258,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
 
     // Static shell + assets
     if (request.method === "GET" && (path === "/" || path === "/index.html")) {
-      const html = await renderAppHtml(pageRoot, actualPort, url, token);
+      const html = await renderAppHtml(pageRoot, issueNonce());
       return new Response(html, {
         status: 200,
         headers: {
@@ -238,7 +286,25 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "0.1.0", protocol: 1 }, headers);
     }
 
-    if (!checkToken(request, url, token)) {
+    // One-time nonce -> short-lived session token. The HTML shell only ever
+    // carries the 60s nonce, never the long-lived master token.
+    if (path === "/api/session" && request.method === "POST") {
+      const body = await readBody(request);
+      const nonce = typeof body.nonce === "string" ? body.nonce : "";
+      const expiresAt = nonce ? pageNonces.get(nonce) : undefined;
+      if (!nonce || expiresAt === undefined || expiresAt <= now()) {
+        if (nonce) pageNonces.delete(nonce);
+        return jsonError(401, "invalid_nonce", "页面 nonce 无效或已过期，请刷新页面", undefined, headers);
+      }
+      pageNonces.delete(nonce);
+      const session = issueSession();
+      return jsonResponse(
+        { token: session.token, expiresAt: new Date(session.expiresAt).toISOString() },
+        headers,
+      );
+    }
+
+    if (!isAuthorized(request)) {
       return jsonError(401, "unauthorized", "缺少或错误的 X-Plugin-Token", undefined, headers);
     }
 
@@ -566,8 +632,7 @@ function originAllowed(origin: string | null, request: Request): boolean {
   }
 }
 
-function checkToken(request: Request, url: URL, expected: string): boolean {
-  const supplied = request.headers.get("x-plugin-token") ?? url.searchParams.get("token") ?? "";
+function tokensEqual(supplied: string, expected: string): boolean {
   if (!supplied || !expected) return false;
   const a = Buffer.from(supplied);
   const b = Buffer.from(expected);
@@ -603,10 +668,10 @@ function cspFor(port: number, url: URL): string {
   ].join("; ");
 }
 
-async function renderAppHtml(pageRoot: string, port: number, url: URL, token: string): Promise<string> {
+async function renderAppHtml(pageRoot: string, nonce: string): Promise<string> {
   const file = join(pageRoot, "app.html");
   const raw = await readFile(file, "utf8");
-  return raw.replaceAll("__PLUGIN_TOKEN__", escapeHtml(token));
+  return raw.replaceAll("__PLUGIN_NONCE__", escapeHtml(nonce));
 }
 
 function escapeHtml(s: string): string {

@@ -113,16 +113,19 @@ describe("remote sync contract", () => {
     await createSite(app, { origin, id: "localonly", deployTarget: "local_only" });
     expect((await api(app, "/api/remote/sync/localonly", { method: "POST", body: {} })).status).toBe(409);
 
-    await createSite(app, {
-      origin,
-      id: "plainhttp",
-      baseUrl: "http://relay.example.com",
-      deployTarget: "remote_only",
+    const plain = await api(app, "/api/sites", {
+      method: "POST",
+      body: {
+        id: "plainhttp",
+        name: "Plain HTTP",
+        origin,
+        baseUrl: "http://relay.example.com",
+        deployTarget: "remote_only",
+        apiKey: "sk-test-1234567890abcdef",
+      },
     });
-    await api(app, "/api/sites/plainhttp/models", { method: "POST", body: {} });
-    const http = await api(app, "/api/remote/sync/plainhttp", { method: "POST", body: {} });
-    expect(http.status).toBe(400);
-    expect(http.json.error.message).toContain("https");
+    expect(plain.status).toBe(400);
+    expect(plain.json.error.message).toContain("https");
 
     await createSite(app, {
       origin,
@@ -146,6 +149,30 @@ describe("remote sync contract", () => {
 });
 
 describe("ssh tunnel lifecycle", () => {
+  test("syncSite itself rejects a non-https baseUrl", async () => {
+    const deps = {
+      logger: { info() {}, warn() {}, error() {} } as any,
+      fetchImpl: fetch,
+      settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)),
+    };
+    const site: any = {
+      id: "plain",
+      remoteId: "plain",
+      name: "Plain",
+      baseUrl: "http://relay.example.com",
+      proto: "openai",
+      deployTarget: "remote_only",
+    };
+    let caught: any = null;
+    try {
+      await syncSite(deps, site, "sk-test-abcdef", ["m1"], "tok");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught?.status).toBe(400);
+    expect(String(caught?.message)).toContain("https");
+  });
+
   test("spawns the injected tunnel, syncs, and always closes it", async () => {
     downstream = await mockServer((req) => {
       if (new URL(req.url).pathname === "/api/channels/sync") return json({ ok: true, action: "updated" });

@@ -107,8 +107,10 @@ location.replace(url.href);
   端口解析与 `location.replace(serviceUrl)`；它从 `window.magpie.service` 或
   `http://127.0.0.1:<port>/` 取目标，并附 `theme`、`lang`、`uiOrigin`。
 - Service 在 `/` 与 `/index.html` 返回 `page/app.html`，把
-  `__PLUGIN_TOKEN__` 替换成本次进程的令牌；`/assets/app.js`、`/assets/app.css`
-  由 Service 从 `page/` 读取。这样桌面端与 `magpie web` 拿到的都是带令牌的应用页。
+  `__PLUGIN_NONCE__` 替换成一次性页面 nonce（60 秒有效，用后即焚）；
+  `/assets/app.js`、`/assets/app.css` 由 Service 从 `page/` 读取。
+- 页面 JS 读取 nonce 后调用 `POST /api/session` 换取 24 小时会话令牌，只存在
+  内存中；长期 master token 绝不写入 HTML。这样未鉴权的页面壳不会泄露 bearer。
 - `main` 指向 `dist/plugin.js`（由 `bun run build` 生成）；开发时也可直接用
   `src/service/index.ts`。
 
@@ -121,16 +123,16 @@ location.replace(url.href);
 
 ### 鉴权
 
-- 每个 Service 启动时从 vault 取/生成 `uiToken`（32 字节随机，base64url），
-  只在该次进程闭包内保存。
-- `/api/*` 需要令牌，来源二选一：
-  - 请求头 `X-Plugin-Token: <token>`；
-  - 查询参数 `?token=<token>`（仅供独立浏览器兜底；响应带
-    `Referrer-Policy: no-referrer`）。
-- 比较使用恒定时间比较；缺失/错误返回 `401 unauthorized`。
-- 页面 HTML `/` 与 `/assets/*` 不需要令牌；HTML 中的
-  `<meta name="welfare-token" content="…">` 由 Service 注入，页面 JS 读取后
-  放进 `X-Plugin-Token`。
+- 每个 Service 启动时从 vault 取/生成 master token（32 字节随机，base64url），
+  只在该次进程闭包内保存；**master token 永不写入页面 HTML**。
+- 页面壳 `/` 由 Service 注入一次性 nonce（60 秒、单次使用）。页面 JS 用
+  `POST /api/session {nonce}` 换取 24 小时会话令牌，令牌只保存在页面内存。
+  会话令牌随进程重启失效。
+- `/api/*` 需要令牌，只接受请求头 `X-Plugin-Token: <token>`。令牌可以是
+  master token（测试/自动化）或有效会话令牌；**不再支持 `?token=`**。
+- 比较 master token 使用恒定时间比较；缺失/错误返回 `401 unauthorized`。
+- `/api/session` 不需要令牌，但要求 nonce 未过期且未被使用；失败返回
+  `401 invalid_nonce`。它只回 session token，不回 master token。
 - `/api/health` 不需要令牌，仅返回 `{ok, app, version, protocol}`。
 - `Origin` 校验：缺省、`null`、或与自身 origin 相同
   （`http://127.0.0.1:<port>` / `http://localhost:<port>`）放行；其他 `403
@@ -169,6 +171,7 @@ Content-Security-Policy: default-src 'self' http://127.0.0.1:<port> [uiOrigin];
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 无鉴权健康检查 |
+| POST | `/api/session` | 无鉴权；一次性 nonce 换 24h 会话令牌 |
 | GET | `/api/overview` | 站点数、余额汇总、健康数、最近日志 |
 | GET | `/api/sites` | 台账（不含 key，含 `hasKey`、余额/健康摘要） |
 | POST | `/api/sites` | 新增站点；`apiKey` 只写 vault |
@@ -198,8 +201,8 @@ interface Site {
   id: string;            // ^[a-z0-9][a-z0-9_-]{1,31}$
   remoteId: string;      // 同正则，默认 id
   name: string;
-  origin: string;        // http(s) origin，无凭据/查询/片段
-  baseUrl: string;       // 与 origin 相同或显式覆盖；远端推送须 https 公网
+  origin: string;        // http(s)，携带 Key 的站点必须 https（仅本机回环可用 http）
+  baseUrl: string;       // 与 origin 相同或显式覆盖；同样 https-only；远端推送须 https 公网
   siteType: "new-api" | "one-api" | "veloera" | "sub2api" | "custom";
   proto: "openai" | "anthropic" | "gemini";
   checkinMode: "manual_only" | "http_auto" | "none"; // 默认 manual_only

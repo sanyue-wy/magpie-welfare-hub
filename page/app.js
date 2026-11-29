@@ -1,10 +1,13 @@
 "use strict";
 
 (() => {
-  const tokenMeta = document.querySelector('meta[name="welfare-token"]');
-  const TOKEN = (tokenMeta && tokenMeta.content && tokenMeta.content !== "__PLUGIN_TOKEN__")
-    ? tokenMeta.content
-    : new URLSearchParams(location.search).get("token") || "";
+  const nonceMeta = document.querySelector('meta[name="welfare-nonce"]');
+  const PAGE_NONCE = (nonceMeta && nonceMeta.content && nonceMeta.content !== "__PLUGIN_NONCE__")
+    ? nonceMeta.content
+    : "";
+  // Only a short-lived session token lives in memory; the long-lived master
+  // token is never written into the page.
+  let API_TOKEN = "";
 
   const state = {
     sites: [],
@@ -47,10 +50,27 @@
     toastTimer = setTimeout(() => box.classList.remove("show"), bad ? 6500 : 3800);
   }
 
+  async function openSession() {
+    if (!PAGE_NONCE) throw new Error("页面 nonce 缺失，请刷新");
+    const res = await fetch("/api/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nonce: PAGE_NONCE }),
+      credentials: "omit",
+      redirect: "error",
+    });
+    let data = {};
+    try { data = await res.json(); } catch {}
+    if (!res.ok || !data.token) {
+      throw new Error(data?.error?.message || `会话握手失败 HTTP ${res.status}`);
+    }
+    API_TOKEN = String(data.token);
+  }
+
   async function api(path, opts = {}) {
     const url = new URL(path, location.origin);
     if (opts.query) for (const [k, v] of Object.entries(opts.query)) if (v !== undefined) url.searchParams.set(k, v);
-    const headers = { "X-Plugin-Token": TOKEN };
+    const headers = { "X-Plugin-Token": API_TOKEN };
     let body;
     if (opts.body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -641,6 +661,19 @@
     });
   });
 
-  loadAll();
-  loadLogs();
+  (async function boot() {
+    try {
+      await openSession();
+    } catch (err) {
+      const conn = document.getElementById("conn");
+      if (conn) {
+        conn.textContent = "未连接";
+        conn.classList.add("bad");
+      }
+      toast(`页面会话初始化失败：${err.message}`, true);
+      return;
+    }
+    await loadAll();
+    loadLogs();
+  })();
 })();
