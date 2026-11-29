@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>公益站中心</title>
+  <style>
+    :root { color-scheme: light dark; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: grid; place-items: center;
+      font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #eef8f7; color: #123c3a;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { background: #05171a; color: #d7fbf5; }
+      .card { background: #0a2428 !important; box-shadow: none !important; border-color: #15494c !important; }
+      #service-url { background: #05171a; color: #d7fbf5; border-color: #1b5b5e; }
+    }
+    .card {
+      max-width: 460px; width: calc(100% - 48px); padding: 28px 30px;
+      background: #ffffff; border: 1px solid #d6eeeb; border-radius: 14px;
+      box-shadow: 0 12px 40px rgba(15, 158, 153, 0.12);
+    }
+    h1 { margin: 0 0 10px; font-size: 20px; color: #0f9e99; }
+    p { margin: 8px 0; }
+    #status { color: #4d7c79; }
+    #fallback { margin-top: 16px; }
+    #service-url {
+      width: 100%; box-sizing: border-box; padding: 8px 10px; margin-top: 6px;
+      border: 1px solid #cfe8e5; border-radius: 8px; background: #f6fcfb; color: #123c3a;
+      font: 12px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1 id="title">公益站中心</h1>
+    <p id="status">正在连接公益站中心服务…</p>
+    <div id="fallback" hidden>
+      <p>如果页面没有自动打开，把下面的地址复制到本机浏览器：</p>
+      <input id="service-url" readonly />
+    </div>
+  </main>
+  <script>
+  (() => {
+    const el = (id) => document.getElementById(id);
+    const status = el("status");
+    const zh = {
+      connecting: "正在连接公益站中心服务…",
+      failed: "连接失败",
+      invalidPort: "公益站中心 Service 端口无效",
+      remote: "请在 Magpie 桌面窗口或 magpie web 中打开本页；独立浏览器访问时需本机 Service 已启动。",
+      fallback: "如果页面没有自动打开，把下面的地址复制到本机浏览器：",
+    };
+    const en = {
+      connecting: "Connecting to Welfare Hub…",
+      failed: "Could not connect",
+      invalidPort: "Invalid Welfare Hub service port.",
+      remote: "Open this page in the Magpie window or magpie web; a standalone browser needs the local service running.",
+      fallback: "If the page does not open, copy this address into a browser on this computer:",
+    };
+    let text = zh;
+    function applyTheme(theme) {
+      const lang = String(theme?.lang || "zh").toLowerCase().replaceAll("_", "-");
+      text = lang.startsWith("zh") ? zh : en;
+      document.documentElement.lang = lang.startsWith("zh") ? "zh-Hans" : "en";
+      el("title").textContent = lang.startsWith("zh") ? "公益站中心" : "Welfare Hub";
+      status.textContent = text.connecting;
+      if (theme && typeof theme.dark === "boolean") {
+        document.documentElement.style.colorScheme = theme.dark ? "dark" : "light";
+      }
+    }
+    (async () => {
+      const theme = await window.magpie?.ready;
+      applyTheme(theme);
+      window.magpie?.onTheme?.(applyTheme);
+      const config = (await window.magpie?.options?.get?.()) || {};
+      const port = Number(config.port ?? 4391);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(text.invalidPort);
+      let service = window.magpie?.service;
+      let localFallback = "";
+      if (!service) {
+        const host = String(location.hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+        const local = !host || host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\./.test(host);
+        if (!local) { status.textContent = text.remote; return; }
+        service = `http://127.0.0.1:${port}/`;
+        localFallback = service;
+      }
+      const url = new URL(service, location.href);
+      url.searchParams.set("uiOrigin", url.origin);
+      if (theme) {
+        url.searchParams.set("theme", theme.dark ? "dark" : "light");
+        if (theme.lang) url.searchParams.set("lang", theme.lang);
+      }
+      if (localFallback) {
+        setTimeout(() => {
+          status.textContent = text.fallback;
+          const field = el("service-url");
+          field.value = localFallback;
+          field.onclick = () => field.select();
+          el("fallback").hidden = false;
+        }, 4000);
+      }
+      location.replace(url.href);
+    })().catch((error) => {
+      status.textContent = `${text.failed}: ${String(error?.message || error)}`;
+    });
+  })();
+  </script>
+</body>
+</html>

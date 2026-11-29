@@ -1,0 +1,25 @@
+{
+  "sites": [
+    {
+      "id": "example-relay",
+      "remoteId": "example-relay",
+      "name": "Example Relay",
+      "origin": "https://relay.example.com",
+      "baseUrl": "https://relay.example.com",
+      "siteType": "new-api",
+      "proto": "openai",
+      "checkinMode": "manual_only",
+      "deployTarget": "local_only",
+      "quotaPerUsd": 500000
+    }
+  ],
+  "no_daily_checkin": [
+    {
+      "id": "codex-relay",
+      "name": "Codex Relay",
+      "origin": "https://codex-relay.example.com",
+      "baseUrl": "https://codex-relay.example.com",
+      "deployTarget": "local_only"
+    }
+  ]
+}

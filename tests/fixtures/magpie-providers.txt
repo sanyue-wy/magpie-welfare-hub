@@ -1,0 +1,3 @@
+  Example Official custom    example-official     relay.example.com                ● sk-a…1111                                                            2 models
+  Example Kimi               moonshot-cn          api.moonshot.cn                  ● sk-b…2222                                                            2 of 5 models · fetched Nov 11
+  Example Off                deepseek             api.deepseek.com                 ○ switched off                                                         1 of 2 models · fetched Oct 21

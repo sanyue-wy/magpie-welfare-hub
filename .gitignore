@@ -1,0 +1,19 @@
+# credentials and local data — never commit
+vault.bin
+vault.bin.*
+*.lock
+*.log
+data/
+logs/
+node_modules/
+.DS_Store
+Thumbs.db
+*.local.json
+.local/
+
+# test output
+coverage/
+.tmp/
+
+# browser tooling
+.playwright-mcp/

@@ -1,0 +1,4 @@
+  magpie provider add <preset> <key>   e.g. magpie provider add deepseek sk-…
+  magpie provider add <name> k=v…      a custom vendor (magpie provider for the fields)
+  magpie provider key|models|test|rm <id>
+  magpie provider fallback <id> <provider/model>…   use these when it's out of quota or down

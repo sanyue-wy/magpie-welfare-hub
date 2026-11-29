@@ -1,0 +1,11 @@
+{
+  "providers": {
+    "code": 0,
+    "stdout": "  Stub One stub-one stub.example.com ● sk-s…0000 1 models\n  Stub Two stub-two stub2.example.com ● sk-s…1111 2 models\n"
+  },
+  "provider:add": { "code": 0, "stdout": "added stub provider" },
+  "provider:rm": { "code": 0, "stdout": "removed stub provider" },
+  "provider:test": { "code": 0, "stdout": "ok" },
+  "provider:models": { "code": 0, "stdout": "model-a\nmodel-b" },
+  "*": { "code": 0, "stdout": "" }
+}

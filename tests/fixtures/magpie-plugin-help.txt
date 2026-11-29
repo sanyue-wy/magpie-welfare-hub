@@ -1,0 +1,14 @@
+usage: magpie plugin [list] [--json]
+       magpie plugin add <name | npm | git | path> install a community plugin by its name (workbuddy, think-tags, Qoder), an OpenCode provider plugin, a pi package or a gateway hook/middleware (opencode-gemini-auth, pi-antigravity, github:owner/repo, ./my-plugin.js, ./alias.middleware.js, ./recall.hooks.ts); npm:<name> is npm's package of a name a community plugin goes by
+       magpie plugin rm <name>                     remove one
+       magpie plugin update                        install the newest version of each
+       magpie plugin on|off <name>                 turn one on or off
+       magpie plugin options <name> [<json> | off] show or set what a plugin is handed: the switches it declares for its provider (as its editor's Plugin options), else a middleware's ctx.options
+       magpie plugin use <name> <provider>         have this plugin serve a provider another plugin signs in to as well
+       magpie plugin login <provider> [<method>]   sign in to a provider a plugin adds
+       magpie plugin logout <provider>             forget the sign-in
+       magpie plugin move|migrate <subscription>   run a built-in subscription's accounts on its community plugin
+       magpie plugin builtin [on|off <id>]         list magpie's built-in plugins (Sessions, Library, routing groups…), or turn one on or off
+       magpie plugin preset essentials|all         start the built-in plugins from the Essentials preset, or from all of them
+       magpie plugin registry [<url> | default]   show the npm registry plugins are installed from and npm is asked of, and where it comes from; or set one (an http:// or https:// address) before your .npmrc's, .bunfig.toml's and the 国内镜像 switch's, default to drop it
+       magpie plugin dump [--json]                 what plugins.yml comes to: each built-in plugin, its config, and the layer each value is from

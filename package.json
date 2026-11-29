@@ -1,0 +1,47 @@
+{
+  "name": "magpie-welfare-hub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Magpie page plugin for welfare-site check-in, balance, model probing and local/remote channel sync",
+  "type": "module",
+  "license": "MIT",
+  "main": "dist/plugin.js",
+  "files": [
+    "dist",
+    "src",
+    "page",
+    "scripts",
+    "contracts",
+    "examples",
+    "README.md"
+  ],
+  "engines": {
+    "bun": ">=1.4.2"
+  },
+  "scripts": {
+    "start": "bun src/service/standalone.ts",
+    "checkin": "bun src/cli/checkin.ts",
+    "test": "bun test",
+    "test:dpapi": "bun test tests/vault.test.ts",
+    "build": "bun scripts/build.ts",
+    "check": "bun test && bun run build"
+  },
+  "magpie": {
+    "page": {
+      "title": "Welfare Hub",
+      "titles": {
+        "zh": "公益站中心",
+        "zh-TW": "公益站中心"
+      },
+      "file": "page/index.html",
+      "service": {
+        "port": 4391,
+        "option": "port"
+      }
+    },
+    "options": {
+      "port": 4391
+    },
+    "permissions": []
+  }
+}
