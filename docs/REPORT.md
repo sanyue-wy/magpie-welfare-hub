@@ -173,22 +173,25 @@ Bun 进程里 `Bun.serve`，所有 I/O 异步、带超时，请求与定时任�
 
 ## 5. 挂载验收状态
 
-**未执行** `magpie plugin add` / 桌面窗口 / `magpie web` 实际挂载。原因：
+**已执行**（2026-11-29，用户确认后）：
 
-- 提示词要求“阶段一完成后停下等待确认”，而本次用户直接要求完成插件；
-- 挂载会改动用户正在使用的 Magpie 插件清单，属于需要确认的外向操作；
-- 无法在非交互会话里完成桌面窗口点击验收。
+- `magpie plugin add "C:\Users\wy\Desktop\scripts\mgpie-TokenHub"` 成功，
+  `magpie plugin list` 显示该目录为 `Welfare Hub` 页面插件；
+- Magpie host 自动拉起 Service，监听 `127.0.0.1:4391`；
+- 实测 `GET /`、`/assets/app.css`、`/assets/app.js`、`/api/health` 均为 200；
+  页面通过 nonce → `/api/session` 握手后显示“已连接”，UTC+8 日期正确；
+- 浅色/深色主题切换均正常，浏览器控制台无错误；
+- 已注册计划任务 `MagpieWelfareHubCheckin`（每天 08:05），手动触发一次
+  `LastTaskResult=0`，日志显示“自动补签完成：检查 0，成功 0，失败 0”。
 
-已完成的是等价自动化验收：独立 Service 启动、随机端口 Mock 全链路、页面
-HTML/CSS/JS 断言、`dist/plugin.js` 入口冒烟、PowerShell 包装器真实执行、DPAPI
-真实加解密。
+当前台账为 0 个站点，因此**没有对任何真实公益站执行签到**。
 
-挂载命令与验证步骤见 `README.md`。挂载后建议先做：
+后续使用建议：
 
-1. 桌面窗口打开页面，确认无白屏、主题跟随；
-2. `magpie web` 打开同一页面；
-3. 新增一个测试站点，只点 dryRun（不要对真实站点点“执行签到”）；
-4. 重启 Magpie，观察 `logs.jsonl` 中启动补签只处理 `http_auto` 站点，且不会
+1. 桌面窗口侧边栏 Plugins → **公益站中心**，或浏览器打开
+   `http://127.0.0.1:4391/`；
+2. 新增一个测试站点，只点 dryRun（不要对真实站点点“执行签到”）；
+3. 重启 Magpie，观察 `logs.jsonl` 中启动补签只处理 `http_auto` 站点，且不会
    重试当天已失败站点。
 
 ## 6. 已知限制与风险
