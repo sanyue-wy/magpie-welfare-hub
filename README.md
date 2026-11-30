@@ -44,7 +44,7 @@ $bun = Join-Path $bun 'magpie-bun.exe'
 ```
 
 测试只访问本机随机端口 Mock 上游与 Mock 远端，**不访问任何真实公益站**；
-DPAPI 使用真实 PowerShell 往返。当前结果：**126 pass / 0 fail**。
+DPAPI 使用真实 PowerShell 往返。当前结果：**127 pass / 0 fail**。
 
 ### 构建发布入口
 
@@ -85,10 +85,11 @@ magpie plugin rm magpie-welfare-hub
 1. **识别站点**：在新增页粘贴网址，后端读取公开 `/api/status`，自动判断
    `new-api` / `one-api` / `veloera` / `sub2api`、协议、`quotaPerUsd`、
    登录方式和推荐签到模式。识别只发一个无凭据 GET。
-2. **登录或粘贴 cURL**：可用系统 Edge/Chrome 的独立 Profile 登录后捕获
-   Cookie / userId（默认不生成系统访问令牌），也可以粘贴浏览器或 cmd 的
-   `curl`、`fetch` 片段。**不会启动带自动化标记的浏览器，也不会读取日常浏览器
-   Profile。**
+2. **登录或粘贴 cURL**：可用系统 Edge/Chrome 的独立 Profile 打开**普通登录
+   窗口**（不带任何调试端口，能正常通过 Cloudflare 人机验证）。完成登录后
+   **关闭该窗口**，再点读取——服务从 Profile 的 Cookie 库解密 Cookie。
+   登录会话 Cookie（无过期时间）不会落盘，遇到此类站点请改用下面的 cURL
+   粘贴。**不会启动带自动化标记的浏览器，也不会读取日常浏览器 Profile。**
 3. **显式选择部署目标**：`local_only` / `remote_only` / `both`。`both` 需二次
    确认多 IP 封号风险；没有 API Key 的站点不会出现在远端同步候选里。
 4. **先 dryRun**：`manual_link` 建站后执行一次当日 dryRun（只读
@@ -126,9 +127,9 @@ magpie plugin rm magpie-welfare-hub
   `vault.v1.bak`（不覆盖）。独立 CLI 遇到 v1 只读退出（退出码 3），不写 vault。
 - 页面先拿一次性 nonce，再换 24 小时会话 token；master token 不进入 HTML。
 - `/api/*` 需要 `X-Plugin-Token`；CORS 只开给 API，HTML/静态资源不开放。
-- 浏览器登录使用独立 Profile，CDP 只监听 `127.0.0.1`；捕获 Cookie 用
-  Browser 级 `Storage.getCookies`，不调用 `Runtime.enable`；关闭时先
-  `Browser.close`，5 秒后才 kill。
+- 浏览器登录使用独立 Profile，**不开放任何调试端口**（带调试端点的 Chromium
+  会被 Turnstile 判定自动化）。关闭窗口后用 DPAPI 密钥解密 Profile 内的
+  AES-GCM Cookie；只在内存中拼接，不写日志。
 - 日志、错误、命令行参数中不出现明文 Key / Cookie / Token。
 - 远端推送要求 https 公网地址；私网/回环/链路本地一律拒绝。
 - 站点识别先做 DNS 解析，任一答案落在回环/私网/链路本地即拒绝，并拒绝

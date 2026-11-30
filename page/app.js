@@ -807,7 +807,7 @@
     const result = h("div", { class: "cred-result", hidden: true });
 
     const btnLogin = h("button", { class: "btn primary", type: "button", text: "打开浏览器登录" });
-    const btnCapture = h("button", { class: "btn ghost", type: "button", text: "我已登录，自动读取" });
+    const btnCapture = h("button", { class: "btn ghost", type: "button", text: "我已登录并关闭窗口，读取 Cookie" });
     const btnOpen = h("button", { class: "btn ghost", type: "button", text: "打开站点" });
 
     btnLogin.addEventListener("click", () =>
@@ -816,16 +816,16 @@
         const data = await api(`api/sites/${siteEnc(siteId)}/browser/login`, { method: "POST" });
         const launch = (data && data.launch) || {};
         status.textContent = launch.attached
-          ? "登录窗口已打开（调试端口已附加），请完成登录后点「自动读取」。"
-          : "登录窗口已打开，请完成登录后点「自动读取」。";
+          ? "登录窗口已在运行，请完成登录后关闭该窗口。"
+          : "登录窗口已打开（普通窗口，未启用自动化，可正常通过人机验证）。完成登录后请关闭窗口，再点下面的读取按钮。";
       }),
     );
 
     btnCapture.addEventListener("click", () =>
       runAction(btnCapture, async () => {
-        status.textContent = "正在从浏览器读取凭据…";
+        status.textContent = "正在读取专用 Profile 的 Cookie…";
         const data = await api("api/auth/browser/capture", { method: "POST", body: { siteId } });
-        status.textContent = "已读取浏览器凭据。";
+        status.textContent = "已读取浏览器 Cookie。";
         renderCapture(data);
         if (Array.isArray(data && data.tokens)) tokenSection.setTokens(data.tokens);
         else await tokenSection.load();
@@ -906,7 +906,14 @@
         "div",
         { class: "cred-block" },
         h("h4", { text: "浏览器登录" }),
-        h("p", { class: "hint muted", text: "在本机浏览器完成登录；完成后自动读取管理凭据与令牌。" }),
+        h("p", {
+          class: "hint muted",
+          text: "用独立 Profile 打开普通浏览器窗口（无调试端口，可正常过人机验证）。完成登录后关闭窗口，再读取 Cookie。",
+        }),
+        h("p", {
+          class: "hint muted",
+          text: "注意：浏览器只在关闭后落盘长期 Cookie；登录会话 Cookie（无过期时间）无法读取，此时请改用下面的 cURL 粘贴。",
+        }),
         h("div", { class: "row" }, btnLogin, btnCapture, btnOpen),
       ),
       result,

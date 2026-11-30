@@ -109,8 +109,8 @@ export default {
 | GET | `/api/sites/:id/tokens/:tokenId/key` | 按需返回单把完整 Key；POST `{apply:true}` 才写入 apiKey；不落日志 |
 | POST | `/api/sites/:id/models` | 被动模型目录；需要 API Key，绝不发 chat/completion |
 | POST | `/api/auth/parse-curl` | `{siteId,text,apply?}` 解析 bash/cmd/fetch；默认写入 mgmt/apiKey；URL 与站点 origin 不一致时 400 `curl_origin_mismatch`，不写入 |
-| POST | `/api/sites/:id/browser/login` | 用独立 Profile 打开站点登录窗口 |
-| POST | `/api/auth/browser/capture` | `{siteId}` CDP 捕获 Cookie/userId → vault.mgmt，并拉余额/脱敏令牌 |
+| POST | `/api/sites/:id/browser/login` | 用独立 Profile 打开**无调试端口**的普通登录窗口 |
+| POST | `/api/auth/browser/capture` | `{siteId}` 从已关闭的 Profile 读取 Cookie → vault.mgmt，并拉余额/脱敏令牌；窗口未关返回 `409 browser_still_open` |
 | POST | `/api/sites/:id/browser/close` | 温和关闭浏览器 |
 | POST | `/api/sites/:id/open` | `{target:"site"|"checkin"}`，后端 `explorer.exe` 打开 |
 | GET | `/api/browser/status` | 浏览器路径、独立 Profile、锁状态 |
@@ -267,19 +267,29 @@ $cipher=[System.Security.Cryptography.ProtectedData]::Protect($plain,$null,'Curr
 ## 6. 浏览器登录与捕获
 
 - 只使用系统 Edge/Chrome 的**独立 Profile**（`browser-profile/`），不碰用户日常 Profile。
-- 启动参数：`--user-data-dir=<profile>`、`--remote-debugging-port=0`（仅登录捕获时）、
-  `--no-first-run`、`--no-default-browser-check`；不添加 `--enable-automation`。
-- 端口从 `<profile>/DevToolsActivePort` 第一行读取，CDP 只连 `127.0.0.1`。
-- 捕获：Browser 级 `Storage.getCookies`；Page 级 `Runtime.evaluate` 读
-  localStorage 的 `user`（只取 id）。**不调用 `Runtime.enable`**。
-- **默认只保存 Cookie**（加 userId），不自动调用 `GET/POST /api/user/token`。
-  用户显式选中某把令牌后，`POST /api/sites/:id/tokens/:tokenId/key {apply:true}`
-  才把该把完整 Key 写入 `apiKey`。
-- 关闭：优先 CDP `Browser.close`，等待 5 秒后才 `kill()`。
+- 启动参数：`--user-data-dir=<profile>`、`--no-first-run`、`--no-default-browser-check`、
+  `--disable-background-networking`；**绝不添加任何调试端口**（`--remote-debugging-port` /
+  `-pipe`）。Chromium 一旦带调试端点，页面 `navigator.webdriver` 即为 `true`，
+  Cloudflare Turnstile 会直接判「验证失败」，因此登录窗口必须是普通窗口。
+- 捕获：**在登录窗口关闭后**读取 `<profile>/Default/Network/Cookies`：
+  - 运行中的 Chromium 会锁住该 SQLite（`EBUSY`，`esentutl` 也无法复制），
+    所以 `captureCredentials` 遇到仍在运行的会话返回 `409 browser_still_open`；
+  - 复制 `Cookies` / `-wal` / `-shm` 到临时目录后用 `Bun.sqlite` 只读打开；
+  - `v10` 值用 AES-256-GCM 解密，密钥来自 `Local State` 的
+    `os_crypt.encrypted_key`（去掉 `DPAPI` 前缀后由 PowerShell DPAPI 解包）；
+  - 明文为 `SHA-256(host_key) || value`，剥离前 32 字节；
+  - 按 host 后缀过滤，只拼当前站点 origin 的 Cookie。
+- **只保存 Cookie**，不生成访问令牌，也不读取 localStorage。
+- **已知限制**：Chromium 只在关闭时落盘长期 Cookie；登录会话 Cookie
+  （无过期时间）从不写盘，无法从 Profile 读取。此类站点请改用 cURL 粘贴，
+  或让站点把登录态写成带过期时间的 Cookie。
+- 关闭：`taskkill /PID`（不带 `/F`）发送正常退出信号，等待最多 5 秒让浏览器
+  落盘 Cookie，再 `kill()`。
 - Profile 锁：尝试重命名 `SingletonLock`/`lockfile` 探测；被占用返回
   `409 browser_profile_locked`，提示「请先关闭插件浏览器窗口」。
 - 首次选定浏览器后写入 `settings.browser.kind`，后续不再反复探测切换。
-- `BROWSER_LOGIN_STUB=1` 时不启动真实浏览器，仅供测试/E2E 注入 Mock CDP。
+- `BROWSER_LOGIN_STUB=1` 不启动真实浏览器；`BROWSER_LOGIN_STUB_COOKIES="a=b;c=d"`
+  供测试注入 Cookie，不接触真实 Profile。
 - 外链只允许 https 公网 URL，后端用 `explorer.exe <url>` 数组参数打开；
   `explorer.exe` 常返回退出码 1，**不得以此判失败**。
 

@@ -53,7 +53,7 @@ src/service/balance.ts           mgmt 优先的余额与今日变动
 src/service/store.ts             v2 凭据 CRUD、迁移清理、模板导入
 src/service/discover.ts          被动 /api/status 站点识别 + SSRF 校验
 src/service/curl.ts              bash/cmd/fetch 凭据解析（静态警告）
-src/service/browser_login.ts           Edge/Chrome 独立 Profile + CDP 捕获
+src/service/browser_login.ts           Edge/Chrome 独立 Profile + Profile Cookie 解密
 src/service/app.ts               v2 路由、CORS、鉴权、迁移/污染警告
 src/cli/checkin.ts               v1 只读退出、http_auto only、mgmt/apiKey
 page/*                           阶段二重写：两步添加 / 凭据 / 令牌 / 日志 / 双主题
@@ -88,14 +88,20 @@ chat/completion 请求。目录只读 `/models`、`/v1/models`、Gemini `/v1beta
 
 ### 浏览器与 cURL 登录
 
-- 只使用系统 Edge/Chrome 的独立 Profile；
-- `--remote-debugging-port=0`，端口从 `DevToolsActivePort` 读取；
-- Browser 级 `Storage.getCookies` + Page 级 `Runtime.evaluate`，**不调用
-  `Runtime.enable`**；
-- 关闭先 `Browser.close`，等待 5 秒再 kill；
+- 只使用系统 Edge/Chrome 的独立 Profile，**不启用任何调试端口**；
+- 捕获在窗口关闭后读取 `<profile>/Default/Network/Cookies`：复制 SQLite →
+  `Local State` 的 DPAPI 密钥 → AES-256-GCM 解密 `v10` → 去掉
+  `SHA-256(host_key)` 前缀 → 按站点 host 过滤；
+- 窗口仍在运行时返回 `409 browser_still_open`（Chromium 锁住 Cookie 库）；
+- 关闭用 `taskkill /PID`（不带 `/F`），等待 5 秒落盘再 kill；
 - Profile 被占用返回 409，提示关闭专用窗口；
 - 外链只允许 https 公网，后端 `explorer.exe` 打开；
 - cURL 支持 bash、Windows cmd `^` 续行与 `fetch(...)`，警告文本不含输入内容。
+
+**为什么去掉调试端口**：实测（Edge/Chrome 158，2026-11-30）只要带
+`--remote-debugging-port` 或 `--remote-debugging-pipe`，页面
+`navigator.webdriver` 就是 `true`；不带调试端点时为 `false`。Cloudflare
+Turnstile 据此判定自动化并显示「验证失败」，所以登录窗口必须是普通窗口。
 
 ## 3. 自动化验收
 
@@ -110,8 +116,8 @@ chat/completion 请求。目录只读 `/models`、`/v1/models`、Gemini `/v1beta
 ```
 126 pass
 0 fail
-606 expect() calls
-Ran 126 tests across 12 files. [90.88s]
+599 expect() calls
+Ran 127 tests across 12 files. [91.60s]
 $ bun scripts/build.ts
 built dist/plugin.js (1 output)
 ```
@@ -134,12 +140,14 @@ built dist/plugin.js (1 output)
 | 被动站点识别、私网/纯 http 拒绝、零凭据 | `tests/discover.test.ts` |
 | 发现前 DNS 解析、任一私网答案拒绝、IPv4-mapped IPv6 / `localhost.` 拒绝 | `tests/discover.test.ts` |
 | cURL origin 与站点不一致时 400，且不写入任何凭据 | `tests/balance-tokens.test.ts` |
-| 浏览器捕获只评估 origin 完全相等的页面目标，前缀相似不读取 | `tests/browser-login.test.ts` |
+| 登录窗口不带调试端点；`webdriver` 实测 false（Edge/Chrome 158） | 手工探针 + `tests/browser-login.test.ts` |
+| 关闭后的 Profile 解密 v10 Cookie（DPAPI 密钥 + AES-GCM + host 哈希前缀） | `tests/browser-login.test.ts` |
+| 窗口未关 / 无 Cookie 库时返回 409，不伪造凭据 | `tests/browser-login.test.ts` |
 | 人工打卡/浏览器确认不解锁 http_auto；同日 dryRun 成功后 `dryOk` 才解锁 | `tests/checkin.test.ts` |
 | Host 传入端口 0 时回退固定 4391 | `tests/unit.test.ts` |
 | 浏览器路径探测、Profile 锁探测、`BROWSER_LOGIN_STUB` | `tests/browser-login.test.ts` |
 | 真实占用 `lockfile` 返回 409「请先关闭插件浏览器窗口」 | `tests/browser-login.test.ts` |
-| Mock CDP：Cookie 域名过滤、userId、无 `Runtime.enable`、`Browser.close` | `tests/browser-login.test.ts` |
+| `BROWSER_LOGIN_STUB` 不启动真实浏览器、不开放调试端口 | `tests/browser-login.test.ts` |
 | `browser_assist` 自动确认记 `ok`，无法确认记 `manual` | `tests/checkin.test.ts` |
 | `unauthenticated` / `needs_relogin` / `apikey_invalid` 分流 | `src/service/store.ts` + 测试 |
 | `/api/auth/parse-curl` 写入 mgmt/apiKey、响应不含明文 | `tests/balance-tokens.test.ts` |
@@ -226,8 +234,10 @@ I/O 异步且有超时；签到脱离 host 的场景由 `src/cli/checkin.ts` + �
    请先用 `manual_link` + dryRun 观察 `logs.jsonl`。
 2. **`provider add` 的 Key 只能走 argv**：Magpie 0.1.5085 不支持 stdin；日志
    只记录脱敏命令。
-3. **远程 CDP 仅用于本机**：调试端口只绑 `127.0.0.1`，Profile 独立；不读取
-   用户日常浏览器数据。
+3. **浏览器登录窗口是普通窗口**：不带任何调试端点（否则 Turnstile 判定
+   自动化）。代价是 Cookie 只能在窗口关闭后从 Profile 落盘文件读取，且
+   登录会话 Cookie（无过期时间）不会落盘；此类站点需改用 cURL 粘贴。
+   Profile 独立，不读取用户日常浏览器数据。
 4. **DNS rebinding 残余窗口**：发现流程现在会先解析主机，任一答案命中
    回环/私网/链路本地即拒绝，并拒绝 IPv4-mapped/compatible IPv6 字面量；
    重定向不跟随。但 Bun `fetch` 无法把连接固定到已校验的 IP，校验与请求之间

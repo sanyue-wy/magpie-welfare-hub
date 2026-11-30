@@ -3594,15 +3594,17 @@ function safeHost(origin) {
 }
 
 // src/service/browser_login.ts
-import { access as access3, mkdir as mkdir4, readFile as readFile6, rename as rename3, rm } from "fs/promises";
+import { access as access3, copyFile as copyFile2, mkdir as mkdir4, mkdtemp, readFile as readFile6, rename as rename3, rm, stat as stat2 } from "fs/promises";
+import { tmpdir } from "os";
 import { join as join3 } from "path";
+import { Database } from "bun:sqlite";
 var sessions = new Map;
 function browserCandidates(env = process.env) {
   const roots = [
     env["PROGRAMFILES(X86)"],
     env.PROGRAMFILES,
     env.LOCALAPPDATA
-  ].filter((x) => !!x);
+  ].filter((x) => Boolean(x));
   const out = [];
   for (const root of roots) {
     add(out, "edge", join3(root, "Microsoft", "Edge", "Application", "msedge.exe"));
@@ -3685,26 +3687,14 @@ async function isProfileLocked(profileDir) {
   }
   return false;
 }
-async function launchLogin(paths, settings, url, opts = {}) {
+async function launchLogin(paths, settings, url) {
   const existing = sessions.get("login");
   if (existing && await pidAlive(existing.pid)) {
-    if (opts.debug === false) {
-      throw new ApiError(409, "browser_profile_locked", "\u8BF7\u5148\u5173\u95ED\u63D2\u4EF6\u6D4F\u89C8\u5668\u7A97\u53E3\uFF08\u767B\u5F55\u7A97\u53E3\u4ECD\u5360\u7528\u4E13\u7528 Profile\uFF09");
-    }
-    return { pid: existing.pid, profileDir: existing.profileDir, debugPort: existing.port, attached: false };
+    return { pid: existing.pid, profileDir: existing.profileDir, debugPort: null, attached: true };
   }
   await mkdir4(paths.browserProfile, { recursive: true });
-  const debug = opts.debug !== false;
-  const portFile = join3(paths.browserProfile, "DevToolsActivePort");
   if (process.env.BROWSER_LOGIN_STUB === "1") {
-    return {
-      pid: null,
-      profileDir: paths.browserProfile,
-      debugPort: debug ? await readDevToolsPort(portFile) : null,
-      attached: false,
-      kind: null,
-      stub: true
-    };
+    return { pid: null, profileDir: paths.browserProfile, debugPort: null, attached: false, kind: null, stub: true };
   }
   if (await isProfileLocked(paths.browserProfile)) {
     throw new ApiError(409, "browser_profile_locked", "\u8BF7\u5148\u5173\u95ED\u63D2\u4EF6\u6D4F\u89C8\u5668\u7A97\u53E3\uFF08\u4E13\u7528 Profile \u6B63\u88AB\u5360\u7528\uFF09");
@@ -3713,142 +3703,218 @@ async function launchLogin(paths, settings, url, opts = {}) {
   if (!browser) {
     throw new ApiError(409, "browser_not_found", "\u672A\u627E\u5230 Edge \u6216 Chrome\uFF1B\u8BF7\u5B89\u88C5\u6D4F\u89C8\u5668\uFF0C\u6216\u5728\u8BBE\u7F6E\u91CC\u586B\u5199\u6D4F\u89C8\u5668\u53EF\u6267\u884C\u6587\u4EF6\u8DEF\u5F84");
   }
-  if (debug)
-    await rm(portFile, { force: true }).catch(() => {});
   const args = [
     `--user-data-dir=${paths.browserProfile}`,
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-networking",
-    ...debug ? ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"] : [],
     url || "about:blank"
   ];
   const child = spawnDetached(browser.path, args);
   if (!child)
     throw new ApiError(500, "browser_spawn_failed", "\u6D4F\u89C8\u5668\u542F\u52A8\u5931\u8D25");
-  let port = null;
-  if (debug) {
-    port = await waitForDevToolsPort(portFile, settings.loginTimeoutMs);
-    if (!port) {
-      await closeChild(child);
-      throw new ApiError(502, "browser_debug_unavailable", "\u6D4F\u89C8\u5668\u767B\u5F55\u7A97\u53E3\u672A\u5F00\u653E\u8C03\u8BD5\u7AEF\u53E3\uFF1B\u8BF7\u91CD\u8BD5");
-    }
-    sessions.set("login", { child, pid: child.pid ?? 0, port, profileDir: paths.browserProfile });
-  }
-  return {
-    pid: child.pid ?? null,
-    profileDir: paths.browserProfile,
-    debugPort: port,
-    attached: false,
-    kind: browser.kind
-  };
+  sessions.set("login", { child, pid: child.pid ?? 0, profileDir: paths.browserProfile });
+  return { pid: child.pid ?? null, profileDir: paths.browserProfile, debugPort: null, attached: false, kind: browser.kind };
 }
 async function launchAssist(paths, settings, url) {
-  return launchLogin(paths, settings, url, { debug: false });
+  return launchLogin(paths, settings, url);
 }
 async function captureCredentials(paths, site, opts = {}) {
+  if (process.env.BROWSER_LOGIN_STUB === "1" && process.env.BROWSER_LOGIN_STUB_COOKIES) {
+    const cookies = parseStubCookies(process.env.BROWSER_LOGIN_STUB_COOKIES);
+    return buildCapture(site, cookies, []);
+  }
   const session = sessions.get("login");
-  const port = session?.port ?? await readDevToolsPort(join3(paths.browserProfile, "DevToolsActivePort"));
-  if (!port) {
-    throw new ApiError(409, "browser_not_logged_in", "\u6CA1\u6709\u53EF\u7528\u7684\u6D4F\u89C8\u5668\u767B\u5F55\u4F1A\u8BDD\uFF1B\u8BF7\u5148\u6253\u5F00\u767B\u5F55\u7A97\u53E3");
+  if (session && await pidAlive(session.pid)) {
+    throw new ApiError(409, "browser_still_open", "\u8BF7\u5148\u5173\u95ED\u63D2\u4EF6\u767B\u5F55\u7A97\u53E3\uFF0C\u518D\u70B9\u300C\u6211\u5DF2\u767B\u5F55\uFF0C\u8BFB\u53D6 Cookie\u300D\u2014\u2014\u6D4F\u89C8\u5668\u8FD0\u884C\u65F6\u4F1A\u9501\u4F4F Cookie \u6570\u636E\u5E93");
   }
-  const timeoutMs = opts.timeoutMs ?? 15000;
-  const versionRes = await fetch(`http://127.0.0.1:${port}/json/version`, {
-    signal: AbortSignal.timeout(timeoutMs)
-  });
-  if (!versionRes.ok)
-    throw new ApiError(502, "browser_cdp_failed", `\u6D4F\u89C8\u5668\u8C03\u8BD5\u7AEF\u70B9\u8FD4\u56DE ${versionRes.status}`);
-  const version = await versionRes.json();
-  const browserWs = version?.webSocketDebuggerUrl;
-  if (!browserWs)
-    throw new ApiError(502, "browser_cdp_failed", "\u6D4F\u89C8\u5668\u8C03\u8BD5\u7AEF\u70B9\u7F3A\u5C11 WebSocket \u5730\u5740");
+  return captureFromProfile(paths.browserProfile, site, { timeoutMs: opts.timeoutMs });
+}
+async function captureFromProfile(profileDir, site, opts = {}) {
+  const dbPath = await waitForCookieDb(profileDir, opts.timeoutMs ?? 8000);
+  if (!dbPath) {
+    throw new ApiError(409, "browser_not_logged_in", "\u6CA1\u6709\u627E\u5230\u767B\u5F55\u7A97\u53E3\u7559\u4E0B\u7684 Cookie\uFF1B\u8BF7\u5148\u6253\u5F00\u767B\u5F55\u7A97\u53E3\u5E76\u5B8C\u6210\u767B\u5F55");
+  }
   const warnings = [];
-  const cookies = [];
-  const browser = await Cdp.connect(browserWs, timeoutMs);
-  try {
-    const result = await browser.send("Storage.getCookies", {});
-    if (Array.isArray(result?.cookies))
-      cookies.push(...result.cookies);
-  } finally {
-    await browser.close();
+  const cookies = await readProfileCookies(profileDir, dbPath, opts.aesKey);
+  if (!cookies.length)
+    warnings.push("\u672A\u5728\u4E13\u7528 Profile \u4E2D\u627E\u5230\u53EF\u8BFB Cookie\uFF1B\u8BF7\u786E\u8BA4\u5DF2\u5728\u767B\u5F55\u7A97\u53E3\u5B8C\u6210\u767B\u5F55");
+  if (!cookies.some((c) => c.hostKey.toLowerCase().replace(/^\./, "").endsWith(hostOf(site.origin)))) {
+    warnings.push("Cookie \u4E2D\u6CA1\u6709\u5F53\u524D\u7AD9\u70B9\u7684\u6761\u76EE\uFF1B\u8BF7\u786E\u8BA4\u6253\u5F00\u7684\u662F\u8BE5\u7AD9\u70B9\u7684\u767B\u5F55\u7A97\u53E3");
   }
-  let userId = "";
-  try {
-    const listRes = await fetch(`http://127.0.0.1:${port}/json/list`, {
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-    const targets = await listRes.json();
-    const page = targets.find((t) => {
-      if (t?.type !== "page")
-        return false;
-      try {
-        const target = new URL(String(t.url ?? ""));
-        return !target.username && !target.password && target.origin === site.origin;
-      } catch {
-        return false;
-      }
-    });
-    if (page?.webSocketDebuggerUrl) {
-      const target = await Cdp.connect(page.webSocketDebuggerUrl, timeoutMs);
-      try {
-        const evaluated = await target.send("Runtime.evaluate", {
-          expression: "(()=>{try{const u=JSON.parse(localStorage.getItem('user')||sessionStorage.getItem('user')||'null');return u?{id:u.id,userId:u.user_id}:null}catch{return null}})()",
-          returnByValue: true
-        });
-        const value = evaluated?.result?.value;
-        if (value && typeof value === "object") {
-          userId = String(value.id ?? value.userId ?? "");
-        }
-      } finally {
-        await target.close();
-      }
-    }
-  } catch (err) {
-    warnings.push(`\u8BFB\u53D6\u9875\u9762 localStorage \u5931\u8D25\uFF1A${String(err?.message ?? err).slice(0, 120)}`);
-  }
+  return buildCapture(site, cookies, warnings);
+}
+function buildCapture(site, cookies, warnings) {
   const cookie = cookieHeaderFor(site.origin, cookies);
-  if (!cookie)
+  if (!cookie && !warnings.some((w) => w.includes("Cookie"))) {
     warnings.push("\u672A\u6355\u83B7\u5230\u7AD9\u70B9 Cookie\uFF1B\u8BF7\u786E\u8BA4\u5DF2\u5728\u767B\u5F55\u7A97\u53E3\u5B8C\u6210\u767B\u5F55");
-  if (!userId)
-    warnings.push("\u672A\u6355\u83B7\u5230\u7528\u6237 ID\uFF1B\u4E2A\u522B\u7AD9\u70B9\u53EF\u80FD\u8981\u6C42 New-Api-User");
-  await closeLoginBrowser(paths);
+  }
   return {
     mgmt: {
       ...cookie ? { cookie } : {},
-      ...userId ? { userId } : {},
       updatedAt: new Date().toISOString()
     },
     warnings
   };
 }
+function parseStubCookies(raw) {
+  const out = [];
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0)
+      continue;
+    const name = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    if (name && value)
+      out.push({ hostKey: "stub.example", name, value });
+  }
+  return out;
+}
+function hostOf(origin) {
+  try {
+    return new URL(origin).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+function profileCookieDb(profileDir) {
+  return join3(profileDir, "Default", "Network", "Cookies");
+}
+async function waitForCookieDb(profileDir, timeoutMs) {
+  const dbPath = profileCookieDb(profileDir);
+  const limit = Date.now() + Math.min(Math.max(timeoutMs, 1000), 20000);
+  while (Date.now() < limit) {
+    try {
+      const info = await stat2(dbPath);
+      if (info.isFile() && info.size > 0) {
+        const copy = await tryCopy(dbPath, profileDir);
+        if (copy) {
+          await rm(copy, { force: true }).catch(() => {});
+          return dbPath;
+        }
+      }
+    } catch {}
+    await Bun.sleep(200);
+  }
+  return null;
+}
+async function tryCopy(dbPath, profileDir) {
+  const scratch = await mkdtemp(join3(tmpdir(), "wh-cookie-copy-"));
+  const dest = join3(scratch, "Cookies");
+  try {
+    await copyFile2(dbPath, dest);
+    return dest;
+  } catch {
+    await rm(scratch, { recursive: true, force: true }).catch(() => {});
+    return null;
+  }
+}
+async function readProfileCookies(profileDir, dbPath, injectedKey) {
+  const scratch = await mkdtemp(join3(tmpdir(), "wh-cookie-"));
+  try {
+    for (const name of ["Cookies", "Cookies-wal", "Cookies-shm"]) {
+      await copyFile2(join3(profileDir, "Default", "Network", name), join3(scratch, name)).catch(() => {});
+    }
+    const db = new Database(join3(scratch, "Cookies"), { readonly: true });
+    let rows;
+    try {
+      rows = db.query("select host_key, name, hex(encrypted_value) as encrypted_value from cookies").all();
+    } finally {
+      db.close();
+    }
+    const key = injectedKey ?? await profileAesKey(profileDir);
+    const out = [];
+    for (const row of rows) {
+      const value = await decryptCookieValue(key, row.host_key, row.encrypted_value);
+      if (value !== null)
+        out.push({ hostKey: String(row.host_key ?? ""), name: String(row.name ?? ""), value });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    await rm(scratch, { recursive: true, force: true }).catch(() => {});
+  }
+}
+async function profileAesKey(profileDir) {
+  try {
+    const raw = await readFile6(join3(profileDir, "Local State"), "utf8");
+    const local = JSON.parse(raw);
+    const encoded = local?.os_crypt?.encrypted_key;
+    if (typeof encoded !== "string" || !encoded)
+      return null;
+    const wrapped = Buffer.from(encoded, "base64");
+    if (wrapped.subarray(0, 5).toString() !== "DPAPI")
+      return null;
+    const plain = await dpapiUnprotect(wrapped.subarray(5));
+    return plain && plain.length ? plain : null;
+  } catch {
+    return null;
+  }
+}
+async function dpapiUnprotect(cipher) {
+  if (process.platform !== "win32")
+    return null;
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "Add-Type -AssemblyName System.Security",
+    "$in=[Console]::In.ReadToEnd().Trim()",
+    "$cipher=[Convert]::FromBase64String($in)",
+    "$plain=[System.Security.Cryptography.ProtectedData]::Unprotect($cipher,$null,'CurrentUser')",
+    "[Console]::Out.Write([Convert]::ToBase64String($plain))"
+  ].join(`
+`);
+  const result = await runProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { stdin: cipher.toString("base64"), timeoutMs: 20000 });
+  if (result.spawnError || result.timedOut || result.code !== 0)
+    return null;
+  const out = result.stdout.trim();
+  if (!out)
+    return null;
+  try {
+    return Buffer.from(out, "base64");
+  } catch {
+    return null;
+  }
+}
+async function decryptCookieValue(key, hostKey, hexValue) {
+  if (!key || !hexValue)
+    return null;
+  let buf;
+  try {
+    buf = Buffer.from(hexValue, "hex");
+  } catch {
+    return null;
+  }
+  const prefix = buf.subarray(0, 3).toString();
+  if (prefix !== "v10" || buf.length < 15 + 16)
+    return null;
+  try {
+    const subtle = crypto.subtle;
+    const imported = await subtle.importKey("raw", key, "AES-GCM", false, ["decrypt"]);
+    const plain = Buffer.from(await subtle.decrypt({ name: "AES-GCM", iv: buf.subarray(3, 15) }, imported, buf.subarray(15)));
+    const digest = Buffer.from(await subtle.digest("SHA-256", Buffer.from(hostKey)));
+    if (plain.length >= 32 && plain.subarray(0, 32).equals(digest)) {
+      return plain.subarray(32).toString("utf8");
+    }
+    return plain.toString("utf8");
+  } catch {
+    return null;
+  }
+}
 async function closeLoginBrowser(paths) {
   const session = sessions.get("login");
-  const port = session?.port ?? (paths ? await readDevToolsPort(join3(paths.browserProfile, "DevToolsActivePort")) : null);
-  if (!port) {
-    if (session)
-      sessions.delete("login");
+  if (!session) {
+    if (paths)
+      await rm(join3(paths.browserProfile, "DevToolsActivePort"), { force: true }).catch(() => {});
     return;
   }
-  if (session)
-    sessions.delete("login");
-  try {
-    const versionRes = await fetch(`http://127.0.0.1:${port}/json/version`, {
-      signal: AbortSignal.timeout(2000)
-    });
-    const version = await versionRes.json();
-    if (version?.webSocketDebuggerUrl) {
-      const cdp = await Cdp.connect(version.webSocketDebuggerUrl, 5000);
-      try {
-        await cdp.send("Browser.close", {});
-      } catch {}
-      await cdp.close().catch(() => {});
-    }
-  } catch {}
-  if (session) {
-    await waitExit(session.child, 5000);
-    if (await pidAlive(session.pid))
-      await closeChild(session.child);
+  sessions.delete("login");
+  if (await pidAlive(session.pid)) {
+    await runProcess("taskkill.exe", ["/PID", String(session.pid)], { timeoutMs: 5000 }).catch(() => null);
   }
+  await waitExit(session.child, 5000);
+  if (await pidAlive(session.pid))
+    await closeChild(session.child);
 }
 async function openExternal(url) {
   if (process.platform !== "win32") {
@@ -3860,14 +3926,11 @@ async function openExternal(url) {
   child.unref?.();
 }
 function cookieHeaderFor(origin, cookies) {
-  let host = "";
-  try {
-    host = new URL(origin).hostname.toLowerCase();
-  } catch {
+  const host = hostOf(origin);
+  if (!host)
     return "";
-  }
   const pairs = cookies.filter((c) => {
-    const domain = String(c.domain ?? "").toLowerCase().replace(/^\./, "");
+    const domain = c.hostKey.toLowerCase().replace(/^\./, "");
     return domain === host || host.endsWith(`.${domain}`);
   }).filter((c) => c.name && c.value !== undefined).map((c) => `${c.name}=${c.value}`);
   return pairs.join("; ");
@@ -3887,120 +3950,27 @@ function spawnDetached(exe, args) {
     return null;
   }
 }
-async function waitForDevToolsPort(file, timeoutMs) {
-  const limit = Date.now() + Math.min(Math.max(timeoutMs, 3000), 30000);
-  while (Date.now() < limit) {
-    const port = await readDevToolsPort(file);
-    if (port)
-      return port;
-    await Bun.sleep(150);
-  }
-  return null;
-}
-async function readDevToolsPort(file) {
-  try {
-    const raw = await readFile6(file, "utf8");
-    const first = raw.split(/\r?\n/)[0]?.trim();
-    const port = Number(first);
-    return Number.isInteger(port) && port > 0 && port < 65536 ? port : null;
-  } catch {
-    return null;
-  }
-}
 async function pidAlive(pid) {
   if (!pid)
     return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return err?.code === "EPERM";
   }
 }
 async function waitExit(child, timeoutMs) {
-  const exited = child?.exited;
-  if (!exited || typeof exited.then !== "function")
+  if (!child)
     return;
-  await Promise.race([exited.catch(() => {}), Bun.sleep(timeoutMs)]);
+  try {
+    await Promise.race([child.exited, Bun.sleep(timeoutMs)]);
+  } catch {}
 }
 async function closeChild(child) {
   try {
     child?.kill?.();
   } catch {}
-}
-
-class Cdp {
-  ws;
-  id = 0;
-  pending = new Map;
-  constructor(ws) {
-    this.ws = ws;
-  }
-  static async connect(url, timeoutMs) {
-    const ws = new WebSocket(url);
-    const client = new Cdp(ws);
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("CDP \u8FDE\u63A5\u8D85\u65F6")), timeoutMs);
-      ws.addEventListener("open", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      ws.addEventListener("error", () => {
-        clearTimeout(timer);
-        reject(new Error("CDP \u8FDE\u63A5\u5931\u8D25"));
-      });
-    });
-    ws.addEventListener("message", (event) => {
-      let msg;
-      try {
-        msg = JSON.parse(String(event.data));
-      } catch {
-        return;
-      }
-      if (typeof msg.id !== "number")
-        return;
-      const pending = client.pending.get(msg.id);
-      if (!pending)
-        return;
-      client.pending.delete(msg.id);
-      if (msg.error)
-        pending.reject(new Error(String(msg.error.message ?? "CDP \u9519\u8BEF")));
-      else
-        pending.resolve(msg.result);
-    });
-    return client;
-  }
-  send(method, params) {
-    const id = ++this.id;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP ${method} \u8D85\u65F6`));
-      }, 1e4);
-      this.pending.set(id, {
-        resolve: (v) => {
-          clearTimeout(timer);
-          resolve(v);
-        },
-        reject: (e) => {
-          clearTimeout(timer);
-          reject(e);
-        }
-      });
-      try {
-        this.ws.send(JSON.stringify({ id, method, params }));
-      } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(new Error(String(err?.message ?? err)));
-      }
-    });
-  }
-  async close() {
-    try {
-      this.ws.close();
-    } catch {}
-  }
 }
 
 // src/service/app.ts
