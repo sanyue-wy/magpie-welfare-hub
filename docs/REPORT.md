@@ -44,7 +44,7 @@ CLI 原始输出已脱敏保存在 `tests/fixtures/`。
 ```
 src/shared/types.ts              v2 模型：mgmt/apiKey、4 种签到、Catalog
 src/shared/vault.ts              DPAPI v2 + v1 一次性迁移 + vault.v1.bak
-src/shared/settings.ts           登录超时、浏览器路径；移除探活限流
+src/shared/settings.ts           签到/CLI 超时、浏览器路径、远端中转；移除探活限流
 src/shared/paths.ts              catalog.json、vault.v1.bak、browser-profile
 src/shared/validate.ts           4 种签到模式、manual_only -> manual_link
 src/service/catalog.ts           被动模型目录 + 远端资格；替代 probe.ts
@@ -114,10 +114,10 @@ Turnstile 据此判定自动化并显示「验证失败」，所以登录窗口�
 真实输出（2026-11-30，阶段二完成后）：
 
 ```
-126 pass
+127 pass
 0 fail
 599 expect() calls
-Ran 127 tests across 12 files. [91.60s]
+Ran 127 tests across 12 files. [95.78s]
 $ bun scripts/build.ts
 built dist/plugin.js (1 output)
 ```

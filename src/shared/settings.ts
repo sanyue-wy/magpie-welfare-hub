@@ -5,7 +5,6 @@ import { clampNumber, isPlainObject } from "./validate.ts";
 export const DEFAULT_SETTINGS: Settings = {
   checkinTimeoutMs: 15_000,
   cliTimeoutMs: 30_000,
-  loginTimeoutMs: 600_000,
   browser: {
     kind: "auto",
     executablePath: "",
@@ -48,12 +47,6 @@ export function mergeSettings(base: Settings, patch: unknown): Settings {
       60_000,
     ),
     cliTimeoutMs: clampNumber(p.cliTimeoutMs ?? base.cliTimeoutMs, base.cliTimeoutMs, 1_000, 120_000),
-    loginTimeoutMs: clampNumber(
-      p.loginTimeoutMs ?? base.loginTimeoutMs,
-      base.loginTimeoutMs,
-      30_000,
-      1_800_000,
-    ),
     browser: {
       kind: kind === "edge" || kind === "chrome" ? kind : "auto",
       executablePath:

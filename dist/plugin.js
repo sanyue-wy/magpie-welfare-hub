@@ -648,7 +648,6 @@ function normalizeCheckinMode(raw, fallback = "manual_link") {
 var DEFAULT_SETTINGS = {
   checkinTimeoutMs: 15000,
   cliTimeoutMs: 30000,
-  loginTimeoutMs: 600000,
   browser: {
     kind: "auto",
     executablePath: ""
@@ -683,7 +682,6 @@ function mergeSettings(base, patch) {
   return {
     checkinTimeoutMs: clampNumber(p.checkinTimeoutMs ?? base.checkinTimeoutMs, base.checkinTimeoutMs, 1000, 60000),
     cliTimeoutMs: clampNumber(p.cliTimeoutMs ?? base.cliTimeoutMs, base.cliTimeoutMs, 1000, 120000),
-    loginTimeoutMs: clampNumber(p.loginTimeoutMs ?? base.loginTimeoutMs, base.loginTimeoutMs, 30000, 1800000),
     browser: {
       kind: kind === "edge" || kind === "chrome" ? kind : "auto",
       executablePath: typeof browser.executablePath === "string" ? browser.executablePath.trim() : base.browser.executablePath

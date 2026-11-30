@@ -95,7 +95,7 @@ describe("settings merge", () => {
       remote: { localPort: 70000, sshHost: "Other", connect: false, evil: "x" },
     });
     expect((s as any).probeLimitPerHour).toBeUndefined();
-    expect(s.loginTimeoutMs).toBe(1_800_000);
+    expect((s as any).loginTimeoutMs).toBeUndefined();
     expect(s.browser.kind).toBe("auto");
     expect(s.browser.executablePath).toContain("msedge");
     expect((s.browser as any).evil).toBeUndefined();

@@ -131,7 +131,6 @@ export interface BrowserSettings {
 export interface Settings {
   checkinTimeoutMs: number;
   cliTimeoutMs: number;
-  loginTimeoutMs: number;
   browser: BrowserSettings;
   remote: RemoteSettings;
 }

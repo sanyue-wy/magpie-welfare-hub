@@ -1436,7 +1436,6 @@
     if (!s) return;
     setVal("checkin-timeout", Number.isFinite(s.checkinTimeoutMs) ? s.checkinTimeoutMs : 15000);
     setVal("cli-timeout", Number.isFinite(s.cliTimeoutMs) ? s.cliTimeoutMs : 30000);
-    setVal("login-timeout", Number.isFinite(s.loginTimeoutMs) ? s.loginTimeoutMs : 600000);
     setVal("browser-kind", (s.browser && s.browser.kind) || "auto");
     setVal("browser-exec-path", (s.browser && s.browser.executablePath) || "");
     const r = s.remote || {};
@@ -1499,7 +1498,6 @@
     const settings = {
       checkinTimeoutMs: num(val("checkin-timeout"), 15000),
       cliTimeoutMs: num(val("cli-timeout"), 30000),
-      loginTimeoutMs: num(val("login-timeout"), 600000),
       browser: {
         kind: val("browser-kind"),
         executablePath: val("browser-exec-path").trim(),
