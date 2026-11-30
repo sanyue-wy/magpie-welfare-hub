@@ -141,9 +141,40 @@ describe("browser resolution and profile lock probing", () => {
       cdp.server.stop(true);
     }
   });
+
+  test("capture ignores a page target whose origin only shares a prefix", async () => {
+    dir = await tempDir("wh-browser-");
+    const paths = pathsFor(dir);
+    await mkdir(paths.browserProfile, { recursive: true });
+    const cdp = mockCdp("https://cat.example.evil.test/console");
+    try {
+      await writeFile(join(paths.browserProfile, "DevToolsActivePort"), `${cdp.port}\n/ws/browser`);
+      process.env.BROWSER_LOGIN_STUB = "1";
+      const result = await captureCredentials(paths, {
+        id: "cat2",
+        remoteId: "cat2",
+        name: "Cat",
+        origin: "https://cat.example",
+        baseUrl: "https://cat.example",
+        siteType: "new-api",
+        proto: "openai",
+        checkinMode: "manual_link",
+        deployTarget: "local_only",
+        quotaPerUsd: 500_000,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      });
+      expect(result.mgmt.cookie).toBe("session=cookie-secret");
+      expect(result.mgmt.userId).toBeUndefined();
+      expect(cdp.commands).not.toContain("Runtime.evaluate");
+    } finally {
+      delete process.env.BROWSER_LOGIN_STUB;
+      cdp.server.stop(true);
+    }
+  });
 });
 
-function mockCdp(): { server: any; port: number; commands: string[]; httpPaths: string[] } {
+function mockCdp(targetUrl = "https://cat.example/console"): { server: any; port: number; commands: string[]; httpPaths: string[] } {
   const commands: string[] = [];
   const httpPaths: string[] = [];
   let server: any;
@@ -160,7 +191,7 @@ function mockCdp(): { server: any; port: number; commands: string[]; httpPaths: 
         return json([
           {
             type: "page",
-            url: "https://cat.example/console",
+            url: targetUrl,
             webSocketDebuggerUrl: `ws://127.0.0.1:${server.port}/ws/page`,
           },
         ]);

@@ -37,7 +37,7 @@ export function parseHttpUrl(
 }
 
 export function isPrivateHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (host === "localhost" || host === "::1" || host === "0.0.0.0") return true;
   if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;
   if (PRIVATE_V4.some((re) => re.test(host))) return true;

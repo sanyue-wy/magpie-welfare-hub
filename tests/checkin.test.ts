@@ -101,6 +101,29 @@ describe("http_auto gate and manual punch idempotency", () => {
     expect(allowed.json.site.checkinMode).toBe("http_auto");
   });
 
+  test("a manual punch or browser confirmation does not unlock http_auto", async () => {
+    const { app, origin } = await setup(() => json({ success: true }));
+    await createSite(app, { origin, id: "gate-manual" });
+    const punch = await api(app, "/api/sites/gate-manual/manual-checkin", { method: "POST", body: {} });
+    expect(punch.status).toBe(200);
+    expect(punch.json.result.status).toBe("manual");
+
+    const denied = await api(app, "/api/sites/gate-manual", {
+      method: "PATCH",
+      body: { checkinMode: "http_auto" },
+    });
+    expect(denied.status).toBe(409);
+    expect(denied.json.error.code).toBe("dry_run_required");
+
+    const dry = await api(app, "/api/sites/gate-manual/checkin", { method: "POST", body: { dryRun: true } });
+    expect(dry.json.result.ok).toBe(true);
+    const allowed = await api(app, "/api/sites/gate-manual", {
+      method: "PATCH",
+      body: { checkinMode: "http_auto" },
+    });
+    expect(allowed.status).toBe(200);
+  });
+
   test("creating a site directly as http_auto is rejected", async () => {
     const { app, origin } = await setup(() => json({ success: true }));
     const r = await api(app, "/api/sites", {

@@ -570,7 +570,7 @@ function parseHttpUrl(raw, opts = {}) {
   return { url };
 }
 function isPrivateHost(hostname) {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (host === "localhost" || host === "::1" || host === "0.0.0.0")
     return true;
   if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal"))
@@ -823,7 +823,7 @@ class SiteStore {
     if (next.checkinMode === "http_auto" && existing.checkinMode !== "http_auto") {
       const state = await this.checkinState(id);
       const rec = state.days?.[dayKey(this.deps.now())];
-      if (rec?.status !== "dry" && rec?.status !== "ok" && rec?.status !== "manual") {
+      if (rec?.status !== "dry" && rec?.dryOk !== true) {
         throw new ApiError(409, "dry_run_required", "\u5207\u6362\u5230 http_auto \u524D\u5FC5\u987B\u5148\u5B8C\u6210\u4E00\u6B21\u5F53\u65E5 dryRun \u6210\u529F");
       }
     }
@@ -931,7 +931,7 @@ class SiteStore {
         streak: state.streak ?? 0,
         lastOkDay: state.lastDay ?? null,
         lastFailDay: lastFailDay(state),
-        dryRunOkToday: record?.status === "dry"
+        dryRunOkToday: record?.status === "dry" || record?.dryOk === true
       },
       remoteEligible: false
     };
@@ -1672,11 +1672,17 @@ async function record(ctx, site, today, status, source, note, preserveStreak) {
   const current = await ctx.store.checkinState(site.id);
   const days = { ...current.days };
   const prev = days[today];
+  if (status === "dry" && isDone(prev?.status)) {
+    if (prev?.dryOk)
+      return current;
+    days[today] = { ...prev, dryOk: true };
+    const verified = { ...current, days };
+    await ctx.store.writeCheckinState(site.id, verified);
+    return verified;
+  }
   if (isDone(prev?.status) && !isDone(status))
     return current;
   const at = new Date(ctx.now()).toISOString();
-  if (status === "dry" && isDone(prev?.status))
-    return current;
   let streak = current.streak;
   let lastDay = current.lastDay;
   if (isDone(status)) {
@@ -1693,7 +1699,8 @@ async function record(ctx, site, today, status, source, note, preserveStreak) {
     status,
     at,
     source,
-    ...note ? { note: redact(note).slice(0, 500) } : {}
+    ...note ? { note: redact(note).slice(0, 500) } : {},
+    ...status === "dry" ? { dryOk: true } : {}
   };
   const next = { lastDay, streak, days };
   await ctx.store.writeCheckinState(site.id, next);
@@ -3440,7 +3447,7 @@ async function defaultResolve(hostname) {
   return rows.map((row) => ({ address: row.address, family: row.family }));
 }
 async function assertPublicResolution(origin, resolveHost) {
-  const host = new URL(origin).hostname.replace(/^\[|\]$/g, "");
+  const host = new URL(origin).hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
   let rows;
   try {
     rows = await resolveHost(host);
@@ -3771,7 +3778,16 @@ async function captureCredentials(paths, site, opts = {}) {
       signal: AbortSignal.timeout(timeoutMs)
     });
     const targets = await listRes.json();
-    const page = targets.find((t) => t?.type === "page" && String(t.url ?? "").startsWith(site.origin));
+    const page = targets.find((t) => {
+      if (t?.type !== "page")
+        return false;
+      try {
+        const target = new URL(String(t.url ?? ""));
+        return !target.username && !target.password && target.origin === site.origin;
+      } catch {
+        return false;
+      }
+    });
     if (page?.webSocketDebuggerUrl) {
       const target = await Cdp.connect(page.webSocketDebuggerUrl, timeoutMs);
       try {
@@ -4360,7 +4376,7 @@ async function createApp(opts = {}) {
       const parsed = parseCurlOrFetch(text);
       const warnings = [...parsed.warnings];
       if (parsed.origin && parsed.origin !== site.origin) {
-        warnings.push(`cURL \u7684\u7AD9\u70B9 ${parsed.origin} \u4E0E\u5F53\u524D\u7AD9\u70B9 ${site.origin} \u4E0D\u4E00\u81F4\uFF0C\u8BF7\u786E\u8BA4`);
+        return jsonError(400, "curl_origin_mismatch", `cURL \u7684\u7AD9\u70B9 ${parsed.origin} \u4E0E\u5F53\u524D\u7AD9\u70B9 ${site.origin} \u4E0D\u4E00\u81F4\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165`, undefined, headers);
       }
       const hasMgmt = !!(parsed.accessToken || parsed.cookie || parsed.userId);
       if (body.apply !== false && (hasMgmt || parsed.apiKey)) {
@@ -4818,13 +4834,16 @@ async function readBody(request) {
 var starting = null;
 async function startService(options = {}) {
   if (!starting) {
-    const port = Number(options.port ?? process.env.MAGPIE_WELFARE_HUB_PORT ?? 4391);
-    starting = createApp({ port: Number.isInteger(port) ? port : 4391 }).catch((err) => {
+    starting = createApp({ port: configuredPort(options) }).catch((err) => {
       starting = null;
       throw err;
     });
   }
   return starting;
+}
+function configuredPort(options = {}) {
+  const raw = Number(options.port ?? process.env.MAGPIE_WELFARE_HUB_PORT ?? 4391);
+  return Number.isInteger(raw) && raw > 0 && raw <= 65535 ? raw : 4391;
 }
 var plugin = {
   id: "magpie-welfare-hub",
@@ -4833,7 +4852,7 @@ var plugin = {
       await startService(options ?? {});
       return {};
     } catch (err) {
-      const port = Number(options?.port ?? process.env.MAGPIE_WELFARE_HUB_PORT ?? 4391);
+      const port = configuredPort(options ?? {});
       if (await attachIfRunning(port)) {
         console.warn(`[welfare-hub] attaching to the existing Service on 127.0.0.1:${port}`);
         return {};
@@ -4861,6 +4880,7 @@ async function attachIfRunning(port) {
 }
 var service_default = plugin;
 export {
+  configuredPort,
   service_default as default,
   startService
 };

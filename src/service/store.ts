@@ -157,7 +157,9 @@ export class SiteStore {
     if (next.checkinMode === "http_auto" && existing.checkinMode !== "http_auto") {
       const state = await this.checkinState(id);
       const rec = state.days?.[dayKey(this.deps.now())];
-      if (rec?.status !== "dry" && rec?.status !== "ok" && rec?.status !== "manual") {
+      // Only a verified same-day dryRun unlocks HTTP sign-in. A manual punch or
+      // a browser-assist confirmation proves nothing about the HTTP endpoint.
+      if (rec?.status !== "dry" && rec?.dryOk !== true) {
         throw new ApiError(409, "dry_run_required", "切换到 http_auto 前必须先完成一次当日 dryRun 成功");
       }
     }
@@ -269,7 +271,7 @@ export class SiteStore {
         streak: state.streak ?? 0,
         lastOkDay: state.lastDay ?? null,
         lastFailDay: lastFailDay(state),
-        dryRunOkToday: record?.status === "dry",
+        dryRunOkToday: record?.status === "dry" || record?.dryOk === true,
       },
       remoteEligible: false,
     };

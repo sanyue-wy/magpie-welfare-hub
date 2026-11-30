@@ -341,9 +341,17 @@ async function record(
   const current = await ctx.store.checkinState(site.id);
   const days = { ...current.days };
   const prev = days[today];
+  if (status === "dry" && isDone(prev?.status)) {
+    // Keep the real check-in status, but remember that the HTTP endpoint was
+    // verified today so the user may switch to http_auto.
+    if (prev?.dryOk) return current;
+    days[today] = { ...prev!, dryOk: true };
+    const verified = { ...current, days };
+    await ctx.store.writeCheckinState(site.id, verified);
+    return verified;
+  }
   if (isDone(prev?.status) && !isDone(status)) return current;
   const at = new Date(ctx.now()).toISOString();
-  if (status === "dry" && isDone(prev?.status)) return current;
 
   let streak = current.streak;
   let lastDay = current.lastDay;
@@ -364,6 +372,7 @@ async function record(
     at,
     source,
     ...(note ? { note: redact(note).slice(0, 500) } : {}),
+    ...(status === "dry" ? { dryOk: true } : {}),
   };
   const next = { lastDay, streak, days };
   await ctx.store.writeCheckinState(site.id, next);

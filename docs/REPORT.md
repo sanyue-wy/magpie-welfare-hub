@@ -108,10 +108,10 @@ chat/completion 请求。目录只读 `/models`、`/v1/models`、Gemini `/v1beta
 真实输出（2026-11-30，阶段二完成后）：
 
 ```
-121 pass
+126 pass
 0 fail
-577 expect() calls
-Ran 121 tests across 12 files. [89.84s]
+606 expect() calls
+Ran 126 tests across 12 files. [90.88s]
 $ bun scripts/build.ts
 built dist/plugin.js (1 output)
 ```
@@ -132,7 +132,11 @@ built dist/plugin.js (1 output)
 | 按需单 Key、列表脱敏、日志无明文 | `tests/balance-tokens.test.ts` |
 | cURL 三种格式解析、警告不含输入 | `tests/curl.test.ts` |
 | 被动站点识别、私网/纯 http 拒绝、零凭据 | `tests/discover.test.ts` |
-| 发现前 DNS 解析、任一私网答案拒绝、IPv4-mapped IPv6 拒绝 | `tests/discover.test.ts` |
+| 发现前 DNS 解析、任一私网答案拒绝、IPv4-mapped IPv6 / `localhost.` 拒绝 | `tests/discover.test.ts` |
+| cURL origin 与站点不一致时 400，且不写入任何凭据 | `tests/balance-tokens.test.ts` |
+| 浏览器捕获只评估 origin 完全相等的页面目标，前缀相似不读取 | `tests/browser-login.test.ts` |
+| 人工打卡/浏览器确认不解锁 http_auto；同日 dryRun 成功后 `dryOk` 才解锁 | `tests/checkin.test.ts` |
+| Host 传入端口 0 时回退固定 4391 | `tests/unit.test.ts` |
 | 浏览器路径探测、Profile 锁探测、`BROWSER_LOGIN_STUB` | `tests/browser-login.test.ts` |
 | 真实占用 `lockfile` 返回 409「请先关闭插件浏览器窗口」 | `tests/browser-login.test.ts` |
 | Mock CDP：Cookie 域名过滤、userId、无 `Runtime.enable`、`Browser.close` | `tests/browser-login.test.ts` |

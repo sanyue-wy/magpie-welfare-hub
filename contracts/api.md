@@ -108,7 +108,7 @@ export default {
 | GET | `/api/sites/:id/tokens` | 脱敏令牌列表 |
 | GET | `/api/sites/:id/tokens/:tokenId/key` | 按需返回单把完整 Key；POST `{apply:true}` 才写入 apiKey；不落日志 |
 | POST | `/api/sites/:id/models` | 被动模型目录；需要 API Key，绝不发 chat/completion |
-| POST | `/api/auth/parse-curl` | `{siteId,text,apply?}` 解析 bash/cmd/fetch；默认写入 mgmt/apiKey |
+| POST | `/api/auth/parse-curl` | `{siteId,text,apply?}` 解析 bash/cmd/fetch；默认写入 mgmt/apiKey；URL 与站点 origin 不一致时 400 `curl_origin_mismatch`，不写入 |
 | POST | `/api/sites/:id/browser/login` | 用独立 Profile 打开站点登录窗口 |
 | POST | `/api/auth/browser/capture` | `{siteId}` CDP 捕获 Cookie/userId → vault.mgmt，并拉余额/脱敏令牌 |
 | POST | `/api/sites/:id/browser/close` | 温和关闭浏览器 |
@@ -180,12 +180,14 @@ interface SiteView extends Site {
 
 | 模式 | 行为 |
 | --- | --- |
-| `http_auto` | 允许 HTTP 签到；必须先用 `manual_link` 完成当日 dryRun 后 PATCH 切换 |
+| `http_auto` | 允许 HTTP 签到；必须当日 dryRun 成功（`dryOk`）后 PATCH 切换 |
 | `browser_assist` | `/checkin/assist` 打开签到页；用户在浏览器完成后 `/confirm` 只读 `/api/user/self`，记 `manual` |
 | `manual_link` | `/checkin` 真实签到返回 `409 use_manual_checkin`；打开签到页后 `/manual-checkin` 人工打卡 |
 | `none` | 不签到 |
 
 dryRun 只请求 `/api/user/self`，不调用签到接口；它允许在切换 `http_auto` 前执行。
+只有成功 dryRun 会写入当日 `dryOk`；人工打卡或浏览器确认即使计入连续天数，
+也不能解锁 `http_auto`。
 `ok`/`manual` 都计入连续天数；同日重复为幂等。签到与余额、Magpie、远端同步解耦。
 
 ### 远端同步资格

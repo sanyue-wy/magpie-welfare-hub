@@ -261,7 +261,15 @@ export async function captureCredentials(
       signal: AbortSignal.timeout(timeoutMs),
     });
     const targets: any[] = await listRes.json();
-    const page = targets.find((t) => t?.type === "page" && String(t.url ?? "").startsWith(site.origin));
+    const page = targets.find((t) => {
+      if (t?.type !== "page") return false;
+      try {
+        const target = new URL(String(t.url ?? ""));
+        return !target.username && !target.password && target.origin === site.origin;
+      } catch {
+        return false;
+      }
+    });
     if (page?.webSocketDebuggerUrl) {
       const target = await Cdp.connect(page.webSocketDebuggerUrl, timeoutMs);
       try {

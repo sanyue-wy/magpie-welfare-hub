@@ -177,7 +177,7 @@ describe("v2 credential split", () => {
     const before = await api(app, "/api/sites");
     expect(before.json.sites[0].authState).toBe("needs_relogin");
 
-    const curl = "curl 'https://site.example/api/user/self' -H 'cookie: session=fresh-cookie'";
+    const curl = `curl '${upstream.url}/api/user/self' -H 'cookie: session=fresh-cookie'`;
     const parsed = await api(app, "/api/auth/parse-curl", {
       method: "POST",
       body: { siteId: "refresh", text: curl },
@@ -193,7 +193,7 @@ describe("v2 credential split", () => {
     const app = t.app;
     await createSite(app, { id: "curl1", apiKey: undefined });
     const curl = [
-      "curl 'https://site.example/api/user/self' \\",
+      "curl 'https://example.com/api/user/self' \\",
       "  -H 'cookie: session=curl-cookie' \\",
       "  -H 'new-api-user: 99' \\",
       "  -H 'x-api-key: sk-curl-api-key'",
@@ -210,5 +210,24 @@ describe("v2 credential split", () => {
     expect(r.json.site.hasApiKey).toBe(true);
     expect(JSON.stringify(r.json)).not.toContain("sk-curl-api-key");
     expect(JSON.stringify(r.json)).not.toContain("session=curl-cookie");
+  });
+
+  test("cURL from a different origin is rejected and writes nothing", async () => {
+    t = await makeApp();
+    const app = t.app;
+    await createSite(app, { id: "foreign", apiKey: undefined });
+    const curl = "curl 'https://elsewhere.example/api/user/self' -H 'cookie: session=foreign-cookie'";
+    const r = await api(app, "/api/auth/parse-curl", {
+      method: "POST",
+      body: { siteId: "foreign", text: curl },
+    });
+    expect(r.status).toBe(400);
+    expect(r.json.error.code).toBe("curl_origin_mismatch");
+    expect(JSON.stringify(r.json)).not.toContain("foreign-cookie");
+
+    const list = await api(app, "/api/sites");
+    const foreign = list.json.sites.find((s: any) => s.id === "foreign");
+    expect(foreign.hasMgmt).toBe(false);
+    expect(foreign.hasApiKey).toBe(false);
   });
 });

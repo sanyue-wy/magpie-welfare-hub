@@ -101,6 +101,8 @@ export interface DayRecord {
   source: CheckinSource;
   note?: string;
   error?: string;
+  /** A same-day dryRun reached /api/user/self successfully. */
+  dryOk?: boolean;
 }
 
 export interface SiteCheckinState {

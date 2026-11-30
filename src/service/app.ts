@@ -513,8 +513,15 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       const site = await store.require(siteId);
       const parsed = parseCurlOrFetch(text);
       const warnings = [...parsed.warnings];
+      // Never write credentials copied from another origin into this site.
       if (parsed.origin && parsed.origin !== site.origin) {
-        warnings.push(`cURL 的站点 ${parsed.origin} 与当前站点 ${site.origin} 不一致，请确认`);
+        return jsonError(
+          400,
+          "curl_origin_mismatch",
+          `cURL 的站点 ${parsed.origin} 与当前站点 ${site.origin} 不一致，已拒绝写入`,
+          undefined,
+          headers,
+        );
       }
       const hasMgmt = !!(parsed.accessToken || parsed.cookie || parsed.userId);
       if (body.apply !== false && (hasMgmt || parsed.apiKey)) {

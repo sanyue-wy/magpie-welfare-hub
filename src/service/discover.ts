@@ -144,7 +144,7 @@ async function assertPublicResolution(
   origin: string,
   resolveHost: (hostname: string) => Promise<ResolvedAddress[]>,
 ): Promise<void> {
-  const host = new URL(origin).hostname.replace(/^\[|\]$/g, "");
+  const host = new URL(origin).hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
   let rows: ResolvedAddress[];
   try {
     rows = await resolveHost(host);

@@ -14,13 +14,22 @@ export interface MagpieServerOptions {
  */
 export async function startService(options: MagpieServerOptions = {}): Promise<WelfareApp> {
   if (!starting) {
-    const port = Number(options.port ?? process.env.MAGPIE_WELFARE_HUB_PORT ?? 4391);
-    starting = createApp({ port: Number.isInteger(port) ? port : 4391 }).catch((err) => {
+    starting = createApp({ port: configuredPort(options) }).catch((err) => {
       starting = null;
       throw err;
     });
   }
   return starting;
+}
+
+/**
+ * The host may pass `port: 0` while (re)loading a plugin, meaning "pick
+ * anything". The page addresses this Service by the configured fixed port, so
+ * treat non-positive values as the default instead of binding an ephemeral port.
+ */
+export function configuredPort(options: MagpieServerOptions = {}): number {
+  const raw = Number(options.port ?? process.env.MAGPIE_WELFARE_HUB_PORT ?? 4391);
+  return Number.isInteger(raw) && raw > 0 && raw <= 65_535 ? raw : 4391;
 }
 
 const plugin = {
@@ -32,7 +41,7 @@ const plugin = {
     } catch (err) {
       // Another Welfare Hub Service may already own the port (host restart or a
       // standalone debug run). Attach to it only when its health handshake matches.
-      const port = Number(options?.port ?? process.env.MAGPIE_WELFARE_HUB_PORT ?? 4391);
+      const port = configuredPort(options ?? {});
       if (await attachIfRunning(port)) {
         console.warn(`[welfare-hub] attaching to the existing Service on 127.0.0.1:${port}`);
         return {};

@@ -246,7 +246,12 @@ describe("discoverSite URL and SSRF guards", () => {
     const calls: RecordedCall[] = [];
     const fetchImpl = makeFetch(() => jsonResponse({}), calls);
 
-    for (const target of ["https://[::ffff:7f00:1]", "https://[::7f00:1]", "https://[::ffff:127.0.0.1]"]) {
+    for (const target of [
+      "https://[::ffff:7f00:1]",
+      "https://[::7f00:1]",
+      "https://[::ffff:127.0.0.1]",
+      "https://localhost./",
+    ]) {
       const err = await rejection(discoverSite(ctxFor(fetchImpl), target));
       expect(err).toBeInstanceOf(ApiError);
       expect(err.status).toBe(400);

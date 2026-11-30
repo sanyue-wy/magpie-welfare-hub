@@ -5,6 +5,7 @@ import { isPrivateHost, normalizeOrigin, parseHttpUrl, validateSiteId } from "..
 import { mergeSettings, DEFAULT_SETTINGS } from "../src/shared/settings.ts";
 import { compareVersionsDesc } from "../src/service/env.ts";
 import { parseProviders } from "../src/service/magpie.ts";
+import { configuredPort } from "../src/service/index.ts";
 
 describe("UTC+8 time", () => {
   test("day boundary is +08:00, not system time zone", () => {
@@ -108,6 +109,25 @@ describe("settings merge", () => {
 describe("bun version ordering", () => {
   test("1.4.10 sorts before 1.4.5", () => {
     expect(["1.4.5", "1.4.10", "1.4.4"].sort(compareVersionsDesc)).toEqual(["1.4.10", "1.4.5", "1.4.4"]);
+  });
+});
+
+describe("service port selection", () => {
+  test("port 0 / invalid values fall back to the fixed default", () => {
+    expect(configuredPort({ port: 0 })).toBe(4391);
+    expect(configuredPort({ port: -1 })).toBe(4391);
+    expect(configuredPort({ port: 70_000 })).toBe(4391);
+    expect(configuredPort({ port: Number.NaN })).toBe(4391);
+    expect(configuredPort({ port: 5000 })).toBe(5000);
+  });
+});
+
+describe("private host literals", () => {
+  test("IPv4-mapped/compatible IPv6 and trailing-dot localhost are private", () => {
+    for (const host of ["localhost.", "[::ffff:7f00:1]", "[::7f00:1]", "::ffff:127.0.0.1", "fe80::1", "fd00::1"]) {
+      expect(isPrivateHost(host)).toBe(true);
+    }
+    expect(isPrivateHost("example.com")).toBe(false);
   });
 });
 

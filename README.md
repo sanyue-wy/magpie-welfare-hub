@@ -44,7 +44,7 @@ $bun = Join-Path $bun 'magpie-bun.exe'
 ```
 
 测试只访问本机随机端口 Mock 上游与 Mock 远端，**不访问任何真实公益站**；
-DPAPI 使用真实 PowerShell 往返。当前结果：**121 pass / 0 fail**。
+DPAPI 使用真实 PowerShell 往返。当前结果：**126 pass / 0 fail**。
 
 ### 构建发布入口
 
