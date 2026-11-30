@@ -214,6 +214,11 @@ I/O 异步且有超时；签到脱离 host 的场景由 `src/cli/checkin.ts` + �
 3. 首次启动观察 `logs.jsonl` 的 `vault.migrate` / `remote.pollution` 警告；
 4. 桌面窗口与 `magpie web` 各打开一次页面确认连接。
 
+**若页面显示“127.0.0.1 拒绝连接”**：说明宿主启动时曾附着到另一个
+4391 Service，而该进程随后退出。关闭 Magpie 再打开，或结束
+`magpie-bun.exe` 插件宿主进程让 Magpie 重新拉起即可；新版 `server()` 在宿主
+传入 `port: 0` 时会回退到固定 4391，并重新监听。
+
 ## 6. 已知限制与风险
 
 1. **前端已重写，但未对真实站点做端到端验证**：浏览器登录、cURL 导入、
