@@ -86,12 +86,18 @@ describe("URL and id validation", () => {
 });
 
 describe("settings merge", () => {
-  test("clamps and ignores unknown keys", () => {
+  test("clamps v2 settings and ignores unknown keys", () => {
     const s = mergeSettings(DEFAULT_SETTINGS, {
       probeLimitPerHour: 999,
+      loginTimeoutMs: 9_999_999,
+      browser: { kind: "firefox", executablePath: "C:\\Edge\\msedge.exe", evil: "x" },
       remote: { localPort: 70000, sshHost: "Other", connect: false, evil: "x" },
     });
-    expect(s.probeLimitPerHour).toBe(50);
+    expect((s as any).probeLimitPerHour).toBeUndefined();
+    expect(s.loginTimeoutMs).toBe(1_800_000);
+    expect(s.browser.kind).toBe("auto");
+    expect(s.browser.executablePath).toContain("msedge");
+    expect((s.browser as any).evil).toBeUndefined();
     expect(s.remote.localPort).toBe(65535);
     expect(s.remote.sshHost).toBe("Other");
     expect(s.remote.connect).toBe(false);

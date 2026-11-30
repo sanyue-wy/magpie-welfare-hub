@@ -83,6 +83,22 @@ export async function createSite(app: WelfareApp, overrides: Record<string, unkn
   return res.json.site as any;
 }
 
+/**
+ * Create a site as manual_link, complete the required same-day dryRun, then
+ * switch it to http_auto through the normal PATCH gate.
+ */
+export async function createAutoSite(app: WelfareApp, overrides: Record<string, unknown> = {}) {
+  const site = await createSite(app, { checkinMode: "manual_link", ...overrides });
+  const dry = await api(app, `/api/sites/${site.id}/checkin`, { method: "POST", body: {} });
+  if (dry.status !== 200) throw new Error(`dryRun failed ${dry.status}: ${JSON.stringify(dry.json)}`);
+  const patched = await api(app, `/api/sites/${site.id}`, {
+    method: "PATCH",
+    body: { checkinMode: "http_auto" },
+  });
+  if (patched.status !== 200) throw new Error(`switch to http_auto failed ${patched.status}: ${JSON.stringify(patched.json)}`);
+  return patched.json.site as any;
+}
+
 export interface MockServer {
   url: string;
   port: number;

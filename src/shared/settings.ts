@@ -3,9 +3,13 @@ import { readJson, updateJson } from "./json.ts";
 import { clampNumber, isPlainObject } from "./validate.ts";
 
 export const DEFAULT_SETTINGS: Settings = {
-  probeLimitPerHour: 3,
   checkinTimeoutMs: 15_000,
   cliTimeoutMs: 30_000,
+  loginTimeoutMs: 600_000,
+  browser: {
+    kind: "auto",
+    executablePath: "",
+  },
   remote: {
     sshHost: "LightsailUS",
     localPort: 13_431,
@@ -34,13 +38,9 @@ export async function saveSettings(path: string, patch: unknown): Promise<Settin
 export function mergeSettings(base: Settings, patch: unknown): Settings {
   const p = isPlainObject(patch) ? patch : {};
   const remote = isPlainObject(p.remote) ? p.remote : {};
+  const browser = isPlainObject(p.browser) ? p.browser : {};
+  const kind = String(browser.kind ?? base.browser.kind);
   return {
-    probeLimitPerHour: clampNumber(
-      p.probeLimitPerHour ?? base.probeLimitPerHour,
-      base.probeLimitPerHour,
-      1,
-      50,
-    ),
     checkinTimeoutMs: clampNumber(
       p.checkinTimeoutMs ?? base.checkinTimeoutMs,
       base.checkinTimeoutMs,
@@ -48,6 +48,19 @@ export function mergeSettings(base: Settings, patch: unknown): Settings {
       60_000,
     ),
     cliTimeoutMs: clampNumber(p.cliTimeoutMs ?? base.cliTimeoutMs, base.cliTimeoutMs, 1_000, 120_000),
+    loginTimeoutMs: clampNumber(
+      p.loginTimeoutMs ?? base.loginTimeoutMs,
+      base.loginTimeoutMs,
+      30_000,
+      1_800_000,
+    ),
+    browser: {
+      kind: kind === "edge" || kind === "chrome" ? kind : "auto",
+      executablePath:
+        typeof browser.executablePath === "string"
+          ? browser.executablePath.trim()
+          : base.browser.executablePath,
+    },
     remote: {
       sshHost: stringOr(remote.sshHost, base.remote.sshHost),
       localPort: clampNumber(remote.localPort ?? base.remote.localPort, base.remote.localPort, 1, 65_535),

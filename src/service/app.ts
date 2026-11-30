@@ -2,7 +2,9 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile, access } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type {
+  CatalogFile,
   Site,
+  SiteCredential,
   SiteView,
   Settings,
   VaultData,
@@ -18,18 +20,36 @@ import { isLoopbackHost, isPlainObject, parseHttpUrl } from "../shared/validate.
 import { ApiError, SiteStore } from "./store.ts";
 import {
   type CheckinContext,
+  confirmBrowserCheckin,
   dryRunSite,
-  getBalance,
+  getTokenKey,
   getTokens,
   httpCheckin,
   manualPunch,
   startupCatchup,
 } from "./checkin.ts";
 import { balanceFor } from "./balance.ts";
-import { getHealth, healthView, listModels, probeSite, readHealth } from "./probe.ts";
+import {
+  assertApiKeyFound,
+  catalogView,
+  fetchModels,
+  getCatalog,
+  isRemoteEligible,
+  readCatalog,
+} from "./catalog.ts";
 import { MagpieCli, type CliRunner } from "./magpie.ts";
 import { removeRemote, syncSite, type TunnelHandle } from "./remote.ts";
 import { detectBun } from "./env.ts";
+import { parseCurlOrFetch } from "./curl.ts";
+import { discoverSite } from "./discover.ts";
+import {
+  browserStatus,
+  captureCredentials,
+  closeLoginBrowser,
+  launchAssist,
+  launchLogin,
+  openExternal,
+} from "./browser_login.ts";
 
 const PAGE_NONCE_TTL_MS = 60_000;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -69,6 +89,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
   const pageRoot = await findPageDir();
   const logger = new Logger(paths.logs);
   const now = opts.now ?? Date.now;
+  const startupWarnings: string[] = [];
 
   if (opts.hardenAcl !== false) {
     if (!(await aclAlreadyHardened(paths.aclMarker))) {
@@ -78,7 +99,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     }
   }
 
-  const vault = new Vault(paths.vault, paths.vaultBak);
+  const vault = new Vault(paths.vault, paths.vaultBak, { v1BackupPath: paths.vaultV1Bak });
   const token = await ensureUiToken(vault, logger);
 
   const store = new SiteStore({ paths, vault, logger, now });
@@ -86,6 +107,32 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
   const fetchImpl = opts.fetchImpl ?? fetch;
 
   const ctx: CheckinContext = { paths, store, logger, now, fetchImpl, settings };
+
+  const migration = vault.migrationReport;
+  if (migration?.migrated) {
+    logger.warn(
+      "vault.migrate",
+      `凭据库已从 v${migration.fromVersion} 迁移到 v2：管理凭据 ${migration.mgmtSites.length} 个，API Key ${migration.apiKeySites.length} 个；原密文备份在 vault.v1.bak`,
+    );
+    for (const warning of migration.warnings) logger.warn("vault.migrate", warning);
+  }
+
+  // A site that only has a management credential must never be pushed to the
+  // remote: the service would otherwise write a management token into a
+  // Provider. Warn early, before the user tries to sync.
+  const startupViews = await store.views();
+  for (const view of startupViews) {
+    if (view.deployTarget !== "local_only" && view.hasMgmt && !view.hasApiKey) {
+      const warning = `站点 ${view.name || view.id} 只有管理凭据、没有 API Key；已阻止远端同步，请更新 API Key`;
+      logger.warn("remote.pollution", warning, view.id);
+      startupWarnings.push(warning);
+    }
+    if (migration?.migrated && migration.mgmtSites.includes(view.id) && view.deployTarget !== "local_only") {
+      const warning = `迁移站点 ${view.name || view.id} 的旧凭据已迁入 mgmt 且配置了远端；请去远端核对并清除可能已被旧版推送的管理令牌`;
+      logger.warn("vault.migrate.remote", warning, view.id);
+      startupWarnings.push(warning);
+    }
+  }
 
   const magpie = new MagpieCli({
     logger,
@@ -198,13 +245,18 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
 
   async function decorate(
     site: Site,
-    hasKeyOverride?: boolean,
-    cache?: { health: Record<string, any>; balances: BalancesSnapshot },
+    cache?: {
+      credentials: Record<string, SiteCredential>;
+      catalog: CatalogFile;
+      balances: BalancesSnapshot;
+    },
   ): Promise<SiteView> {
-    const hasKey = hasKeyOverride ?? (await store.hasKey(site.id));
-    const view = await store.view(site, hasKey);
-    const healthMap = cache?.health ?? (await readHealth(paths));
-    view.health = healthView(healthMap[site.id], now());
+    const credential = cache?.credentials[site.id] ?? (await store.credential(site.id));
+    const view = await store.view(site, credential);
+    const catalogEntry = cache?.catalog.sites[site.id];
+    view.catalog = catalogEntry
+      ? catalogView(catalogEntry)
+      : await getCatalog(ctx, site.id);
     const balances = cache?.balances ?? (await readJson<BalancesSnapshot>(paths.balances, { sites: {} }));
     const day = dayKey(now());
     const snap = balances.sites?.[site.id]?.days?.[day];
@@ -219,27 +271,75 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
         fetchedAt: snap.at,
       };
     }
+    view.remoteEligible = isRemoteEligible(site, {
+      hasApiKey: view.hasApiKey,
+      catalog: view.catalog,
+      balance: view.balance,
+    });
     return view;
   }
 
   async function decorateAll(sites: Site[]): Promise<SiteView[]> {
-    // One vault decryption and one read of health/balances for the whole list.
-    const [keyIds, health, balances] = await Promise.all([
-      store.readVault((d) => Object.keys(d.siteKeys)),
-      readHealth(paths),
+    // One vault decryption, one catalog read and one balance read for the list.
+    const [credentials, catalog, balances] = await Promise.all([
+      store.readCredentialBatch(),
+      readCatalog(paths),
       readJson<BalancesSnapshot>(paths.balances, { sites: {} }),
     ]);
-    const keySet = new Set(keyIds);
-    const cache = { health, balances };
-    return Promise.all(sites.map((s) => decorate(s, keySet.has(s.id), cache)));
+    const cache = { credentials, catalog, balances };
+    return Promise.all(sites.map((s) => decorate(s, cache)));
   }
 
-  function isRemoteEligible(view: SiteView): boolean {
-    return (
-      (view.deployTarget === "remote_only" || view.deployTarget === "both") &&
-      !!view.health?.healthy &&
-      (view.health?.models?.length ?? 0) > 0
-    );
+  /** Mark an upstream 401/403 against whichever credential the call used. */
+  async function markAuthFailure(siteId: string, err: unknown): Promise<void> {
+    if (!(err instanceof ApiError)) return;
+    const upstream = Number((err.detail as any)?.status ?? 0);
+    if (upstream !== 401 && upstream !== 403) return;
+    const credential = await store.credential(siteId);
+    const flag = credential.mgmt?.accessToken || credential.mgmt?.cookie ? "needs_relogin" : "apikey_invalid";
+    await store.markAuth(siteId, flag).catch(() => {});
+  }
+
+  async function isRemoteReady(site: Site): Promise<{ ok: boolean; code?: string; message?: string; models?: string[] }> {
+    if (site.deployTarget !== "remote_only" && site.deployTarget !== "both") {
+      return { ok: false, code: "remote_not_allowed", message: "该站点 deployTarget 不含远端，未推送" };
+    }
+    const target = parseHttpUrl(site.baseUrl, { requireHttps: true, allowPrivate: false });
+    if (target.issue || !target.url) {
+      return { ok: false, code: "remote_base_url_invalid", message: `远端推送要求 https 公网地址：${target.issue}` };
+    }
+    if (site.authStatus === "apikey_invalid") {
+      return { ok: false, code: "remote_apikey_invalid", message: "API Key 已标记失效，请先重新获取" };
+    }
+    const credential = await store.credential(site.id);
+    if (!credential.apiKey) {
+      return { ok: false, code: "api_key_missing", message: `站点 ${site.id} 没有 API Key；请先登录或粘贴 cURL 获取` };
+    }
+    const catalog = await getCatalog(ctx, site.id);
+    if (!catalog.ok || !catalog.models.length) {
+      return { ok: false, code: "remote_catalog_missing", message: "没有成功的模型目录记录，未推送" };
+    }
+    const balances = await readJson<BalancesSnapshot>(paths.balances, { sites: {} });
+    const today = dayKey(now());
+    const snap = balances.sites?.[site.id]?.days?.[today];
+    if (snap && snap.lastUsd <= 0) {
+      return { ok: false, code: "remote_balance_zero", message: "站点余额为 0，未推送" };
+    }
+    return { ok: true, models: catalog.models };
+  }
+
+  function remotePollutionWarnings(sites: SiteView[]): string[] {
+    return sites
+      .filter((s) => s.deployTarget !== "local_only" && s.hasMgmt && !s.hasApiKey)
+      .map((s) => `站点 ${s.name || s.id} 只有管理凭据、没有 API Key；远端 Provider 可能被管理令牌污染，请更新 API Key`);
+  }
+
+  async function persistBrowserKind(kind: string | null | undefined): Promise<void> {
+    if (kind !== "edge" && kind !== "chrome") return;
+    const current = await settingsNow();
+    if (current.browser.kind !== "auto") return;
+    ctx.settings = await saveSettings(paths.settings, { browser: { kind } });
+    logger.info("browser.lock", `已锁定首选浏览器：${kind}`);
   }
 
   // ---- router ------------------------------------------------------------
@@ -324,14 +424,24 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       const today = dayKey(now());
       const counts = {
         sites: sites.length,
-        healthy: sites.filter((s) => s.health?.healthy).length,
-        remoteEligible: sites.filter(isRemoteEligible).length,
-        checkedToday: sites.filter((s) => s.checkin?.status === "ok").length,
+        remoteEligible: sites.filter((s) => s.remoteEligible).length,
+        checkedToday: sites.filter((s) => s.checkin?.status === "ok" || s.checkin?.status === "manual").length,
         failedToday: sites.filter((s) => s.checkin?.status === "fail").length,
         autoSites: sites.filter((s) => s.checkinMode === "http_auto").length,
+        browserAssist: sites.filter((s) => s.checkinMode === "browser_assist").length,
+        manualLink: sites.filter((s) => s.checkinMode === "manual_link").length,
+        none: sites.filter((s) => s.checkinMode === "none").length,
+        needsRelogin: sites.filter((s) => s.authState === "needs_relogin").length,
+        apiKeyInvalid: sites.filter((s) => s.authState === "apikey_invalid").length,
       };
       return jsonResponse(
-        { today, counts, sites, logs: logger.recent(15) },
+        {
+          today,
+          counts,
+          sites,
+          warnings: Array.from(new Set([...startupWarnings, ...remotePollutionWarnings(sites)])),
+          logs: logger.recent(15),
+        },
         headers,
       );
     }
@@ -346,6 +456,97 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       const view = await store.create(body);
       const decorated = await decorate(view);
       return jsonResponse({ site: decorated }, headers, 201);
+    }
+
+    if (path === "/api/sites/discover" && method === "POST") {
+      const body = await readBody(request);
+      const url = typeof body.url === "string" ? body.url : "";
+      if (!url.trim()) return jsonError(400, "url_required", "请填写站点网址", undefined, headers);
+      await refreshCtxSettings();
+      const discovery = await discoverSite({ fetchImpl, settings: ctx.settings }, url);
+      return jsonResponse({ discovery }, headers);
+    }
+
+    if (path === "/api/browser/status" && method === "GET") {
+      await refreshCtxSettings();
+      return jsonResponse({ browser: await browserStatus(paths, ctx.settings) }, headers);
+    }
+
+    if (path === "/api/browser/close" && method === "POST") {
+      await closeLoginBrowser(paths);
+      return jsonResponse({ ok: true }, headers);
+    }
+
+    if (path === "/api/auth/browser/capture" && method === "POST") {
+      const body = await readBody(request);
+      const siteId = typeof body.siteId === "string" ? body.siteId : "";
+      if (!siteId) return jsonError(400, "site_id_required", "请提供 siteId", undefined, headers);
+      const site = await store.require(siteId);
+      await refreshCtxSettings();
+      const captured = await captureCredentials(paths, site);
+      await store.update(siteId, { mgmt: captured.mgmt });
+      logger.info("credentials.browser", `站点 ${siteId} 已从浏览器捕获管理凭据`, siteId);
+
+      const warnings = [...captured.warnings];
+      let balance: unknown = null;
+      let tokens: unknown = null;
+      try {
+        balance = await store.withSiteAuth(siteId, (cred) => balanceFor(ctx, site, cred));
+      } catch (err: any) {
+        warnings.push(`余额读取失败：${redact(String(err?.message ?? err))}`);
+      }
+      try {
+        tokens = await store.withSiteAuth(siteId, (cred) => getTokens(ctx, site, cred));
+      } catch (err: any) {
+        warnings.push(`令牌列表读取失败：${redact(String(err?.message ?? err))}`);
+      }
+      const fresh = await store.require(siteId);
+      return jsonResponse({ warnings, balance, tokens, site: await decorate(fresh) }, headers);
+    }
+
+    if (path === "/api/auth/parse-curl" && method === "POST") {
+      const body = await readBody(request);
+      const siteId = typeof body.siteId === "string" ? body.siteId : "";
+      if (!siteId) return jsonError(400, "site_id_required", "请提供 siteId", undefined, headers);
+      const text = typeof body.text === "string" ? body.text : "";
+      if (!text.trim()) return jsonError(400, "curl_required", "请粘贴 bash / cmd / fetch 形式的请求", undefined, headers);
+      const site = await store.require(siteId);
+      const parsed = parseCurlOrFetch(text);
+      const warnings = [...parsed.warnings];
+      if (parsed.origin && parsed.origin !== site.origin) {
+        warnings.push(`cURL 的站点 ${parsed.origin} 与当前站点 ${site.origin} 不一致，请确认`);
+      }
+      const hasMgmt = !!(parsed.accessToken || parsed.cookie || parsed.userId);
+      if (body.apply !== false && (hasMgmt || parsed.apiKey)) {
+        await store.update(siteId, {
+          ...(hasMgmt
+            ? {
+                mgmt: {
+                  ...(parsed.accessToken ? { accessToken: parsed.accessToken } : {}),
+                  ...(parsed.cookie ? { cookie: parsed.cookie } : {}),
+                  ...(parsed.userId ? { userId: parsed.userId } : {}),
+                },
+              }
+            : {}),
+          ...(parsed.apiKey ? { apiKey: parsed.apiKey } : {}),
+        });
+        logger.info("credentials.curl", `站点 ${siteId} 已从 cURL 更新凭据`, siteId);
+      }
+      const fresh = await store.require(siteId);
+      return jsonResponse(
+        {
+          parsed: {
+            origin: parsed.origin ?? null,
+            hasAccessToken: !!parsed.accessToken,
+            hasCookie: !!parsed.cookie,
+            userId: parsed.userId ?? null,
+            hasApiKey: !!parsed.apiKey,
+            warnings,
+          },
+          site: await decorate(fresh),
+        },
+        headers,
+      );
     }
 
     if (parts[1] === "sites" && parts[2]) {
@@ -365,15 +566,44 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
         await store.remove(id);
         return jsonResponse({ ok: true }, headers);
       }
-      if (sub === "checkin" && method === "POST") {
+      if (sub === "checkin" && parts[4] === undefined && method === "POST") {
         if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
         const dryRun = body.dryRun !== false; // default true
-        if (!dryRun && site.checkinMode === "none") {
-          return jsonError(409, "checkin_disabled", "该站点 checkinMode=none，不执行 HTTP 签到");
+        if (dryRun) {
+          // A dryRun only reads /api/user/self. It is the prerequisite for
+          // switching a manual_link site to http_auto, so it must be allowed
+          // before the mode changes.
+          if (site.checkinMode === "none") {
+            return jsonError(409, "checkin_disabled", "该站点 checkinMode=none，不执行签到", undefined, headers);
+          }
+          const result = await dryRunSite(ctx, site);
+          return jsonResponse({ result, site: await decorate(site) }, headers);
         }
-        const result = dryRun
-          ? await dryRunSite(ctx, site)
-          : await httpCheckin(ctx, site, "manual", noteOf(body));
+        if (site.checkinMode === "browser_assist") {
+          return jsonError(409, "use_checkin_assist", "该站点为浏览器辅助签到；请打开签到页，完成后点确认", undefined, headers);
+        }
+        if (site.checkinMode === "manual_link") {
+          return jsonError(409, "use_manual_checkin", "该站点为手动签到；请打开签到页后点人工打卡", undefined, headers);
+        }
+        if (site.checkinMode === "none") {
+          return jsonError(409, "checkin_disabled", "该站点 checkinMode=none，不执行签到", undefined, headers);
+        }
+        const result = await httpCheckin(ctx, site, "manual", noteOf(body));
+        return jsonResponse({ result, site: await decorate(site) }, headers);
+      }
+      if (sub === "checkin" && parts[4] === "assist" && method === "POST") {
+        if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
+        if (site.checkinMode !== "browser_assist") {
+          return jsonError(409, "checkin_mode_not_browser", "只有 browser_assist 站点需要浏览器辅助签到", undefined, headers);
+        }
+        await refreshCtxSettings();
+        const launch = await launchAssist(paths, ctx.settings, site.origin + (site.checkinPage ?? "/console/personal"));
+        await persistBrowserKind(launch.kind);
+        return jsonResponse({ launch }, headers);
+      }
+      if (sub === "checkin" && parts[4] === "confirm" && method === "POST") {
+        if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
+        const result = await confirmBrowserCheckin(ctx, site, noteOf(body));
         return jsonResponse({ result, site: await decorate(site) }, headers);
       }
       if (sub === "manual-checkin" && method === "POST") {
@@ -383,27 +613,80 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       }
       if (sub === "balance" && method === "GET") {
         if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
-        const balance = await store.withKey(id, (key) => balanceFor(ctx, site, key));
-        return jsonResponse({ balance }, headers);
+        try {
+          const balance = await store.withSiteAuth(id, (cred) => balanceFor(ctx, site, cred));
+          return jsonResponse({ balance, site: await decorate(site) }, headers);
+        } catch (err) {
+          await markAuthFailure(id, err);
+          throw err;
+        }
       }
-      if (sub === "tokens" && method === "GET") {
+      if (sub === "tokens" && parts[4] === undefined && method === "GET") {
         if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
-        const tokens = await store.withKey(id, (key) => getTokens(ctx, site, key));
-        return jsonResponse({ tokens }, headers);
+        try {
+          const tokens = await store.withSiteAuth(id, (cred) => getTokens(ctx, site, cred));
+          return jsonResponse({ tokens }, headers);
+        } catch (err) {
+          await markAuthFailure(id, err);
+          throw err;
+        }
+      }
+      if (sub === "tokens" && parts[4] && parts[5] === "key" && (method === "GET" || method === "POST")) {
+        if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
+        const tokenId = decodeURIComponent(parts[4]);
+        try {
+          const key = await store.withSiteAuth(id, (cred) => getTokenKey(ctx, site, cred, tokenId));
+          let applied = false;
+          if (method === "POST" && body.apply === true) {
+            await store.update(id, { apiKey: key });
+            applied = true;
+            logger.info("tokens.key", `站点 ${id} 已将选中的令牌写入 apiKey`, id);
+          }
+          const fresh = applied ? await store.require(id) : null;
+          return jsonResponse(
+            { tokenId, key, applied, ...(fresh ? { site: await decorate(fresh) } : {}) },
+            headers,
+          );
+        } catch (err) {
+          await markAuthFailure(id, err);
+          throw err;
+        }
       }
       if (sub === "models" && method === "POST") {
         if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
-        const models = await store.withKey(id, (key) => listModels(ctx, site, key));
-        return jsonResponse({ models, health: await getHealth(ctx, id) }, headers);
-      }
-      if (sub === "probe" && method === "POST") {
-        if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
-        if (body.confirm !== true) {
-          return jsonError(409, "probe_confirm_required", "最小 Token 探活会消耗少量额度，必须显式 confirm=true", undefined, headers);
+        try {
+          const result = await store.withApiKey(id, (key) => fetchModels(ctx, site, key));
+          if (result.status === 401 || result.status === 403) await store.markAuth(id, "apikey_invalid");
+          else if (result.ok && site.authStatus === "apikey_invalid") await store.markAuth(id, null);
+          const fresh = await store.require(id);
+          return jsonResponse({ result, catalog: await getCatalog(ctx, id), site: await decorate(fresh) }, headers);
+        } catch (err) {
+          await markAuthFailure(id, err);
+          throw err;
         }
-        const model = typeof body.model === "string" ? body.model : undefined;
-        const result = await store.withKey(id, (key) => probeSite(ctx, site, key, model));
-        return jsonResponse({ result, health: await getHealth(ctx, id) }, headers);
+      }
+      if (sub === "browser" && parts[4] === "login" && method === "POST") {
+        if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
+        await refreshCtxSettings();
+        const launch = await launchLogin(paths, ctx.settings, site.origin);
+        await persistBrowserKind(launch.kind);
+        return jsonResponse({ launch }, headers);
+      }
+      if (sub === "browser" && parts[4] === "close" && method === "POST") {
+        await closeLoginBrowser(paths);
+        return jsonResponse({ ok: true }, headers);
+      }
+      if (sub === "open" && method === "POST") {
+        if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
+        const target = body.target === "checkin" ? "checkin" : body.target === "site" ? "site" : "";
+        if (!target) return jsonError(400, "open_target_invalid", "target 必须是 checkin 或 site", undefined, headers);
+        const base = target === "checkin" ? site.origin + (site.checkinPage ?? "/console/personal") : site.origin;
+        const checked = parseHttpUrl(base, { requireHttps: true, allowPrivate: false });
+        if (checked.issue || !checked.url) {
+          return jsonError(400, "open_url_invalid", `链接不可打开：${checked.issue}`, undefined, headers);
+        }
+        await openExternal(checked.url.toString());
+        return jsonResponse({ ok: true, opened: checked.url.toString() }, headers);
       }
     }
 
@@ -471,10 +754,13 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
         if (live.providers.some((p) => p.id === site.id)) {
           return jsonError(409, "magpie_exists", `本机 Magpie 已存在 Provider ${site.id}`, undefined, headers);
         }
-        const health = await getHealth(ctx, id);
-        let models = health.models?.length ? health.models : [];
-        await store.withKey(id, async (key) => {
-          if (!models.length) models = await listModels(ctx, site, key);
+        const catalog = await getCatalog(ctx, id);
+        let models = catalog.models;
+        await store.withApiKey(id, async (key) => {
+          if (!models.length) {
+            const result = await fetchModels(ctx, site, key);
+            models = result.models;
+          }
           await magpie.add(site, key, models);
         });
         logger.info("magpie.add", `站点 ${id} 已加入本机 Magpie`, id);
@@ -495,32 +781,22 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       await refreshCtxSettings();
       const id = decodeURIComponent(parts[3]);
       const site = await store.require(id);
-      if (site.deployTarget !== "remote_only" && site.deployTarget !== "both") {
-        return jsonError(409, "remote_not_allowed", "该站点 deployTarget 不含远端，未推送", undefined, headers);
-      }
-      const target = parseHttpUrl(site.baseUrl, { requireHttps: true });
-      if (target.issue || !target.url) {
-        return jsonError(400, "remote_base_url_invalid", `远端推送要求 https 公网地址：${target.issue}`, undefined, headers);
-      }
-      const health = await getHealth(ctx, id);
-      if (!health.healthy) {
-        return jsonError(409, "remote_unhealthy", "最近 24 小时没有成功的模型列表/探活记录，或已标记归零，未推送", undefined, headers);
-      }
-      const models = health.models ?? [];
-      if (!models.length) {
-        return jsonError(409, "remote_no_models", "没有模型列表，未推送", undefined, headers);
+      const ready = await isRemoteReady(site);
+      if (!ready.ok) {
+        const status = ready.code === "remote_base_url_invalid" ? 400 : 409;
+        return jsonError(status, ready.code ?? "remote_not_ready", ready.message ?? "远端未就绪", undefined, headers);
       }
       const creds = await store.readVault((d: VaultData) => ({
-        key: d.siteKeys[id] ?? "",
+        key: d.sites[id]?.apiKey ?? "",
         token: d.remoteToken ?? "",
       }));
       if (!creds.token) return jsonError(400, "remote_token_missing", "未配置 X-Welfare-Token", undefined, headers);
-      if (!creds.key) return jsonError(400, "missing_key", `站点 ${id} 未保存 API Key`, undefined, headers);
+      assertApiKeyFound(creds.key, id);
       const result = await syncSite(
         { logger, fetchImpl, settings: ctx.settings, openTunnel: opts.openTunnel },
         site,
         creds.key,
-        models,
+        ready.models ?? [],
         creds.token,
       );
       return jsonResponse({ result }, headers);

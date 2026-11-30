@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-Hans" data-theme="light">
+<html lang="zh-Hans" data-theme="auto">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,158 +8,315 @@
   <link rel="stylesheet" href="assets/app.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main">跳到主内容</a>
+
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">◎</span>
-      <div>
+      <span class="brand-glyph" aria-hidden="true">◈</span>
+      <div class="brand-text">
         <h1>公益站中心</h1>
-        <p class="sub">签到 · 余额 · 测活 · 本地 / 远端同步</p>
+        <p class="tagline">Welfare Hub · 本地签到 / 令牌 / 目录</p>
       </div>
     </div>
-    <div class="topbar-actions">
-      <span id="conn" class="pill">连接中…</span>
-      <button id="theme-toggle" class="btn ghost" type="button" title="切换浅色 / 深色">🌓 主题</button>
+    <div class="topbar-side">
+      <time id="today-label" class="today" datetime=""></time>
+      <span id="conn" class="conn conn-pending" role="status" aria-live="polite">连接中…</span>
+      <button id="theme-toggle" class="icon-btn" type="button" aria-label="切换浅色 / 深色主题" title="切换浅色 / 深色主题">◐</button>
       <button id="refresh" class="btn ghost" type="button">刷新</button>
     </div>
   </header>
 
-  <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="overview" role="tab">概览</button>
-    <button class="tab" data-tab="sites" role="tab">公益站与余额</button>
-    <button class="tab" data-tab="checkin" role="tab">签到与日志</button>
-    <button class="tab" data-tab="probe" role="tab">模型测活</button>
-    <button class="tab" data-tab="sync" role="tab">本地与远端</button>
-    <button class="tab" data-tab="settings" role="tab">设置</button>
-  </nav>
+  <div id="warnings" class="warnings" role="alert" aria-live="assertive" hidden></div>
 
-  <main>
-    <section id="tab-overview" class="tab-panel active">
-      <div class="tiles" id="counts"></div>
-      <div class="grid two">
-        <article class="card">
-          <h2>今日状态</h2>
-          <div id="today-summary" class="muted">加载中…</div>
-        </article>
-        <article class="card">
-          <h2>最近日志</h2>
-          <ul id="overview-logs" class="log-list"></ul>
-        </article>
+  <main id="main">
+    <section class="overview" aria-labelledby="overview-title">
+      <div class="section-head">
+        <h2 id="overview-title">今日概览</h2>
+        <span id="overview-sub" class="muted"></span>
       </div>
+      <div id="counts" class="counts" aria-live="polite"></div>
     </section>
 
-    <section id="tab-sites" class="tab-panel">
+    <div class="tabs" role="tablist" aria-label="视图切换">
+      <button id="tabbtn-sites" class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="panel-sites" data-tab="sites">公益站</button>
+      <button id="tabbtn-settings" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings" tabindex="-1">设置</button>
+      <button id="tabbtn-logs" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-logs" data-tab="logs" tabindex="-1">日志</button>
+    </div>
+
+    <section id="panel-sites" class="panel" role="tabpanel" aria-labelledby="tabbtn-sites">
       <div class="toolbar">
-        <button id="add-site" class="btn primary" type="button">＋ 新增公益站</button>
-        <button id="import-template" class="btn" type="button">导入 checkin.template.json</button>
-        <button id="refresh-balance" class="btn" type="button">刷新余额</button>
+        <button id="add-site" class="btn primary" type="button">＋ 添加公益站</button>
+        <span id="sites-summary" class="muted"></span>
       </div>
-      <div id="sites-list" class="site-list"></div>
+      <div id="sites-empty" class="empty" hidden>
+        <p class="empty-title">还没有公益站</p>
+        <p class="muted">点击「添加公益站」，先用网址识别站点，再补充凭据。</p>
+      </div>
+      <div id="site-list" class="site-list"></div>
     </section>
 
-    <section id="tab-checkin" class="tab-panel">
-      <div class="notice">
-        dryRun 只请求 <code>/api/user/self</code>，不会调用签到接口；只有显式“执行签到”才 POST 签到。
-        UTC+8 同日重复打卡幂等，断签一天以上连续天数归 1。
-      </div>
-      <div id="checkin-list" class="site-list"></div>
-      <article class="card">
-        <h2>签到日志</h2>
-        <ul id="checkin-logs" class="log-list tall"></ul>
-      </article>
-    </section>
-
-    <section id="tab-probe" class="tab-panel">
-      <div class="notice">
-        模型列表拉取不消耗额度；最小 Token 探活会消耗少量额度，每站每小时最多 3 次，必须手动确认。
-        “最近测活健康” = 24 小时内有成功记录且未标记归零。
-      </div>
-      <div id="probe-list" class="site-list"></div>
-    </section>
-
-    <section id="tab-sync" class="tab-panel">
-      <article class="card">
-        <h2>本机 Magpie</h2>
-        <p class="muted">只操作本插件台账里的 Provider，不碰其他 Provider。新增时 Key 会以参数传给 magpie CLI（实测 0.1.5085 不支持 stdin），日志只记录脱敏命令。</p>
-        <button id="refresh-providers" class="btn" type="button">刷新本机 Provider</button>
-        <div id="providers" class="provider-list"></div>
-      </article>
-      <article class="card">
-        <h2>远端 transfer-station</h2>
-        <p class="muted">默认经 SSH 隧道 13431 → 127.0.0.1:3431，凭据只走 <code>X-Welfare-Token</code> 请求头。仅推送 24 小时内健康且 deployTarget 含远端的站点。</p>
-        <div class="row">
-          <button id="sync-all" class="btn primary" type="button">推送全部合格站点</button>
-          <button id="open-settings" class="btn" type="button">隧道设置</button>
+    <section id="panel-settings" class="panel" role="tabpanel" aria-labelledby="tabbtn-settings" hidden>
+      <form id="settings-form" class="settings-form" novalidate>
+        <div class="settings-group">
+          <h3>超时</h3>
+          <div class="form-grid">
+            <label class="field">
+              <span>签到请求超时（毫秒）</span>
+              <input id="checkin-timeout" type="number" min="1000" max="60000" step="500" inputmode="numeric" />
+            </label>
+            <label class="field">
+              <span>Magpie CLI 超时（毫秒）</span>
+              <input id="cli-timeout" type="number" min="1000" max="120000" step="500" inputmode="numeric" />
+            </label>
+            <label class="field">
+              <span>浏览器登录超时（毫秒）</span>
+              <input id="login-timeout" type="number" min="30000" max="1800000" step="1000" inputmode="numeric" />
+            </label>
+          </div>
         </div>
-        <div id="remote-list" class="site-list compact"></div>
-      </article>
-    </section>
 
-    <section id="tab-settings" class="tab-panel">
-      <div class="grid two">
-        <article class="card">
-          <h2>运行设置</h2>
-          <form id="settings-form" class="form">
-            <label>每站每小时探活上限
-              <input name="probeLimitPerHour" type="number" min="1" max="50" />
+        <div class="settings-group">
+          <h3>浏览器</h3>
+          <div class="form-grid">
+            <label class="field">
+              <span>浏览器种类</span>
+              <select id="browser-kind">
+                <option value="auto">自动（优先 Edge）</option>
+                <option value="edge">Edge</option>
+                <option value="chrome">Chrome</option>
+              </select>
             </label>
-            <label>SSH 主机别名
-              <input name="sshHost" type="text" />
+            <label class="field">
+              <span>可执行文件路径（留空自动探测）</span>
+              <input id="browser-exec-path" type="text" autocomplete="off" spellcheck="false" placeholder="C:\...\msedge.exe" />
             </label>
-            <div class="row">
-              <label>本地端口
-                <input name="localPort" type="number" min="1" max="65535" />
-              </label>
-              <label>远端端口
-                <input name="remotePort" type="number" min="1" max="65535" />
-              </label>
-            </div>
-            <label>现有隧道地址（留空则临时拉起 ssh）
-              <input name="baseUrl" type="text" placeholder="http://127.0.0.1:3431" />
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h3>远端中转</h3>
+          <div class="form-grid">
+            <label class="field">
+              <span>SSH 主机</span>
+              <input id="remote-ssh-host" type="text" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span>本地端口</span>
+              <input id="remote-local-port" type="number" min="1" max="65535" inputmode="numeric" />
+            </label>
+            <label class="field">
+              <span>远端端口</span>
+              <input id="remote-remote-port" type="number" min="1" max="65535" inputmode="numeric" />
+            </label>
+            <label class="field">
+              <span>已有隧道地址（可选）</span>
+              <input id="remote-base-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://..." />
+            </label>
+            <label class="field">
+              <span>连接超时（毫秒）</span>
+              <input id="remote-timeout" type="number" min="1000" max="120000" step="500" inputmode="numeric" />
             </label>
             <label class="check">
-              <input name="connect" type="checkbox" /> 推送时自动连接
+              <input id="remote-connect" type="checkbox" />
+              <span>需要时自动建立 SSH 隧道</span>
             </label>
-            <div class="row">
-              <label>远端 Token（只写，不回显）
-                <input name="remoteToken" type="password" autocomplete="off" placeholder="留空则不修改" />
-              </label>
-            </div>
-            <button class="btn primary" type="submit">保存设置</button>
-          </form>
-        </article>
-        <article class="card">
-          <h2>环境</h2>
-          <dl id="env-info" class="kv"></dl>
-          <h2>数据目录</h2>
-          <p class="muted">凭据存于 <code>vault.bin</code>（DPAPI CurrentUser）。删除站点会同时删除本地 Key。</p>
-        </article>
+          </div>
+          <div class="token-row">
+            <label class="field grow">
+              <span>X-Welfare-Token（只写，不会回显）</span>
+              <input id="remote-token" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空表示不修改" />
+            </label>
+            <button id="clear-remote-token" class="btn ghost" type="button" aria-pressed="false">清除远端令牌</button>
+          </div>
+          <p id="remote-token-state" class="hint muted"></p>
+        </div>
+
+        <div class="settings-actions">
+          <button id="save-settings" class="btn primary" type="submit">保存设置</button>
+          <span id="settings-status" class="muted" role="status" aria-live="polite"></span>
+        </div>
+        <p id="env-line" class="hint muted"></p>
+      </form>
+    </section>
+
+    <section id="panel-logs" class="panel" role="tabpanel" aria-labelledby="tabbtn-logs" hidden>
+      <div class="toolbar toolbar-wrap">
+        <label class="field inline">
+          <span>筛选</span>
+          <input id="log-filter" type="search" placeholder="事件 / 站点 / 内容" autocomplete="off" />
+        </label>
+        <label class="field inline">
+          <span>级别</span>
+          <select id="log-level">
+            <option value="">全部</option>
+            <option value="info">info</option>
+            <option value="warn">warn</option>
+            <option value="error">error</option>
+          </select>
+        </label>
+        <button id="logs-refresh" class="btn ghost" type="button">刷新日志</button>
       </div>
+      <ul id="log-list" class="log-list"></ul>
+      <p id="logs-empty" class="empty muted" hidden>没有匹配的日志。</p>
     </section>
   </main>
 
-  <dialog id="site-dialog">
-    <form id="site-form" method="dialog" class="form">
-      <h2 id="site-dialog-title">新增公益站</h2>
-      <input type="hidden" name="editing" value="" />
-      <div class="row">
-        <label>ID（小写字母/数字/_-，2–32 位）
-          <input name="id" required pattern="[a-z0-9][a-z0-9_\-]{1,31}" />
-        </label>
-        <label>显示名称
-          <input name="name" required maxlength="80" />
-        </label>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <noscript><p class="noscript">此页面需要 JavaScript 才能连接本地 Service。</p></noscript>
+
+  <!-- Two-step add wizard -->
+  <dialog id="add-dialog" class="dialog" aria-labelledby="add-title">
+    <div class="dialog-head">
+      <div>
+        <p class="eyebrow">新增公益站</p>
+        <h2 id="add-title">两步添加</h2>
       </div>
+      <button class="dialog-close" type="button" data-close="add-dialog" aria-label="关闭新增窗口">✕</button>
+    </div>
+
+    <ol class="steps" aria-label="添加步骤">
+      <li id="step1-chip" class="step is-active"><span class="step-no">1</span> 识别站点</li>
+      <li id="step2-chip" class="step"><span class="step-no">2</span> 凭据与保存</li>
+    </ol>
+
+    <section id="wizard-step1" class="wizard-step">
+      <label class="field">
+        <span>站点网址</span>
+        <input id="discover-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.com" />
+      </label>
       <div class="row">
-        <label>站点 origin
-          <input name="origin" required placeholder="https://example.com" />
-        </label>
-        <label>baseUrl（留空同 origin）
-          <input name="baseUrl" placeholder="https://api.example.com" />
-        </label>
+        <button id="discover-btn" class="btn primary" type="button">识别站点</button>
+        <span id="discover-status" class="muted" role="status" aria-live="polite"></span>
       </div>
-      <div class="row">
-        <label>站点类型
-          <select name="siteType">
+      <div id="discovery-result" class="discovery" aria-live="polite" hidden></div>
+
+      <details id="advanced" class="advanced">
+        <summary>高级参数</summary>
+        <div class="form-grid">
+          <label class="field">
+            <span>站点 ID</span>
+            <input id="wz-id" type="text" autocomplete="off" spellcheck="false" maxlength="32" placeholder="自动生成" />
+          </label>
+          <label class="field">
+            <span>名称</span>
+            <input id="wz-name" type="text" autocomplete="off" maxlength="80" />
+          </label>
+          <label class="field">
+            <span>Origin</span>
+            <input id="wz-origin" type="url" autocomplete="off" spellcheck="false" placeholder="https://example.com" />
+          </label>
+          <label class="field">
+            <span>Base URL</span>
+            <input id="wz-baseurl" type="url" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>站点类型</span>
+            <select id="wz-siteType">
+              <option value="new-api">new-api</option>
+              <option value="one-api">one-api</option>
+              <option value="veloera">veloera</option>
+              <option value="sub2api">sub2api</option>
+              <option value="custom">custom</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>协议</span>
+            <select id="wz-proto">
+              <option value="openai">openai</option>
+              <option value="anthropic">anthropic</option>
+              <option value="gemini">gemini</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>每美元额度（quotaPerUsd）</span>
+            <input id="wz-quota" type="number" min="1" step="1" inputmode="numeric" />
+          </label>
+          <label class="field">
+            <span>签到模式（保存时应用）</span>
+            <select id="wz-mode">
+              <option value="manual_link">manual_link</option>
+              <option value="http_auto">http_auto</option>
+              <option value="browser_assist">browser_assist</option>
+              <option value="none">none</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>签到接口路径</span>
+            <input id="wz-checkinPath" type="text" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>签到页面路径</span>
+            <input id="wz-checkinPage" type="text" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>部署目标（保存时应用）</span>
+            <select id="wz-deploy">
+              <option value="local_only">local_only</option>
+              <option value="remote_only">remote_only</option>
+              <option value="both">both</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint muted">草稿会先以 manual_link / local_only 创建，以便临时登录；最终值在第二步保存。</p>
+      </details>
+
+      <div class="dialog-actions">
+        <button id="create-draft" class="btn primary" type="button" disabled>创建草稿并继续</button>
+        <span id="draft-status" class="muted" role="status" aria-live="polite"></span>
+      </div>
+    </section>
+
+    <section id="wizard-step2" class="wizard-step" hidden>
+      <div id="draft-summary" class="draft-summary"></div>
+      <div id="wizard-creds"></div>
+      <div class="save-block">
+        <h3>最终保存</h3>
+        <div class="form-grid">
+          <label class="field">
+            <span>部署目标</span>
+            <select id="final-deploy">
+              <option value="local_only">仅本地</option>
+              <option value="remote_only">仅远端</option>
+              <option value="both">本地 + 远端（需确认）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>签到模式</span>
+            <select id="final-mode">
+              <option value="manual_link">手动链接</option>
+              <option value="http_auto">HTTP 自动（需预检通过）</option>
+              <option value="browser_assist">浏览器辅助</option>
+              <option value="none">不签到</option>
+            </select>
+          </label>
+        </div>
+        <p id="final-hint" class="hint muted"></p>
+        <div class="dialog-actions">
+          <button id="final-save" class="btn primary" type="button">保存站点</button>
+          <button id="back-step1" class="btn ghost" type="button">返回上一步</button>
+          <span id="final-status" class="muted" role="status" aria-live="polite"></span>
+        </div>
+      </div>
+    </section>
+  </dialog>
+
+  <!-- Edit existing site -->
+  <dialog id="edit-dialog" class="dialog" aria-labelledby="edit-title">
+    <div class="dialog-head">
+      <div>
+        <p class="eyebrow">编辑站点</p>
+        <h2 id="edit-title">站点参数</h2>
+      </div>
+      <button class="dialog-close" type="button" data-close="edit-dialog" aria-label="关闭编辑窗口">✕</button>
+    </div>
+    <form id="edit-form" class="settings-form" novalidate>
+      <div class="form-grid">
+        <label class="field"><span>名称</span><input id="edit-name" type="text" maxlength="80" /></label>
+        <label class="field"><span>Origin</span><input id="edit-origin" type="url" autocomplete="off" spellcheck="false" /></label>
+        <label class="field"><span>Base URL</span><input id="edit-baseurl" type="url" autocomplete="off" spellcheck="false" /></label>
+        <label class="field">
+          <span>站点类型</span>
+          <select id="edit-siteType">
             <option value="new-api">new-api</option>
             <option value="one-api">one-api</option>
             <option value="veloera">veloera</option>
@@ -167,70 +324,71 @@
             <option value="custom">custom</option>
           </select>
         </label>
-        <label>协议
-          <select name="proto">
+        <label class="field">
+          <span>协议</span>
+          <select id="edit-proto">
             <option value="openai">openai</option>
             <option value="anthropic">anthropic</option>
             <option value="gemini">gemini</option>
           </select>
         </label>
-      </div>
-      <div class="row">
-        <label>签到模式
-          <select name="checkinMode">
-            <option value="manual_only">manual_only（默认）</option>
+        <label class="field"><span>每美元额度</span><input id="edit-quota" type="number" min="1" step="1" inputmode="numeric" /></label>
+        <label class="field">
+          <span>签到模式</span>
+          <select id="edit-checkinMode">
+            <option value="manual_link">manual_link</option>
             <option value="http_auto">http_auto</option>
+            <option value="browser_assist">browser_assist</option>
             <option value="none">none</option>
           </select>
         </label>
-        <label>部署目标（必选）
-          <select name="deployTarget" required>
-            <option value="" disabled selected>请选择…</option>
+        <label class="field"><span>签到接口路径</span><input id="edit-checkinPath" type="text" autocomplete="off" spellcheck="false" /></label>
+        <label class="field"><span>签到页面路径</span><input id="edit-checkinPage" type="text" autocomplete="off" spellcheck="false" /></label>
+        <label class="field">
+          <span>部署目标</span>
+          <select id="edit-deploy">
             <option value="local_only">local_only</option>
             <option value="remote_only">remote_only</option>
-            <option value="both">both</option>
+            <option value="both">both（需确认）</option>
           </select>
         </label>
+        <label class="field"><span>用户 ID（可选）</span><input id="edit-userid" type="text" autocomplete="off" spellcheck="false" /></label>
+        <label class="field"><span>替换 API Key（只写，留空不变）</span><input id="edit-apikey" type="password" autocomplete="new-password" spellcheck="false" /></label>
+        <label class="check"><input id="edit-clear-key" type="checkbox" /><span>清除已保存的 API Key</span></label>
       </div>
-      <div class="row">
-        <label>quotaPerUsd
-          <input name="quotaPerUsd" type="number" min="1" value="500000" />
-        </label>
-        <label>remoteId（留空同 id）
-          <input name="remoteId" pattern="[a-z0-9][a-z0-9_\-]{1,31}" />
-        </label>
-      </div>
-      <label>API Key（只写，不回显；留空表示不修改）
-        <input name="apiKey" type="password" autocomplete="off" />
-      </label>
-      <label>签到路径（默认 /api/user/sign_in）
-        <input name="checkinPath" placeholder="/api/user/sign_in" />
-      </label>
-      <label>New-Api-User（可选，仅作请求头）
-        <input name="userId" />
-      </label>
-      <div class="row end">
-        <button class="btn" type="button" id="cancel-site">取消</button>
-        <button class="btn primary" type="submit">保存</button>
+      <div class="dialog-actions">
+        <button id="save-edit" class="btn primary" type="submit">保存修改</button>
+        <span id="edit-status" class="muted" role="status" aria-live="polite"></span>
       </div>
     </form>
   </dialog>
 
-  <dialog id="import-dialog">
-    <form id="import-form" method="dialog" class="form">
-      <h2>导入 checkin.template.json</h2>
-      <p class="muted">真实站点原样导入；no_daily_checkin 伪条目展开为 checkinMode=none；remoteId 默认等于 id，并内置 codex-relay → codexrelay。已有站点不覆盖。</p>
-      <label>模板 JSON
-        <textarea name="template" rows="14" spellcheck="false" placeholder='{"sites": [], "no_daily_checkin": []}'></textarea>
-      </label>
-      <div class="row end">
-        <button class="btn" type="button" id="cancel-import">取消</button>
-        <button class="btn primary" type="submit">导入</button>
+  <!-- Credentials for an existing site -->
+  <dialog id="cred-dialog" class="dialog" aria-labelledby="cred-title">
+    <div class="dialog-head">
+      <div>
+        <p class="eyebrow">凭据</p>
+        <h2 id="cred-title">浏览器登录 / 粘贴 cURL</h2>
       </div>
-    </form>
+      <button class="dialog-close" type="button" data-close="cred-dialog" aria-label="关闭凭据窗口">✕</button>
+    </div>
+    <p id="cred-dialog-sub" class="hint muted"></p>
+    <div id="cred-dialog-body"></div>
   </dialog>
 
-  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <!-- Masked token list -->
+  <dialog id="token-dialog" class="dialog" aria-labelledby="token-title">
+    <div class="dialog-head">
+      <div>
+        <p class="eyebrow">令牌</p>
+        <h2 id="token-title">站点令牌</h2>
+      </div>
+      <button class="dialog-close" type="button" data-close="token-dialog" aria-label="关闭令牌窗口">✕</button>
+    </div>
+    <p id="token-dialog-sub" class="hint muted"></p>
+    <div id="token-dialog-body"></div>
+  </dialog>
+
   <script src="assets/app.js" defer></script>
 </body>
 </html>

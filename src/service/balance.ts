@@ -2,15 +2,19 @@ import type { Paths } from "../shared/paths.ts";
 import type { BalanceSummary, Site } from "../shared/types.ts";
 import { readJson, updateJson } from "../shared/json.ts";
 import { dayKey } from "../shared/time.ts";
-import type { CheckinContext } from "./checkin.ts";
+import type { AuthCredential, CheckinContext } from "./checkin.ts";
 import { getBalance as fetchBalance } from "./checkin.ts";
 
 interface BalancesFile {
   sites: Record<string, { days: Record<string, { startUsd: number; lastUsd: number; at: string }> }>;
 }
 
-export async function balanceFor(ctx: CheckinContext, site: Site, key: string): Promise<BalanceSummary> {
-  const current = await fetchBalance(ctx, site, key);
+export async function balanceFor(
+  ctx: CheckinContext,
+  site: Site,
+  cred: AuthCredential,
+): Promise<BalanceSummary> {
+  const current = await fetchBalance(ctx, site, cred);
   const today = dayKey(ctx.now());
   const file = await readJson<BalancesFile>(ctx.paths.balances, { sites: {} });
   const prev = file.sites?.[site.id]?.days?.[today];

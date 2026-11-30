@@ -1,65 +1,38 @@
 "use strict";
 
+/*
+ * Welfare Hub page controller.
+ *
+ * Security notes:
+ * - All markup is built with createElement + textContent; no markup-string or
+ *   HTML-parsing APIs are used anywhere in this file.
+ * - No inline styles or event handlers (Magpie CSP: script-src 'self',
+ *   style-src 'self'). All presentation lives in app.css.
+ * - API keys, cookies and tokens are never written to browser storage, URLs,
+ *   console output or persistent DOM attributes. The only place a full key
+ *   appears is a transient read-only input that is cleared on dialog close or
+ *   after 60 seconds.
+ */
+
 (() => {
+  // ---------------------------------------------------------------------------
+  // Session bootstrap (preserves the nonce handshake expected by the Service)
+  // ---------------------------------------------------------------------------
   const nonceMeta = document.querySelector('meta[name="welfare-nonce"]');
-  const PAGE_NONCE = (nonceMeta && nonceMeta.content && nonceMeta.content !== "__PLUGIN_NONCE__")
-    ? nonceMeta.content
-    : "";
-  // Only a short-lived session token lives in memory; the long-lived master
-  // token is never written into the page.
+  const PAGE_NONCE =
+    nonceMeta && nonceMeta.content && nonceMeta.content !== "__PLUGIN_NONCE__"
+      ? nonceMeta.content
+      : "";
   let API_TOKEN = "";
 
-  const state = {
-    sites: [],
-    counts: null,
-    today: "",
-    settings: null,
-    hasRemoteToken: false,
-    env: null,
-    providers: [],
-    logs: [],
-  };
-
-  // ---------- tiny DOM helper ----------
-  function h(tag, props, ...children) {
-    const el = document.createElement(tag);
-    if (props) {
-      for (const [k, v] of Object.entries(props)) {
-        if (v === undefined || v === null || v === false) continue;
-        if (k === "class") el.className = v;
-        else if (k === "text") el.textContent = v;
-        else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
-        else if (k === "dataset") Object.assign(el.dataset, v);
-        else el.setAttribute(k, String(v));
-      }
-    }
-    for (const c of children.flat()) {
-      if (c === null || c === undefined || c === false) continue;
-      el.append(c instanceof Node ? c : document.createTextNode(String(c)));
-    }
-    return el;
-  }
-
-  let toastTimer = 0;
-  function toast(message, bad = false) {
-    const box = document.getElementById("toast");
-    box.textContent = String(message);
-    box.classList.toggle("bad", !!bad);
-    box.classList.add("show");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => box.classList.remove("show"), bad ? 6500 : 3800);
-  }
-
-  // Under magpie web the page is served through a path-prefixed proxy such as
-  // /_magpie/plugin/<id>/_magpie/service/. Resolve every API/asset URL relative
-  // to this directory so it stays on the proxy in web mode and at / in desktop.
+  // Every URL is relative to this page so magpie web path-prefix proxying works.
   const APP_BASE = new URL("./", location.href);
   function apiUrl(path) {
     return new URL(String(path).replace(/^\/+/, ""), APP_BASE);
   }
 
   async function openSession() {
-    if (!PAGE_NONCE) throw new Error("页面 nonce 缺失，请刷新");
+    if (!PAGE_NONCE) throw new Error("页面 nonce 缺失，请刷新页面");
     const res = await fetch(apiUrl("api/session"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -68,16 +41,23 @@
       redirect: "error",
     });
     let data = {};
-    try { data = await res.json(); } catch {}
+    try {
+      data = await res.json();
+    } catch {}
     if (!res.ok || !data.token) {
-      throw new Error(data?.error?.message || `会话握手失败 HTTP ${res.status}`);
+      throw new Error((data && data.error && data.error.message) || `会话握手失败 HTTP ${res.status}`);
     }
     API_TOKEN = String(data.token);
   }
 
   async function api(path, opts = {}) {
+    if (!API_TOKEN) throw new Error("尚未连接本地 Service");
     const url = apiUrl(path);
-    if (opts.query) for (const [k, v] of Object.entries(opts.query)) if (v !== undefined) url.searchParams.set(k, v);
+    if (opts.query) {
+      for (const [k, v] of Object.entries(opts.query)) {
+        if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+      }
+    }
     const headers = { "X-Plugin-Token": API_TOKEN };
     let body;
     if (opts.body !== undefined) {
@@ -92,596 +72,1754 @@
       redirect: "error",
     });
     let data = {};
-    try { data = await res.json(); } catch {}
+    try {
+      data = await res.json();
+    } catch {}
     if (!res.ok) {
-      const err = new Error(data?.error?.message || `HTTP ${res.status}`);
-      err.detail = data?.error;
+      const message = (data && data.error && data.error.message) || `HTTP ${res.status}`;
+      const err = new Error(message);
+      err.status = res.status;
+      err.code = data && data.error && data.error.code;
       throw err;
     }
     return data;
   }
 
-  async function run(btn, label, fn) {
-    const original = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "处理中…";
-    try {
-      const result = await fn();
-      const message = result?.message || "完成";
-      toast(`${label}：${message}`);
-      await loadAll();
-    } catch (err) {
-      const detail = err?.detail?.detail;
-      const extra = detail?.retryAfter ? `（${detail.retryAfter} 秒后可再试）` : "";
-      toast(`${label}失败：${err.message}${extra}`, true);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = original;
+  // ---------------------------------------------------------------------------
+  // State + tiny DOM helpers
+  // ---------------------------------------------------------------------------
+  const state = {
+    overview: null,
+    sites: [],
+    counts: null,
+    warnings: [],
+    recentLogs: [],
+    providerIds: new Set(),
+    logs: [],
+    logsLoaded: false,
+    settingsLoaded: false,
+    settings: null,
+    hasRemoteToken: false,
+    clearRemoteToken: false,
+    editId: "",
+  };
+
+  const wizard = {
+    discovery: null,
+    draft: null,
+    desired: { mode: "manual_link", deploy: "local_only" },
+    finalSaved: false,
+    credPanel: null,
+  };
+
+  const ID_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
+  const TOKEN_CLEARS = [];
+
+  const el = (id) => document.getElementById(id);
+
+  function h(tag, props, ...children) {
+    const node = document.createElement(tag);
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (v === undefined || v === null || v === false) continue;
+        if (k === "class") node.className = v;
+        else if (k === "text") node.textContent = String(v);
+        else if (k === "on" && typeof v === "object") {
+          for (const [ev, fn] of Object.entries(v)) if (typeof fn === "function") node.addEventListener(ev, fn);
+        } else if (k === "dataset") Object.assign(node.dataset, v);
+        else if (k === "value") node.value = String(v);
+        else if (k === "checked") node.checked = !!v;
+        else if (k === "disabled") node.disabled = !!v;
+        else if (k === "hidden") node.hidden = !!v;
+        else node.setAttribute(k, String(v));
+      }
+    }
+    appendChildren(node, children);
+    return node;
+  }
+
+  function appendChildren(node, children) {
+    for (const c of children.flat(Infinity)) {
+      if (c === undefined || c === null || c === false) continue;
+      node.append(c instanceof Node ? c : document.createTextNode(String(c)));
     }
   }
 
-  // ---------- theme ----------
-  const themeQuery = new URLSearchParams(location.search).get("theme");
-  const storedTheme = (() => { try { return localStorage.getItem("welfare-theme"); } catch { return null; } })();
+  function setText(id, text) {
+    const node = el(id);
+    if (node) node.textContent = String(text == null ? "" : text);
+  }
+
+  function setVal(id, value) {
+    const node = el(id);
+    if (!node) return;
+    node.value = value == null ? "" : String(value);
+  }
+
+  function val(id) {
+    const node = el(id);
+    return node ? String(node.value == null ? "" : node.value) : "";
+  }
+
+  function num(value, fallback) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function badge(text, cls) {
+    return h("span", { class: "badge " + (cls || "muted"), text: String(text) });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Formatting + labels
+  // ---------------------------------------------------------------------------
+  const AUTH_LABELS = {
+    ok: "凭据正常",
+    unauthenticated: "未登录",
+    needs_relogin: "需重新登录",
+    apikey_invalid: "Key 失效",
+  };
+  const MODE_LABELS = {
+    http_auto: "HTTP 自动",
+    browser_assist: "浏览器辅助",
+    manual_link: "手动链接",
+    none: "不签到",
+  };
+  const DEPLOY_LABELS = {
+    local_only: "仅本地",
+    remote_only: "仅远端",
+    both: "本地+远端",
+  };
+  const TODAY_LABELS = { ok: "已签到", manual: "已打卡", fail: "失败", none: "未签到" };
+
+  function labelAuth(s) {
+    return AUTH_LABELS[s] || "未知状态";
+  }
+  function authClass(s) {
+    if (s === "ok") return "ok";
+    if (s === "unauthenticated") return "warn";
+    if (s === "needs_relogin" || s === "apikey_invalid") return "bad";
+    return "muted";
+  }
+  function labelMode(s) {
+    return MODE_LABELS[s] || String(s || "未知");
+  }
+  function labelDeploy(s) {
+    return DEPLOY_LABELS[s] || String(s || "未知");
+  }
+  function labelToday(s) {
+    return TODAY_LABELS[s] || "未签到";
+  }
+  function todayClass(s) {
+    if (s === "ok") return "ok";
+    if (s === "manual") return "info";
+    if (s === "fail") return "bad";
+    return "muted";
+  }
+
+  function formatNumber(n) {
+    if (!Number.isFinite(n)) return "—";
+    try {
+      return Number(n).toLocaleString("zh-CN");
+    } catch {
+      return String(n);
+    }
+  }
+  function formatUsd(n) {
+    if (!Number.isFinite(n)) return "—";
+    const abs = Math.abs(n);
+    const digits = abs >= 100 ? 1 : abs >= 1 ? 2 : 4;
+    return "$" + n.toFixed(digits);
+  }
+  function formatSignedUsd(n) {
+    if (!Number.isFinite(n)) return "—";
+    const sign = n > 0 ? "+" : n < 0 ? "-" : "";
+    return sign + formatUsd(Math.abs(n));
+  }
+
+  function utc8Today() {
+    const d = new Date(Date.now() + 8 * 3600 * 1000);
+    return d.toISOString().slice(0, 10);
+  }
+  function renderDate() {
+    const iso = (state.overview && state.overview.today) || utc8Today();
+    const weekday = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+    let wk = "";
+    const t = Date.parse(iso + "T00:00:00Z");
+    if (Number.isFinite(t)) wk = weekday[new Date(t).getUTCDay()];
+    const node = el("today-label");
+    if (node) {
+      node.textContent = `UTC+8 ${iso} ${wk}`.trim();
+      node.setAttribute("datetime", iso);
+    }
+  }
+  function formatTs(ts) {
+    const t = Date.parse(ts);
+    if (!Number.isFinite(t)) return String(ts || "");
+    const d = new Date(t + 8 * 3600 * 1000);
+    return d.toISOString().slice(5, 19).replace("T", " ");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Theme (host-supplied ?theme= wins on load; no persistence)
+  // ---------------------------------------------------------------------------
+  function resolveInitialTheme() {
+    const fromUrl = new URLSearchParams(location.search).get("theme");
+    if (fromUrl === "dark" || fromUrl === "light") return fromUrl;
+    try {
+      if (matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
+    } catch {}
+    return "light";
+  }
+  let currentTheme = resolveInitialTheme();
   function applyTheme(theme) {
-    document.documentElement.dataset.theme = theme;
-    try { localStorage.setItem("welfare-theme", theme); } catch {}
+    currentTheme = theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = currentTheme;
+    const btn = el("theme-toggle");
+    if (btn) {
+      btn.setAttribute("aria-label", currentTheme === "dark" ? "切换到浅色主题" : "切换到深色主题");
+      btn.textContent = currentTheme === "dark" ? "☀" : "◐";
+    }
   }
-  applyTheme(
-    themeQuery === "dark" || themeQuery === "light"
-      ? themeQuery
-      : storedTheme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
-  );
 
-  // ---------- rendering ----------
-  const money = (n) => (n === null || n === undefined || Number.isNaN(Number(n)) ? "—" : `$${Number(n).toFixed(4)}`);
-  const signed = (n) => (n === null || n === undefined ? "—" : `${n >= 0 ? "+" : ""}$${Number(n).toFixed(4)}`);
-
-  function badge(text, kind = "") {
-    return h("span", { class: `badge ${kind}` }, text);
+  // ---------------------------------------------------------------------------
+  // Status + toast
+  // ---------------------------------------------------------------------------
+  function setConn(text, kind) {
+    const node = el("conn");
+    if (!node) return;
+    node.textContent = text;
+    node.className = "conn conn-" + (kind || "pending");
   }
+
+  let toastTimer = 0;
+  function toast(message, bad) {
+    const box = el("toast");
+    if (!box) return;
+    box.textContent = String(message == null ? "" : message);
+    box.classList.toggle("is-bad", !!bad);
+    box.classList.add("is-visible");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => box.classList.remove("is-visible"), bad ? 6500 : 3800);
+  }
+
+  async function runAction(btn, fn) {
+    if (btn && btn.dataset && btn.dataset.busy === "1") return;
+    const wasDisabled = btn ? btn.disabled : false;
+    if (btn) {
+      btn.dataset.busy = "1";
+      btn.disabled = true;
+      btn.classList.add("is-busy");
+      btn.setAttribute("aria-busy", "true");
+    }
+    try {
+      await fn();
+    } catch (err) {
+      toast((err && err.message) || "操作失败", true);
+    } finally {
+      if (btn) {
+        delete btn.dataset.busy;
+        btn.disabled = wasDisabled;
+        btn.classList.remove("is-busy");
+        btn.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Dialogs
+  // ---------------------------------------------------------------------------
+  function openDialog(id) {
+    const d = el(id);
+    if (!d) return;
+    if (!d.open) {
+      try {
+        d.showModal();
+      } catch {
+        d.setAttribute("open", "");
+      }
+    }
+  }
+  function closeDialog(id) {
+    const d = el(id);
+    if (!d) return;
+    if (d.open) d.close();
+    else d.removeAttribute("open");
+  }
+  function clearTransientKeys() {
+    for (const fn of TOKEN_CLEARS) {
+      try {
+        fn();
+      } catch {}
+    }
+    TOKEN_CLEARS.length = 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Overview rendering
+  // ---------------------------------------------------------------------------
+  const COUNT_DEFS = [
+    ["sites", "站点", ""],
+    ["checkedToday", "今日已签", "ok"],
+    ["failedToday", "今日失败", "bad"],
+    ["remoteEligible", "可同步远端", "info"],
+    ["autoSites", "HTTP 自动", "info"],
+    ["browserAssist", "浏览器辅助", "info"],
+    ["manualLink", "手动链接", "muted"],
+    ["none", "不签到", "muted"],
+    ["needsRelogin", "需重新登录", "warn"],
+    ["apiKeyInvalid", "Key 失效", "bad"],
+  ];
 
   function renderCounts() {
-    const c = state.counts || {};
-    const box = document.getElementById("counts");
-    box.replaceChildren(
-      tile(c.sites ?? 0, "公益站"),
-      tile(c.healthy ?? 0, "24h 测活健康"),
-      tile(c.remoteEligible ?? 0, "可推送远端"),
-      tile(c.checkedToday ?? 0, "今日已签"),
-      tile(c.failedToday ?? 0, "今日失败"),
-      tile(c.autoSites ?? 0, "http_auto"),
-    );
-    const summary = document.getElementById("today-summary");
-    summary.replaceChildren(
-      h("p", { class: "muted" }, `UTC+8 日期：${state.today || "—"}`),
-      h("p", null, `共 ${state.sites.length} 个站点，${state.sites.filter((s) => s.hasKey).length} 个已保存 Key。`),
-      h("p", { class: "small muted" }, "余额为最近一次拉取的快照；点击站点卡片里的“余额”实时刷新。"),
-    );
-    renderLogs(document.getElementById("overview-logs"), state.logs.slice(0, 12));
-  }
-
-  function tile(num, label) {
-    return h("div", { class: "tile" }, h("div", { class: "num" }, String(num)), h("div", { class: "lab" }, label));
-  }
-
-  function renderLogs(container, logs) {
-    container.replaceChildren();
-    if (!logs.length) {
-      container.append(h("li", { class: "muted" }, "暂无日志"));
-      return;
-    }
-    for (const entry of logs) {
-      container.append(
-        h("li", null,
-          h("time", null, new Date(entry.ts).toLocaleTimeString()),
-          h("span", { class: `lvl-${entry.level}` }, `[${entry.event}] ${entry.message}`),
-        ),
-      );
-    }
-  }
-
-  function siteHead(site) {
-    const badges = h("div", { class: "badges" },
-      badge(site.proto, "accent"),
-      badge(site.siteType),
-      badge(site.deployTarget, site.deployTarget === "both" ? "warn" : ""),
-      badge(`签到 ${site.checkinMode}`, site.checkinMode === "http_auto" ? "accent" : ""),
-      badge(site.hasKey ? "已存 Key" : "缺 Key", site.hasKey ? "ok" : "bad"),
-    );
-    if (site.health) {
-      badges.append(
-        badge(site.health.healthy ? "24h 健康" : "未测活/不健康", site.health.healthy ? "ok" : "bad"),
-        badge(site.health.zeroed ? "已归零" : `模型 ${site.health.models?.length ?? 0}`, site.health.zeroed ? "bad" : ""),
-      );
-    }
-    if (site.checkin) {
-      const st = site.checkin.status;
-      badges.append(
-        badge(st === "ok" ? "今日已签" : st === "fail" ? "今日失败" : "今日未签", st === "ok" ? "ok" : st === "fail" ? "bad" : ""),
-        badge(`连续 ${site.checkin.streak} 天`, site.checkin.streak > 0 ? "accent" : ""),
-      );
-    }
-    const title = h("div", { class: "site-title" },
-      h("strong", null, site.name),
-      h("span", { class: "small muted" }, site.id),
-      h("a", { href: site.origin, target: "_blank", rel: "noopener noreferrer", class: "small" }, "打开官网 ↗"),
-    );
-    const meta = h("div", { class: "site-meta" }, `${site.baseUrl} · remoteId: ${site.remoteId}`);
-    return h("div", { class: "site-head" }, h("div", null, title, meta, badges));
-  }
-
-  function balanceLine(site) {
-    if (!site.balance) return h("p", { class: "small muted" }, "余额：尚未拉取");
-    const b = site.balance;
-    return h("p", { class: "small" },
-      `余额 ${money(b.remainingUsd)} · 已用 ${money(b.usedUsd)} · 今日 ${signed(b.todayChangeUsd)}`,
-      h("span", { class: "muted" }, `  (${new Date(b.fetchedAt).toLocaleString()})`),
-    );
-  }
-
-  function actionButton(label, cls, handler) {
-    return h("button", { class: `btn tiny ${cls || ""}`, type: "button", onclick: handler }, label);
-  }
-
-  function siteCard(site, mode) {
-    const actions = h("div", { class: "actions" });
-
-    if (mode === "sites") {
-      actions.append(
-        actionButton("刷新余额", "", (e) => run(e.currentTarget, "刷新余额", async () => {
-          const data = await api(`/api/sites/${site.id}/balance`);
-          return { message: `${money(data.balance.remainingUsd)}（今日 ${signed(data.balance.todayChangeUsd)}）` };
-        })),
-        actionButton("Token 列表", "", (e) => run(e.currentTarget, "读取 Token", async () => {
-          const data = await api(`/api/sites/${site.id}/tokens`);
-          renderTokenDialog(data.tokens, site);
-          return { message: `已脱敏展示 ${data.tokens.length} 个 Token` };
-        })),
-        actionButton("编辑", "", (e) => openSiteDialog(site)),
-        actionButton("删除", "danger", async (e) => {
-          if (!confirm(`删除站点 ${site.id}？会同时删除本地保存的 Key。`)) return;
-          await run(e.currentTarget, "删除站点", async () => {
-            await api(`/api/sites/${site.id}`, { method: "DELETE" });
-            return { message: "已删除" };
-          });
-        }),
-      );
-    } else if (mode === "checkin") {
-      actions.append(
-        actionButton("dryRun（只读）", "", (e) => run(e.currentTarget, "dryRun", async () => {
-          const data = await api(`/api/sites/${site.id}/checkin`, { method: "POST", body: { dryRun: true } });
-          return { message: data.result.message };
-        })),
-        actionButton("执行签到", "primary", async (e) => {
-          if (!confirm(`对 ${site.name} 执行真实 HTTP 签到？\n（如果站点有 JS 挑战，请保持 manual_only）`)) return;
-          await run(e.currentTarget, "执行签到", async () => {
-            const data = await api(`/api/sites/${site.id}/checkin`, { method: "POST", body: { dryRun: false } });
-            return { message: data.result.message };
-          });
-        }),
-        actionButton("人工打卡", "", (e) => {
-          const note = prompt("人工打卡备注（可留空）：", "") ?? "";
-          run(e.currentTarget, "人工打卡", async () => {
-            const data = await api(`/api/sites/${site.id}/manual-checkin`, { method: "POST", body: { note } });
-            return { message: `${data.result.message}，连续 ${data.result.streak} 天` };
-          });
-        }),
-      );
-    } else if (mode === "probe") {
-      actions.append(
-        actionButton("拉取模型", "", (e) => run(e.currentTarget, "拉取模型", async () => {
-          const data = await api(`/api/sites/${site.id}/models`, { method: "POST", body: {} });
-          return { message: `模型 ${data.models.length} 个` };
-        })),
-        actionButton("最小探活", "primary", async (e) => {
-          const model = prompt("探活模型（留空用列表第一个）：", "");
-          if (model === null) return;
-          if (!confirm("最小 Token 探活会消耗少量额度，确认继续？")) return;
-          await run(e.currentTarget, "探活", async () => {
-            const data = await api(`/api/sites/${site.id}/probe`, { method: "POST", body: { confirm: true, model: model || undefined } });
-            return { message: data.result.message };
-          });
-        }),
-      );
-    } else if (mode === "sync") {
-      actions.append(
-        actionButton("加入本机 Magpie", "", async (e) => {
-          if (!confirm(`把 ${site.id} 加入本机 Magpie Provider？不会改动其他 Provider。`)) return;
-          await run(e.currentTarget, "加入 Magpie", async () => {
-            await api(`/api/magpie/sites/${site.id}/add`, { method: "POST", body: {} });
-            return { message: "已加入" };
-          });
-        }),
-        actionButton("从本机移除", "", async (e) => {
-          if (!confirm(`从本机 Magpie 移除 ${site.id}？`)) return;
-          await run(e.currentTarget, "移除 Magpie", async () => {
-            await api(`/api/magpie/sites/${site.id}`, { method: "DELETE" });
-            return { message: "已移除" };
-          });
-        }),
-        actionButton("推送到远端", "primary", async (e) => {
-          if (!confirm(`把 ${site.remoteId} 推送到 transfer-station？`)) return;
-          await run(e.currentTarget, "远端推送", async () => {
-            const data = await api(`/api/remote/sync/${site.id}`, { method: "POST", body: {} });
-            return { message: data.result.message };
-          });
-        }),
-        actionButton("从远端移除", "danger", async (e) => {
-          if (!confirm(`从远端删除 ${site.remoteId}？预设渠道会被远端拒绝（409）。`)) return;
-          await run(e.currentTarget, "远端移除", async () => {
-            const data = await api(`/api/remote/sites/${site.id}`, { method: "DELETE" });
-            return { message: data.result.message };
-          });
-        }),
-      );
-    }
-
-    return h("article", { class: "site-card" },
-      siteHead(site),
-      balanceLine(site),
-      mode === "probe" ? modelsLine(site) : null,
-      actions,
-    );
-  }
-
-  function modelsLine(site) {
-    const models = site.health?.models || [];
-    return h("p", { class: "small muted" },
-      models.length ? `模型：${models.slice(0, 8).join(", ")}${models.length > 8 ? ` … 共 ${models.length}` : ""}` : "模型：尚未拉取",
-      site.health?.lastOkAt ? ` · 最近成功 ${new Date(site.health.lastOkAt).toLocaleString()}` : "",
-      site.health?.lastError ? ` · 最近错误 ${site.health.lastError}` : "",
-    );
-  }
-
-  function renderSitesList() {
-    const list = document.getElementById("sites-list");
-    list.replaceChildren();
-    if (!state.sites.length) {
-      list.append(h("div", { class: "empty" }, "还没有公益站。点击“新增公益站”或用模板导入。"));
-      return;
-    }
-    for (const site of state.sites) list.append(siteCard(site, "sites"));
-  }
-
-  function renderCheckinList() {
-    const list = document.getElementById("checkin-list");
-    list.replaceChildren();
-    if (!state.sites.length) {
-      list.append(h("div", { class: "empty" }, "还没有公益站。"));
-      return;
-    }
-    for (const site of state.sites) list.append(siteCard(site, "checkin"));
-  }
-
-  function renderProbeList() {
-    const list = document.getElementById("probe-list");
-    list.replaceChildren();
-    if (!state.sites.length) {
-      list.append(h("div", { class: "empty" }, "还没有公益站。"));
-      return;
-    }
-    for (const site of state.sites) list.append(siteCard(site, "probe"));
-  }
-
-  function renderSyncList() {
-    const list = document.getElementById("remote-list");
-    list.replaceChildren();
-    const eligible = state.sites.filter((s) => s.deployTarget === "remote_only" || s.deployTarget === "both");
-    if (!eligible.length) {
-      list.append(h("div", { class: "empty" }, "没有 deployTarget 含远端的站点。"));
-      return;
-    }
-    for (const site of eligible) list.append(siteCard(site, "sync"));
-  }
-
-  function renderProviders() {
-    const box = document.getElementById("providers");
+    const box = el("counts");
+    if (!box) return;
+    const counts = state.counts || {};
     box.replaceChildren();
-    if (!state.providers.length) {
-      box.append(h("p", { class: "small muted" }, "尚未读取本机 Provider 列表。"));
-      return;
-    }
-    for (const p of state.providers) {
+    for (const [key, label, tone] of COUNT_DEFS) {
+      const value = Number.isFinite(counts[key]) ? counts[key] : 0;
+      const active = value > 0 && (key === "checkedToday" || key === "sites" || key === "remoteEligible");
       box.append(
-        h("div", { class: "provider-row" },
-          h("div", null,
-            h("strong", null, p.name),
-            " ",
-            h("span", { class: "id" }, p.id),
-            " ",
-            p.managed ? badge("本插件管理", "accent") : badge("其他 Provider"),
-          ),
-          h("span", { class: "small muted" }, `${p.enabled ? "● 已启用" : "○ 已关闭"}${p.models ? ` · ${p.models}` : ""}`),
+        h(
+          "div",
+          { class: "count " + (tone ? "tone-" + tone : "") + (active ? " is-active" : "") },
+          h("span", { class: "count-value", text: formatNumber(value) }),
+          h("span", { class: "count-label", text: label }),
         ),
       );
     }
   }
 
-  function renderEnv() {
-    const dl = document.getElementById("env-info");
-    dl.replaceChildren();
-    const env = state.env || {};
-    const rows = [
-      ["数据目录", env.dataDir || "—"],
-      ["平台", env.platform || "—"],
-      ["Bun（当前进程）", env.bun || "无"],
-      ["Node", env.node || "无"],
-      ["探测到的 Bun", env.detectedBun?.path ? `${env.detectedBun.path}（${env.detectedBun.source}）` : "未找到"],
-      ["Magpie", env.magpieVersion || "—"],
-      ["插件版本", env.plugin?.version || "—"],
-    ];
-    for (const [k, v] of rows) dl.append(h("dt", null, k), h("dd", null, v));
-  }
-
-  function renderSettings() {
-    const form = document.getElementById("settings-form");
-    const s = state.settings;
-    if (!s) return;
-    form.querySelector('[name="probeLimitPerHour"]').value = s.probeLimitPerHour;
-    form.querySelector('[name="sshHost"]').value = s.remote.sshHost;
-    form.querySelector('[name="localPort"]').value = s.remote.localPort;
-    form.querySelector('[name="remotePort"]').value = s.remote.remotePort;
-    form.querySelector('[name="baseUrl"]').value = s.remote.baseUrl || "";
-    form.querySelector('[name="connect"]').checked = !!s.remote.connect;
-    form.querySelector('[name="remoteToken"]').value = "";
-    form.querySelector('[name="remoteToken"]').placeholder = state.hasRemoteToken ? "已保存（留空不修改）" : "尚未保存";
-  }
-
-  function renderAll() {
-    renderCounts();
-    renderSitesList();
-    renderCheckinList();
-    renderProbeList();
-    renderSyncList();
-    renderProviders();
-    renderEnv();
-    renderSettings();
-  }
-
-  // ---------- dialogs ----------
-  function openSiteDialog(site) {
-    const dialog = document.getElementById("site-dialog");
-    const form = document.getElementById("site-form");
-    form.reset();
-    form.elements.namedItem("editing").value = site ? site.id : "";
-    document.getElementById("site-dialog-title").textContent = site ? `编辑 ${site.name}` : "新增公益站";
-    form.elements.namedItem("id").disabled = !!site;
-    if (site) {
-      for (const key of ["id", "name", "origin", "baseUrl", "siteType", "proto", "checkinMode", "deployTarget", "quotaPerUsd", "remoteId", "checkinPath", "userId"]) {
-        const field = form.elements.namedItem(key);
-        if (field) field.value = site[key] ?? "";
-      }
-      if (!site.remoteId) form.elements.namedItem("remoteId").value = site.id;
-    }
-    dialog.showModal();
-  }
-
-  function renderTokenDialog(tokens, site) {
-    if (!tokens.length) {
-      toast(`${site.id}：没有返回 Token`);
+  function renderWarnings() {
+    const box = el("warnings");
+    if (!box) return;
+    const list = Array.isArray(state.warnings) ? state.warnings : [];
+    if (!list.length) {
+      box.hidden = true;
+      box.replaceChildren();
       return;
     }
-    const lines = tokens.map((t) => `${t.name || "(未命名)"}  ${t.maskedKey}${t.unlimited ? "  ∞" : ""}`);
-    toast(`${site.id} 的 Token（已脱敏）：\n${lines.join("\n")}`);
+    box.hidden = false;
+    box.replaceChildren(
+      h("p", { class: "warnings-title", text: "需要注意" }),
+      h("ul", { class: "warnings-list" }, list.map((w) => h("li", { text: String(w) }))),
+    );
   }
 
-  async function submitSite(ev) {
-    ev.preventDefault();
-    const form = document.getElementById("site-form");
-    const fd = new FormData(form);
-    const editing = String(fd.get("editing") || "");
-    const payload = {
-      id: editing || String(fd.get("id") || "").trim(),
-      name: String(fd.get("name") || "").trim(),
-      origin: String(fd.get("origin") || "").trim(),
-      baseUrl: String(fd.get("baseUrl") || "").trim() || undefined,
-      siteType: String(fd.get("siteType") || "new-api"),
-      proto: String(fd.get("proto") || "openai"),
-      checkinMode: String(fd.get("checkinMode") || "manual_only"),
-      deployTarget: String(fd.get("deployTarget") || ""),
-      quotaPerUsd: Number(fd.get("quotaPerUsd") || 500000),
-      remoteId: String(fd.get("remoteId") || "").trim() || undefined,
-      checkinPath: String(fd.get("checkinPath") || "").trim() || undefined,
-      userId: String(fd.get("userId") || "").trim() || undefined,
-    };
-    const apiKey = String(fd.get("apiKey") || "").trim();
-    if (apiKey) payload.apiKey = apiKey;
-    if (payload.deployTarget === "both") {
-      if (!confirm("本地 IP 与美国远端 IP 同时使用同一公益站 Key，可能触发多 IP 滥用封号。确认继续？")) return;
-      payload.confirmMultiIp = true;
-    }
-    const btn = form.querySelector('button[type="submit"]');
-    btn.disabled = true;
-    try {
-      if (editing) await api(`/api/sites/${editing}`, { method: "PATCH", body: payload });
-      else await api("/api/sites", { method: "POST", body: payload });
-      document.getElementById("site-dialog").close();
-      toast(editing ? "站点已更新" : "站点已创建");
-      await loadAll();
-    } catch (err) {
-      toast(`保存失败：${err.message}`, true);
-    } finally {
-      btn.disabled = false;
-    }
+  // ---------------------------------------------------------------------------
+  // Commands
+  // ---------------------------------------------------------------------------
+  function siteEnc(id) {
+    return encodeURIComponent(String(id));
   }
 
-  async function submitImport(ev) {
-    ev.preventDefault();
-    const form = document.getElementById("import-form");
-    const text = String(new FormData(form).get("template") || "").trim();
-    if (!text) return toast("请先粘贴模板 JSON", true);
-    let template;
+  async function doDryRun(id) {
+    const data = await api(`api/sites/${siteEnc(id)}/checkin`, { method: "POST", body: { dryRun: true } });
+    const r = (data && data.result) || {};
+    toast(r.ok ? `预检通过：${r.message || r.status || "ok"}` : `预检未通过：${r.message || r.status || "失败"}`, !r.ok);
+    await refreshAll(true);
+  }
+
+  async function doHttpCheckin(id) {
+    const data = await api(`api/sites/${siteEnc(id)}/checkin`, { method: "POST", body: { dryRun: false } });
+    const r = (data && data.result) || {};
+    toast(r.ok ? `签到成功：${r.message || r.status || "ok"}` : `签到失败：${r.message || r.status || "失败"}`, !r.ok);
+    await refreshAll(true);
+  }
+
+  async function doAssist(id) {
+    const data = await api(`api/sites/${siteEnc(id)}/checkin/assist`, { method: "POST" });
+    const launch = (data && data.launch) || {};
+    toast(launch.attached ? "已打开签到页（调试已附加），完成后点「签完刷新」" : "已打开签到页，完成后点「签完刷新」");
+  }
+
+  async function doConfirm(id) {
+    const data = await api(`api/sites/${siteEnc(id)}/checkin/confirm`, { method: "POST", body: {} });
+    const r = (data && data.result) || {};
+    toast(r.ok ? `已确认签到：${r.message || r.status || "ok"}` : `确认失败：${r.message || r.status || "失败"}`, !r.ok);
+    await refreshAll(true);
+  }
+
+  async function doManual(id) {
+    const data = await api(`api/sites/${siteEnc(id)}/manual-checkin`, { method: "POST", body: {} });
+    const r = (data && data.result) || {};
+    toast(r.ok ? `已记录人工打卡：${r.message || r.status || "manual"}` : `打卡失败：${r.message || r.status || "失败"}`, !r.ok);
+    await refreshAll(true);
+  }
+
+  async function doBalance(id) {
+    const data = await api(`api/sites/${siteEnc(id)}/balance`);
+    const b = (data && data.balance) || {};
+    toast(b.ok ? `余额 ${formatUsd(b.remainingUsd)} · 今日 ${formatSignedUsd(b.todayChangeUsd)}` : `余额读取失败：${b.error || "未知错误"}`, !b.ok);
+    await refreshAll(true);
+  }
+
+  async function doModels(id) {
+    const data = await api(`api/sites/${siteEnc(id)}/models`, { method: "POST" });
+    const r = (data && data.result) || {};
+    toast(r.ok ? `已拉取 ${Array.isArray(r.models) ? r.models.length : 0} 个模型` : `模型目录失败：${r.message || r.status || "未知"}`, !r.ok);
+    await refreshAll(true);
+  }
+
+  async function doOpen(id, target) {
+    await api(`api/sites/${siteEnc(id)}/open`, { method: "POST", body: { target } });
+    toast(target === "checkin" ? "已在本机浏览器打开签到页" : "已在本机浏览器打开站点");
+  }
+
+  async function doMagpieAdd(id) {
+    await api(`api/magpie/sites/${siteEnc(id)}/add`, { method: "POST" });
+    toast("已加入本机 Magpie Provider");
+    await refreshAll(true);
+  }
+
+  async function doMagpieRemove(id) {
+    await api(`api/magpie/sites/${siteEnc(id)}`, { method: "DELETE" });
+    toast("已从本机 Magpie 移除");
+    await refreshAll(true);
+  }
+
+  async function doRemoteSync(id) {
+    const data = await api(`api/remote/sync/${siteEnc(id)}`, { method: "POST" });
+    const r = (data && data.result) || {};
+    toast(r.message || (r.ok ? "远端同步成功" : "远端同步失败"), !r.ok);
+    await refreshAll(true);
+  }
+
+  async function doRemoteRemove(id) {
+    const data = await api(`api/remote/sites/${siteEnc(id)}`, { method: "DELETE" });
+    const r = (data && data.result) || {};
+    toast(r.message || (r.ok ? "远端移除成功" : "远端移除失败"), !r.ok);
+    await refreshAll(true);
+  }
+
+  async function doDelete(id) {
+    if (!window.confirm(`删除站点 ${id}？将同时删除本地凭据与签到记录。`)) return;
+    await api(`api/sites/${siteEnc(id)}`, { method: "DELETE" });
+    toast("站点已删除");
+    await refreshAll(true);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Site cards
+  // ---------------------------------------------------------------------------
+  function actionButton(label, variant, fn, opts = {}) {
+    const b = h("button", { class: "btn btn-sm " + (variant || "ghost"), type: "button", text: label });
+    if (opts.title) b.title = opts.title;
+    if (opts.disabled) b.disabled = true;
+    b.addEventListener("click", () => {
+      if (opts.confirm && !window.confirm(opts.confirm)) return;
+      runAction(b, fn);
+    });
+    return b;
+  }
+
+  function metric(label, value, tone, title) {
+    const node = h(
+      "div",
+      { class: "metric" },
+      h("span", { class: "metric-label", text: label }),
+      h("strong", { class: "metric-value" + (tone ? " tone-" + tone : ""), text: value }),
+    );
+    if (title) node.title = title;
+    return node;
+  }
+
+  function primaryActions(site) {
+    const id = String(site.id || "");
+    const mode = Object.prototype.hasOwnProperty.call(MODE_LABELS, site.checkinMode)
+      ? site.checkinMode
+      : "manual_link";
+    if (mode === "http_auto") {
+      return [
+        actionButton("预检", "ghost", () => doDryRun(id)),
+        actionButton("签到", "primary", () => doHttpCheckin(id), {
+          confirm: `确认为「${site.name || id}」执行 HTTP 自动签到？`,
+        }),
+        actionButton("刷新余额", "ghost", () => doBalance(id)),
+      ];
+    }
+    if (mode === "browser_assist") {
+      return [
+        actionButton("打开签到页", "primary", () => doAssist(id)),
+        actionButton("签完刷新", "ghost", () => doConfirm(id)),
+        actionButton("刷新余额", "ghost", () => doBalance(id)),
+      ];
+    }
+    if (mode === "manual_link") {
+      return [
+        actionButton("打开签到页", "primary", () => doOpen(id, "checkin")),
+        actionButton("人工打卡", "ghost", () => doManual(id)),
+        actionButton("刷新余额", "ghost", () => doBalance(id)),
+      ];
+    }
+    return [actionButton("刷新余额", "ghost", () => doBalance(id))];
+  }
+
+  function moreActions(site) {
+    const id = String(site.id || "");
+    const mode = Object.prototype.hasOwnProperty.call(MODE_LABELS, site.checkinMode)
+      ? site.checkinMode
+      : "manual_link";
+    const out = [
+      actionButton("令牌", "ghost", () => openTokenDialog(id)),
+      actionButton("模型目录", "ghost", () => doModels(id)),
+      actionButton("凭据", "ghost", () => openCredDialog(id)),
+      actionButton("打开站点", "ghost", () => doOpen(id, "site")),
+    ];
+    if (mode === "browser_assist") {
+      out.push(
+        actionButton("外部打开签到页", "ghost", () => doOpen(id, "checkin"), {
+          title: "用系统浏览器打开签到页",
+        }),
+      );
+      out.push(actionButton("人工打卡", "ghost", () => doManual(id), { title: "浏览器辅助失败时的兜底" }));
+    }
+    if (state.providerIds.has(id)) {
+      out.push(actionButton("移出 Magpie", "ghost", () => doMagpieRemove(id)));
+    } else {
+      out.push(actionButton("加入 Magpie", "ghost", () => doMagpieAdd(id)));
+    }
+    out.push(
+      actionButton(
+        "同步远端",
+        "ghost",
+        () => doRemoteSync(id),
+        site.remoteEligible ? {} : { disabled: true, title: "需要 API Key、可用模型目录与余额" },
+      ),
+    );
+    out.push(actionButton("移除远端", "ghost", () => doRemoteRemove(id)));
+    out.push(actionButton("编辑", "ghost", () => openEditDialog(id)));
+    out.push(actionButton("删除", "danger", () => doDelete(id)));
+    return out;
+  }
+
+  function siteCard(site) {
+    const id = String(site.id || "");
+    const mode = Object.prototype.hasOwnProperty.call(MODE_LABELS, site.checkinMode)
+      ? site.checkinMode
+      : "manual_link";
+    const card = h("article", { class: "site-card mode-" + mode });
+
+    const badges = h(
+      "div",
+      { class: "badges" },
+      badge(labelAuth(site.authState), authClass(site.authState)),
+      badge(labelMode(mode), mode === "http_auto" || mode === "browser_assist" ? "info" : "muted"),
+      badge(labelDeploy(site.deployTarget), site.deployTarget === "local_only" ? "muted" : "info"),
+    );
+    if (site.remoteEligible) badges.append(badge("可同步远端", "ok"));
+    if (state.providerIds.has(id)) badges.append(badge("本机 Magpie", "ok"));
+
+    card.append(
+      h(
+        "div",
+        { class: "site-head" },
+        h(
+          "div",
+          { class: "site-title" },
+          h("h3", { text: String(site.name || id) }),
+          h("code", { class: "site-id", text: id }),
+        ),
+        badges,
+      ),
+      h("p", { class: "site-origin", text: String(site.origin || "") }),
+    );
+
+    const checkin = site.checkin || null;
+    const bal = site.balance || null;
+    const cat = site.catalog || null;
+    card.append(
+      h(
+        "div",
+        { class: "metrics" },
+        metric("今日签到", labelToday(checkin && checkin.status), todayClass(checkin && checkin.status)),
+        metric("连续", checkin && Number.isFinite(checkin.streak) ? `${checkin.streak} 天` : "—"),
+        metric("余额", bal && Number.isFinite(bal.remainingUsd) ? formatUsd(bal.remainingUsd) : "—"),
+        metric(
+          "今日变化",
+          bal && Number.isFinite(bal.todayChangeUsd) ? formatSignedUsd(bal.todayChangeUsd) : "—",
+          bal && bal.todayChangeUsd > 0 ? "ok" : "",
+        ),
+        metric(
+          "模型目录",
+          cat && cat.fetchedAt
+            ? cat.ok
+              ? `${Array.isArray(cat.models) ? cat.models.length : 0} 个`
+              : "异常"
+            : "未拉取",
+          cat && cat.fetchedAt ? (cat.ok ? "ok" : "bad") : "muted",
+        ),
+      ),
+    );
+
+    if (cat && !cat.ok && cat.lastError) {
+      card.append(h("p", { class: "site-note tone-bad-text", text: `目录：${cat.lastError}` }));
+    }
+    if (bal && bal.error) {
+      card.append(h("p", { class: "site-note tone-bad-text", text: `余额：${bal.error}` }));
+    }
+
+    card.append(h("div", { class: "actions actions-primary" }, primaryActions(site)));
+    card.append(h("div", { class: "actions actions-more" }, moreActions(site)));
+    return card;
+  }
+
+  function renderSites() {
+    const list = el("site-list");
+    if (!list) return;
+    const sites = Array.isArray(state.sites) ? state.sites : [];
+    list.replaceChildren();
+    const empty = el("sites-empty");
+    if (empty) empty.hidden = sites.length > 0;
+
+    const counts = state.counts || {};
+    const checked = Number.isFinite(counts.checkedToday)
+      ? counts.checkedToday
+      : sites.filter((s) => s.checkin && (s.checkin.status === "ok" || s.checkin.status === "manual")).length;
+    const failed = Number.isFinite(counts.failedToday) ? counts.failedToday : 0;
+    setText("sites-summary", `${sites.length} 个站点 · 今日已签 ${checked} · 失败 ${failed}`);
+
+    for (const site of sites) list.append(siteCard(site));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Masked token section (shared by credential panel + token dialog)
+  // ---------------------------------------------------------------------------
+  function buildTokenSection(siteId) {
+    const wrap = h("div", { class: "token-section" });
+    const list = h("ul", { class: "token-list" });
+    const status = h("p", { class: "hint muted", role: "status", "aria-live": "polite" });
+    const keyInput = h("input", {
+      type: "text",
+      class: "key-field",
+      readonly: "readonly",
+      autocomplete: "off",
+      spellcheck: "false",
+      "aria-label": "完整令牌（临时）",
+    });
+    const keyWrap = h(
+      "div",
+      { class: "key-reveal", hidden: true },
+      h("label", { class: "field" }, h("span", { text: "完整令牌（只读·临时）" }), keyInput),
+      h("p", { class: "hint muted", text: "完整令牌只在此处临时显示；关闭窗口或 60 秒后自动清除。" }),
+    );
+    let timer = 0;
+    function clearKey() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = 0;
+      }
+      keyInput.value = "";
+      keyWrap.hidden = true;
+    }
+    function showKey(key) {
+      keyInput.value = String(key == null ? "" : key);
+      keyWrap.hidden = false;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(clearKey, 60000);
+    }
+    TOKEN_CLEARS.push(clearKey);
+
+    const refreshBtn = h("button", { class: "btn ghost btn-sm", type: "button", text: "刷新令牌" });
+    refreshBtn.addEventListener("click", () => runAction(refreshBtn, () => loadTokens()));
+
+    function setTokens(tokens) {
+      list.replaceChildren();
+      if (!Array.isArray(tokens) || !tokens.length) {
+        list.append(h("li", { class: "token-empty muted", text: "没有可显示的令牌。" }));
+        return;
+      }
+      for (const t of tokens) {
+        const tokenId = t && t.id;
+        const idUsable = tokenId !== null && tokenId !== undefined && /^\d+$/.test(String(tokenId));
+        const useBtn = h("button", {
+          class: "btn ghost btn-sm",
+          type: "button",
+          text: "使用此令牌",
+          disabled: !idUsable,
+        });
+        if (!idUsable) useBtn.title = "该令牌缺少数字 ID，无法单独取回";
+        useBtn.addEventListener("click", () =>
+          runAction(useBtn, async () => {
+            const data = await api(
+              `api/sites/${siteEnc(siteId)}/tokens/${encodeURIComponent(String(tokenId))}/key`,
+              { method: "POST", body: { apply: true } },
+            );
+            showKey(data && data.key);
+            toast("已写入站点 API Key");
+            await refreshAll(true);
+          }),
+        );
+        const meta = [];
+        if (t && t.unlimited) meta.push("无限额度");
+        if (t && Number.isFinite(t.remainQuota)) meta.push(`剩余 ${formatNumber(t.remainQuota)}`);
+        if (t && Number.isFinite(t.usedQuota)) meta.push(`已用 ${formatNumber(t.usedQuota)}`);
+        list.append(
+          h(
+            "li",
+            { class: "token-item" },
+            h(
+              "div",
+              { class: "token-main" },
+              h("strong", { text: String((t && t.name) || "未命名令牌") }),
+              h("code", { class: "token-key", text: String((t && t.maskedKey) || "—") }),
+              h("span", { class: "token-meta muted", text: meta.join(" · ") }),
+            ),
+            useBtn,
+          ),
+        );
+      }
+    }
+
+    async function loadTokens() {
+      status.textContent = "读取中…";
+      try {
+        const data = await api(`api/sites/${siteEnc(siteId)}/tokens`);
+        setTokens(Array.isArray(data && data.tokens) ? data.tokens : []);
+        status.textContent = "";
+      } catch (err) {
+        setTokens([]);
+        status.textContent = (err && err.message) || "读取令牌失败";
+      }
+    }
+
+    wrap.append(
+      h("div", { class: "subhead" }, h("h4", { text: "令牌（已掩码）" }), refreshBtn),
+      list,
+      status,
+      keyWrap,
+    );
+
+    return { el: wrap, load: loadTokens, setTokens, clearKey };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Credential panel (browser login + capture + cURL)
+  // ---------------------------------------------------------------------------
+  function buildCredentialPanel(siteId, opts = {}) {
+    const root = h("div", { class: "cred-panel" });
+    const status = h("p", {
+      class: "cred-status",
+      role: "status",
+      "aria-live": "polite",
+      text: "凭据可稍后补充；浏览器登录或粘贴 cURL 任选其一。",
+    });
+    const result = h("div", { class: "cred-result", hidden: true });
+
+    const btnLogin = h("button", { class: "btn primary", type: "button", text: "打开浏览器登录" });
+    const btnCapture = h("button", { class: "btn ghost", type: "button", text: "我已登录，自动读取" });
+    const btnOpen = h("button", { class: "btn ghost", type: "button", text: "打开站点" });
+
+    btnLogin.addEventListener("click", () =>
+      runAction(btnLogin, async () => {
+        status.textContent = "正在打开登录窗口…";
+        const data = await api(`api/sites/${siteEnc(siteId)}/browser/login`, { method: "POST" });
+        const launch = (data && data.launch) || {};
+        status.textContent = launch.attached
+          ? "登录窗口已打开（调试端口已附加），请完成登录后点「自动读取」。"
+          : "登录窗口已打开，请完成登录后点「自动读取」。";
+      }),
+    );
+
+    btnCapture.addEventListener("click", () =>
+      runAction(btnCapture, async () => {
+        status.textContent = "正在从浏览器读取凭据…";
+        const data = await api("api/auth/browser/capture", { method: "POST", body: { siteId } });
+        status.textContent = "已读取浏览器凭据。";
+        renderCapture(data);
+        if (Array.isArray(data && data.tokens)) tokenSection.setTokens(data.tokens);
+        else await tokenSection.load();
+        if (opts.onCredentials) opts.onCredentials();
+      }),
+    );
+
+    btnOpen.addEventListener("click", () =>
+      runAction(btnOpen, async () => {
+        await api(`api/sites/${siteEnc(siteId)}/open`, { method: "POST", body: { target: "site" } });
+        toast("已在本机浏览器打开站点");
+      }),
+    );
+
+    function renderCapture(data) {
+      const warnings = Array.isArray(data && data.warnings) ? data.warnings : [];
+      const bal = (data && data.balance) || null;
+      result.hidden = false;
+      result.replaceChildren();
+      if (bal && Number.isFinite(bal.remainingUsd)) {
+        result.append(
+          h("p", {
+            class: "cred-balance",
+            text: `余额 ${formatUsd(bal.remainingUsd)} · 今日 ${formatSignedUsd(bal.todayChangeUsd)}`,
+          }),
+        );
+      }
+      if (warnings.length) result.append(warningList(warnings));
+    }
+
+    const textarea = h("textarea", {
+      class: "curl-text",
+      rows: "5",
+      autocomplete: "off",
+      spellcheck: "false",
+      "aria-label": "粘贴 cURL 或 fetch 请求",
+      placeholder: "粘贴浏览器开发者工具中的 cURL / fetch 请求…（内容不会显示在日志里）",
+    });
+    const btnParse = h("button", { class: "btn primary", type: "button", text: "解析并导入" });
+    const parseSummary = h("div", { class: "parse-summary", hidden: true });
+
+    btnParse.addEventListener("click", () =>
+      runAction(btnParse, async () => {
+        const text = String(textarea.value || "");
+        if (!text.trim()) {
+          toast("请先粘贴 cURL 或 fetch 内容", true);
+          return;
+        }
+        const data = await api("api/auth/parse-curl", { method: "POST", body: { siteId, text } });
+        // Secrets are not echoed: clear the textarea immediately.
+        textarea.value = "";
+        status.textContent = "已解析并导入凭据（粘贴内容未保留在界面）。";
+        renderParsed((data && data.parsed) || {});
+        await tokenSection.load();
+        if (opts.onCredentials) opts.onCredentials();
+      }),
+    );
+
+    function renderParsed(p) {
+      parseSummary.hidden = false;
+      const items = [
+        ["访问令牌", p.hasAccessToken ? "已识别" : "未识别"],
+        ["Cookie", p.hasCookie ? "已识别" : "未识别"],
+        ["用户 ID", p.userId ? String(p.userId) : "未识别"],
+        ["API Key", p.hasApiKey ? "已识别" : "未识别"],
+      ];
+      parseSummary.replaceChildren(
+        h("div", { class: "parsed-grid" }, items.map(([k, v]) => h("span", { class: "parsed-pill", text: `${k}：${v}` }))),
+        ...(Array.isArray(p.warnings) && p.warnings.length ? [warningList(p.warnings)] : []),
+      );
+    }
+
+    const tokenSection = buildTokenSection(siteId);
+
+    root.append(
+      status,
+      h(
+        "div",
+        { class: "cred-block" },
+        h("h4", { text: "浏览器登录" }),
+        h("p", { class: "hint muted", text: "在本机浏览器完成登录；完成后自动读取管理凭据与令牌。" }),
+        h("div", { class: "row" }, btnLogin, btnCapture, btnOpen),
+      ),
+      result,
+      h(
+        "div",
+        { class: "cred-block" },
+        h("h4", { text: "粘贴 cURL / fetch" }),
+        h("p", { class: "hint muted", text: "仅显示是否识别到凭据，不回显粘贴内容。" }),
+        textarea,
+        h("div", { class: "row" }, btnParse),
+        parseSummary,
+      ),
+      tokenSection.el,
+    );
+
+    return { el: root, refresh: () => tokenSection.load(), clearKey: tokenSection.clearKey };
+  }
+
+  function warningList(warnings) {
+    return h(
+      "div",
+      { class: "warning-box" },
+      h("p", { class: "warning-box-title", text: "警告" }),
+      h("ul", { class: "warnings-list" }, warnings.map((w) => h("li", { text: String(w) }))),
+    );
+  }
+
+  function openTokenDialog(siteId) {
+    setText("token-dialog-sub", `站点 ${siteId} · 令牌已掩码；选择后仅临时显示完整值。`);
+    const body = el("token-dialog-body");
+    if (!body) return;
+    body.replaceChildren();
+    const section = buildTokenSection(siteId);
+    body.append(section.el);
+    openDialog("token-dialog");
+    section.load();
+  }
+
+  function openCredDialog(siteId) {
+    setText("cred-dialog-sub", `站点 ${siteId} · 可用浏览器登录后自动读取，或粘贴 cURL / fetch。`);
+    const body = el("cred-dialog-body");
+    if (!body) return;
+    body.replaceChildren();
+    const panel = buildCredentialPanel(siteId, { onCredentials: () => refreshAll(true) });
+    body.append(panel.el);
+    openDialog("cred-dialog");
+    panel.refresh();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Add wizard
+  // ---------------------------------------------------------------------------
+  function slugFromOrigin(origin) {
+    let host = "";
     try {
-      template = JSON.parse(text);
+      host = new URL(origin).hostname;
     } catch {
-      return toast("模板不是合法 JSON", true);
+      host = "";
     }
-    const btn = form.querySelector('button[type="submit"]');
-    btn.disabled = true;
+    host = host.toLowerCase().replace(/^www\./, "");
+    let s = host.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
+    if (!s) s = "site";
+    if (s.length < 2) s = (s + "site").slice(0, 32);
+    if (!/^[a-z0-9]/.test(s)) s = ("s" + s).slice(0, 32);
+    return s;
+  }
+
+  function uniqueId(base) {
+    let cand = base;
+    const exists = (v) => state.sites.some((s) => String(s.id) === v);
+    if (!exists(cand)) return cand;
+    for (let i = 0; i < 24; i += 1) {
+      const suffix = "-" + Math.random().toString(36).slice(2, 6);
+      const stem = base.slice(0, Math.max(2, 32 - suffix.length)).replace(/[-_]+$/g, "") || "site";
+      cand = (stem + suffix).slice(0, 32);
+      if (ID_RE.test(cand) && !exists(cand)) return cand;
+    }
+    return (base.slice(0, 24) + "-" + Date.now().toString(36)).slice(0, 32);
+  }
+
+  function safeOrigin(raw) {
     try {
-      const data = await api("/api/import/template", { method: "POST", body: { template } });
-      const r = data.report;
-      document.getElementById("import-dialog").close();
-      toast(`导入完成：新增 ${r.added.length}，跳过 ${r.skipped.length}`);
-      await loadAll();
-    } catch (err) {
-      toast(`导入失败：${err.message}`, true);
-    } finally {
-      btn.disabled = false;
+      return new URL(raw).origin;
+    } catch {
+      return "";
     }
   }
 
-  async function submitSettings(ev) {
-    ev.preventDefault();
-    const form = document.getElementById("settings-form");
-    const fd = new FormData(form);
-    const payload = {
-      probeLimitPerHour: Number(fd.get("probeLimitPerHour") || 3),
+  function resetWizard() {
+    wizard.discovery = null;
+    wizard.draft = null;
+    wizard.desired = { mode: "manual_link", deploy: "local_only" };
+    wizard.finalSaved = false;
+    wizard.credPanel = null;
+
+    const step1 = el("wizard-step1");
+    const step2 = el("wizard-step2");
+    if (step1) step1.hidden = false;
+    if (step2) step2.hidden = true;
+    updateStepChips(1);
+
+    setVal("discover-url", "");
+    setVal("wz-id", "");
+    setVal("wz-name", "");
+    setVal("wz-origin", "");
+    setVal("wz-baseurl", "");
+    setVal("wz-siteType", "new-api");
+    setVal("wz-proto", "openai");
+    setVal("wz-quota", 500000);
+    setVal("wz-mode", "manual_link");
+    setVal("wz-checkinPath", "/api/user/sign_in");
+    setVal("wz-checkinPage", "/console/personal");
+    setVal("wz-deploy", "local_only");
+    setVal("final-deploy", "local_only");
+    setVal("final-mode", "manual_link");
+    setText("discover-status", "");
+    setText("draft-status", "");
+    setText("final-status", "");
+    setText("final-hint", "");
+    setText("draft-summary", "");
+    setText("discovery-result", "");
+    const disc = el("discovery-result");
+    if (disc) disc.hidden = true;
+    const adv = el("advanced");
+    if (adv) adv.open = false;
+    const createBtn = el("create-draft");
+    if (createBtn) {
+      createBtn.disabled = true;
+      createBtn.textContent = "创建草稿并继续";
+    }
+    const creds = el("wizard-creds");
+    if (creds) creds.replaceChildren();
+    const summary = el("draft-summary");
+    if (summary) summary.replaceChildren();
+  }
+
+  function updateStepChips(step) {
+    const c1 = el("step1-chip");
+    const c2 = el("step2-chip");
+    if (c1) {
+      c1.classList.toggle("is-active", step === 1);
+      c1.classList.toggle("is-done", step === 2);
+    }
+    if (c2) c2.classList.toggle("is-active", step === 2);
+  }
+
+  function openAddDialog() {
+    resetWizard();
+    openDialog("add-dialog");
+    const input = el("discover-url");
+    if (input) input.focus();
+  }
+
+  function requestCloseAdd() {
+    if (wizard.draft && !wizard.finalSaved) {
+      if (!window.confirm(`草稿站点 ${wizard.draft.id} 已创建但尚未完成保存，确定关闭？`)) return;
+    }
+    closeDialog("add-dialog");
+  }
+
+  function renderDiscovery(d) {
+    d = d || {};
+    const box = el("discovery-result");
+    if (!box) return;
+    const warnings = Array.isArray(d && d.warnings) ? d.warnings : [];
+    const rows = [
+      ["名称", d.name || "未识别"],
+      ["类型", d.siteType || "custom"],
+      ["协议", d.proto || "openai"],
+      ["每美元额度", formatNumber(d.quotaPerUsd)],
+      ["签到模式", labelMode(d.checkinMode)],
+      ["登录方式", Array.isArray(d.loginMethods) && d.loginMethods.length ? d.loginMethods.join(" / ") : "未识别"],
+      ["Turnstile", d.turnstile ? "需要" : "不需要"],
+    ];
+    box.hidden = false;
+    box.replaceChildren(
+      h(
+        "div",
+        { class: "discovery-grid" },
+        rows.map(([k, v]) =>
+          h(
+            "div",
+            { class: "discovery-item" },
+            h("span", { class: "discovery-key", text: k }),
+            h("span", { class: "discovery-val", text: String(v) }),
+          ),
+        ),
+      ),
+      ...(warnings.length ? [warningList(warnings)] : []),
+    );
+  }
+
+  function fillAdvancedFromDiscovery(d, fallbackOrigin) {
+    const origin = (d && d.origin) || fallbackOrigin || "";
+    if (origin) {
+      setVal("wz-origin", origin);
+      if (!val("wz-baseurl")) setVal("wz-baseurl", origin);
+      if (!val("wz-id")) setVal("wz-id", uniqueId(slugFromOrigin(origin)));
+    }
+    if (d && d.name) setVal("wz-name", d.name);
+    if (d && d.siteType) setVal("wz-siteType", d.siteType);
+    if (d && d.proto) setVal("wz-proto", d.proto);
+    if (d && Number.isFinite(d.quotaPerUsd)) setVal("wz-quota", d.quotaPerUsd);
+    if (d && d.checkinMode && MODE_LABELS[d.checkinMode]) setVal("wz-mode", d.checkinMode);
+    if (d && d.checkinPath) setVal("wz-checkinPath", d.checkinPath);
+    if (d && d.checkinPage) setVal("wz-checkinPage", d.checkinPage);
+  }
+
+  async function runDiscover() {
+    const url = val("discover-url").trim();
+    if (!url) {
+      toast("请输入站点网址", true);
+      const input = el("discover-url");
+      if (input) input.focus();
+      return;
+    }
+    setText("discover-status", "识别中…");
+    const createBtn = el("create-draft");
+    if (createBtn) createBtn.disabled = true;
+    try {
+      const data = await api("api/sites/discover", { method: "POST", body: { url } });
+      const d = (data && data.discovery) || {};
+      wizard.discovery = d;
+      fillAdvancedFromDiscovery(d, safeOrigin(url));
+      renderDiscovery(d);
+      setText("discover-status", "识别完成，请确认后创建草稿。");
+      if (createBtn) createBtn.disabled = false;
+      const warnings = Array.isArray(d.warnings) ? d.warnings : [];
+      const adv = el("advanced");
+      if (adv && (d.siteType === "custom" || warnings.length || !d.name)) adv.open = true;
+    } catch (err) {
+      setText("discover-status", "识别失败，请手动填写高级参数。");
+      const origin = safeOrigin(url);
+      if (origin) {
+        if (!val("wz-origin")) setVal("wz-origin", origin);
+        if (!val("wz-baseurl")) setVal("wz-baseurl", origin);
+        if (!val("wz-id")) setVal("wz-id", uniqueId(slugFromOrigin(origin)));
+      }
+      const adv = el("advanced");
+      if (adv) adv.open = true;
+      if (createBtn) createBtn.disabled = !origin && !val("wz-origin");
+      const box = el("discovery-result");
+      if (box) {
+        box.hidden = false;
+        box.replaceChildren(warningList([(err && err.message) || "识别失败"]));
+      }
+      toast((err && err.message) || "识别失败", true);
+    }
+  }
+
+  function wizardCoreFields() {
+    const origin = val("wz-origin").trim();
+    let id = val("wz-id").trim().toLowerCase();
+    if (!id) id = uniqueId(slugFromOrigin(origin));
+    return {
+      id,
+      name: val("wz-name").trim() || id,
+      origin,
+      baseUrl: val("wz-baseurl").trim() || origin,
+      siteType: val("wz-siteType"),
+      proto: val("wz-proto"),
+      quotaPerUsd: num(val("wz-quota"), 500000),
+      checkinPath: val("wz-checkinPath").trim() || undefined,
+      checkinPage: val("wz-checkinPage").trim() || undefined,
+    };
+  }
+
+  async function createDraft() {
+    if (wizard.draft) {
+      // Returning from step 2: update the existing draft instead of duplicating it.
+      const core = wizardCoreFields();
+      if (!core.origin) {
+        toast("请填写 Origin", true);
+        return;
+      }
+      if (!ID_RE.test(core.id)) {
+        toast("站点 ID 需匹配 ^[a-z0-9][a-z0-9_-]{1,31}$", true);
+        return;
+      }
+      const data = await api(`api/sites/${siteEnc(wizard.draft.id)}`, { method: "PATCH", body: core });
+      wizard.draft = (data && data.site) || wizard.draft;
+      wizard.desired = { mode: val("wz-mode"), deploy: val("wz-deploy") };
+      goStep2();
+      toast("草稿已更新");
+      return;
+    }
+
+    const core = wizardCoreFields();
+    if (!core.origin) {
+      toast("请先识别站点或填写 Origin", true);
+      const adv = el("advanced");
+      if (adv) adv.open = true;
+      return;
+    }
+    if (!ID_RE.test(core.id)) {
+      toast("站点 ID 需匹配 ^[a-z0-9][a-z0-9_-]{1,31}$", true);
+      return;
+    }
+    if (state.sites.some((s) => String(s.id) === core.id)) {
+      core.id = uniqueId(core.id);
+      setVal("wz-id", core.id);
+    }
+    const body = {
+      ...core,
+      checkinMode: "manual_link",
+      deployTarget: "local_only",
+    };
+    const data = await api("api/sites", { method: "POST", body });
+    wizard.draft = (data && data.site) || { id: core.id, name: core.name, origin: core.origin };
+    wizard.desired = { mode: val("wz-mode"), deploy: val("wz-deploy") };
+    goStep2();
+    toast("草稿已创建，请补充凭据");
+    refreshAll(true);
+  }
+
+  function goStep2() {
+    const site = wizard.draft;
+    if (!site) return;
+    updateStepChips(2);
+    const step1 = el("wizard-step1");
+    const step2 = el("wizard-step2");
+    if (step1) step1.hidden = true;
+    if (step2) step2.hidden = false;
+
+    const summary = el("draft-summary");
+    if (summary) {
+      summary.replaceChildren(
+        h("div", { class: "draft-card" },
+          h("span", { class: "draft-name", text: String(site.name || site.id) }),
+          h("code", { class: "site-id", text: String(site.id) }),
+          h("span", { class: "draft-origin muted", text: String(site.origin || "") }),
+        ),
+        h("p", { class: "hint muted", text: "草稿已按 manual_link / local_only 保存，下面的最终设置会覆盖它。" }),
+      );
+    }
+
+    const host = el("wizard-creds");
+    if (host) {
+      host.replaceChildren();
+      const panel = buildCredentialPanel(site.id, { onCredentials: () => refreshAll(true) });
+      wizard.credPanel = panel;
+      host.append(panel.el);
+      panel.refresh();
+    }
+
+    setVal("final-deploy", wizard.desired.deploy || "local_only");
+    setVal("final-mode", wizard.desired.mode || "manual_link");
+    updateFinalHint();
+    setText("final-status", "");
+  }
+
+  function updateFinalHint() {
+    const deploy = val("final-deploy");
+    const mode = val("final-mode");
+    const parts = [];
+    if (deploy === "both") parts.push("both 会要求再次确认多 IP 风险。");
+    if (mode === "http_auto") parts.push("保存前先执行 dryRun；未通过则保留 manual_link。");
+    setText("final-hint", parts.join(" "));
+  }
+
+  async function finalSave() {
+    const site = wizard.draft;
+    if (!site || !site.id) {
+      toast("草稿丢失，请返回第一步", true);
+      return;
+    }
+    const id = String(site.id);
+    const deploy = val("final-deploy");
+    const mode = val("final-mode");
+    let confirmMultiIp = false;
+    if (deploy === "both") {
+      const ok = window.confirm(
+        "本地 IP 与美国远端 IP 同时使用同一站点 Key，可能触发多 IP 滥用封号。确认使用 both？",
+      );
+      if (!ok) return;
+      confirmMultiIp = true;
+    }
+
+    let finalMode = mode;
+    if (mode === "http_auto") {
+      setText("final-status", "预检中…");
+      let dryOk = false;
+      let dryMessage = "";
+      try {
+        const data = await api(`api/sites/${siteEnc(id)}/checkin`, { method: "POST", body: { dryRun: true } });
+        const r = (data && data.result) || {};
+        dryOk = r.ok === true;
+        dryMessage = r.message || r.status || "";
+      } catch (err) {
+        dryOk = false;
+        dryMessage = (err && err.message) || "预检失败";
+      }
+      if (!dryOk) {
+        finalMode = "manual_link";
+        setText("final-hint", `预检未通过（${dryMessage}），已保留手动链接。`);
+      } else {
+        setText("final-hint", "预检通过，正在启用 HTTP 自动签到。");
+      }
+    }
+
+    setText("final-status", "保存中…");
+    const patch = { deployTarget: deploy, checkinMode: finalMode };
+    if (confirmMultiIp) patch.confirmMultiIp = true;
+    const data = await api(`api/sites/${siteEnc(id)}`, { method: "PATCH", body: patch });
+    wizard.draft = (data && data.site) || wizard.draft;
+    wizard.finalSaved = true;
+    const savedMode = (data && data.site && data.site.checkinMode) || finalMode;
+    if (savedMode === mode) toast(`站点已保存（${labelMode(savedMode)}）`);
+    else toast(`站点已保存，签到模式保留为 ${labelMode(savedMode)}`, true);
+    closeDialog("add-dialog");
+    await refreshAll(true);
+    resetWizard();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Edit dialog
+  // ---------------------------------------------------------------------------
+  function openEditDialog(siteId) {
+    const site = state.sites.find((s) => String(s.id) === String(siteId));
+    if (!site) {
+      toast("站点不存在，请刷新", true);
+      return;
+    }
+    state.editId = String(site.id);
+    setText("edit-title", `编辑 · ${site.name || site.id}`);
+    setVal("edit-name", site.name || "");
+    setVal("edit-origin", site.origin || "");
+    setVal("edit-baseurl", site.baseUrl || site.origin || "");
+    setVal("edit-siteType", site.siteType || "new-api");
+    setVal("edit-proto", site.proto || "openai");
+    setVal("edit-quota", Number.isFinite(site.quotaPerUsd) ? site.quotaPerUsd : 500000);
+    setVal("edit-checkinMode", site.checkinMode || "manual_link");
+    setVal("edit-checkinPath", site.checkinPath || "/api/user/sign_in");
+    setVal("edit-checkinPage", site.checkinPage || "/console/personal");
+    setVal("edit-deploy", site.deployTarget || "local_only");
+    setVal("edit-userid", site.userId || "");
+    setVal("edit-apikey", "");
+    const clearKey = el("edit-clear-key");
+    if (clearKey) clearKey.checked = false;
+    setText("edit-status", "");
+    openDialog("edit-dialog");
+  }
+
+  async function saveEdit() {
+    const id = state.editId;
+    const site = state.sites.find((s) => String(s.id) === String(id));
+    if (!id || !site) {
+      toast("站点不存在，请刷新", true);
+      return;
+    }
+    const btn = el("save-edit");
+    if (btn) btn.disabled = true;
+    setText("edit-status", "保存中…");
+    try {
+      const origin = val("edit-origin").trim();
+      if (!origin) throw new Error("Origin 不能为空");
+      const nextMode = val("edit-checkinMode");
+      const nextDeploy = val("edit-deploy");
+      const patch = {
+        name: val("edit-name").trim() || id,
+        origin,
+        baseUrl: val("edit-baseurl").trim() || origin,
+        siteType: val("edit-siteType"),
+        proto: val("edit-proto"),
+        quotaPerUsd: num(val("edit-quota"), 500000),
+        checkinMode: nextMode,
+        checkinPath: val("edit-checkinPath").trim(),
+        checkinPage: val("edit-checkinPage").trim(),
+        deployTarget: nextDeploy,
+        userId: val("edit-userid").trim(),
+      };
+      if (nextDeploy === "both" && site.deployTarget !== "both") {
+        const ok = window.confirm(
+          "本地 IP 与美国远端 IP 同时使用同一站点 Key，可能触发多 IP 滥用封号。确认使用 both？",
+        );
+        if (!ok) {
+          setText("edit-status", "");
+          return;
+        }
+        patch.confirmMultiIp = true;
+      }
+      if (nextMode === "http_auto" && site.checkinMode !== "http_auto") {
+        setText("edit-status", "预检中…");
+        let dryOk = false;
+        let dryMessage = "";
+        try {
+          const data = await api(`api/sites/${siteEnc(id)}/checkin`, { method: "POST", body: { dryRun: true } });
+          const r = (data && data.result) || {};
+          dryOk = r.ok === true;
+          dryMessage = r.message || r.status || "";
+        } catch (err) {
+          dryMessage = (err && err.message) || "预检失败";
+        }
+        if (!dryOk) {
+          patch.checkinMode = "manual_link";
+          toast(`预检未通过（${dryMessage}），已保留 manual_link`, true);
+        }
+        setText("edit-status", "保存中…");
+      }
+      const apiKey = val("edit-apikey").trim();
+      if (apiKey) patch.apiKey = apiKey;
+      if (el("edit-clear-key") && el("edit-clear-key").checked) patch.clearApiKey = true;
+
+      await api(`api/sites/${siteEnc(id)}`, { method: "PATCH", body: patch });
+      closeDialog("edit-dialog");
+      toast("站点已更新");
+      await refreshAll(true);
+    } catch (err) {
+      setText("edit-status", "");
+      toast((err && err.message) || "保存失败", true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Settings
+  // ---------------------------------------------------------------------------
+  function fillSettings(s) {
+    if (!s) return;
+    setVal("checkin-timeout", Number.isFinite(s.checkinTimeoutMs) ? s.checkinTimeoutMs : 15000);
+    setVal("cli-timeout", Number.isFinite(s.cliTimeoutMs) ? s.cliTimeoutMs : 30000);
+    setVal("login-timeout", Number.isFinite(s.loginTimeoutMs) ? s.loginTimeoutMs : 600000);
+    setVal("browser-kind", (s.browser && s.browser.kind) || "auto");
+    setVal("browser-exec-path", (s.browser && s.browser.executablePath) || "");
+    const r = s.remote || {};
+    setVal("remote-ssh-host", r.sshHost || "");
+    setVal("remote-local-port", Number.isFinite(r.localPort) ? r.localPort : 13431);
+    setVal("remote-remote-port", Number.isFinite(r.remotePort) ? r.remotePort : 3431);
+    setVal("remote-base-url", r.baseUrl || "");
+    setVal("remote-timeout", Number.isFinite(r.timeoutMs) ? r.timeoutMs : 15000);
+    const connect = el("remote-connect");
+    if (connect) connect.checked = r.connect !== false;
+  }
+
+  function updateRemoteTokenState() {
+    setText(
+      "remote-token-state",
+      state.hasRemoteToken
+        ? "已保存 X-Welfare-Token（只写，不会回显）。"
+        : "尚未配置 X-Welfare-Token。",
+    );
+    const b = el("clear-remote-token");
+    if (b) {
+      b.setAttribute("aria-pressed", state.clearRemoteToken ? "true" : "false");
+      b.textContent = state.clearRemoteToken ? "已标记清除 · 保存后生效" : "清除远端令牌";
+    }
+  }
+
+  async function loadSettings(force) {
+    if (state.settingsLoaded && !force) return;
+    try {
+      const data = await api("api/settings");
+      state.settings = (data && data.settings) || null;
+      state.hasRemoteToken = !!(data && data.hasRemoteToken);
+      state.clearRemoteToken = false;
+      fillSettings(state.settings);
+      updateRemoteTokenState();
+      state.settingsLoaded = true;
+    } catch (err) {
+      toast((err && err.message) || "读取设置失败", true);
+    }
+    loadEnv();
+  }
+
+  async function loadEnv() {
+    try {
+      const data = await api("api/env");
+      const bits = [];
+      if (data && data.bun) bits.push(`Bun ${data.bun}`);
+      if (data && data.platform) bits.push(String(data.platform));
+      if (data && data.dataDir) bits.push(`数据目录 ${data.dataDir}`);
+      setText("env-line", bits.join(" · "));
+    } catch {
+      setText("env-line", "");
+    }
+  }
+
+  async function saveSettings() {
+    const btn = el("save-settings");
+    if (btn) btn.disabled = true;
+    setText("settings-status", "保存中…");
+    const settings = {
+      checkinTimeoutMs: num(val("checkin-timeout"), 15000),
+      cliTimeoutMs: num(val("cli-timeout"), 30000),
+      loginTimeoutMs: num(val("login-timeout"), 600000),
+      browser: {
+        kind: val("browser-kind"),
+        executablePath: val("browser-exec-path").trim(),
+      },
       remote: {
-        sshHost: String(fd.get("sshHost") || "LightsailUS").trim(),
-        localPort: Number(fd.get("localPort") || 13431),
-        remotePort: Number(fd.get("remotePort") || 3431),
-        baseUrl: String(fd.get("baseUrl") || "").trim(),
-        connect: fd.get("connect") === "on",
+        sshHost: val("remote-ssh-host").trim(),
+        localPort: num(val("remote-local-port"), 13431),
+        remotePort: num(val("remote-remote-port"), 3431),
+        baseUrl: val("remote-base-url").trim(),
+        connect: !!(el("remote-connect") && el("remote-connect").checked),
+        timeoutMs: num(val("remote-timeout"), 15000),
       },
     };
-    const remoteToken = String(fd.get("remoteToken") || "").trim();
-    if (remoteToken) payload.remoteToken = remoteToken;
-    const btn = form.querySelector('button[type="submit"]');
-    btn.disabled = true;
+    const body = { settings };
+    const tokenValue = val("remote-token").trim();
+    if (tokenValue) body.remoteToken = tokenValue;
+    else if (state.clearRemoteToken) body.clearRemoteToken = true;
     try {
-      const data = await api("/api/settings", { method: "PUT", body: payload });
-      state.settings = data.settings;
-      state.hasRemoteToken = data.hasRemoteToken;
+      const data = await api("api/settings", { method: "PUT", body });
+      state.settings = (data && data.settings) || settings;
+      state.hasRemoteToken = !!(data && data.hasRemoteToken);
+      state.clearRemoteToken = false;
+      setVal("remote-token", "");
+      fillSettings(state.settings);
+      updateRemoteTokenState();
+      setText("settings-status", "已保存。");
       toast("设置已保存");
-      renderSettings();
     } catch (err) {
-      toast(`保存失败：${err.message}`, true);
+      setText("settings-status", "");
+      toast((err && err.message) || "保存设置失败", true);
     } finally {
-      btn.disabled = false;
+      if (btn) btn.disabled = false;
     }
   }
 
-  // ---------- loading ----------
-  async function loadAll() {
-    try {
-      const [overview, settingsResp, env] = await Promise.all([
-        api("/api/overview"),
-        api("/api/settings"),
-        api("/api/env"),
-      ]);
-      state.sites = overview.sites || [];
-      state.counts = overview.counts || null;
-      state.today = overview.today || "";
-      state.logs = overview.logs || [];
-      state.settings = settingsResp.settings;
-      state.hasRemoteToken = !!settingsResp.hasRemoteToken;
-      state.env = env;
-      document.getElementById("conn").textContent = "已连接";
-      document.getElementById("conn").className = "pill ok";
-      renderAll();
-    } catch (err) {
-      document.getElementById("conn").textContent = "未连接";
-      document.getElementById("conn").className = "pill bad";
-      toast(`无法连接 Service：${err.message}`, true);
-    }
-  }
-
+  // ---------------------------------------------------------------------------
+  // Logs
+  // ---------------------------------------------------------------------------
   async function loadLogs() {
     try {
-      const data = await api("/api/logs", { query: { limit: 200 } });
-      renderLogs(document.getElementById("checkin-logs"), data.logs.filter((l) => /checkin|template|site|remote|probe/.test(l.event)));
+      const data = await api("api/logs", { query: { limit: 300 } });
+      state.logs = Array.isArray(data && data.logs) ? data.logs : [];
+      state.logsLoaded = true;
+      renderLogs();
     } catch (err) {
-      toast(`日志加载失败：${err.message}`, true);
+      toast((err && err.message) || "读取日志失败", true);
     }
   }
 
+  function renderLogs() {
+    const list = el("log-list");
+    if (!list) return;
+    const filter = val("log-filter").trim().toLowerCase();
+    const level = val("log-level");
+    const items = state.logs.filter((entry) => {
+      if (!entry) return false;
+      if (level && entry.level !== level) return false;
+      if (!filter) return true;
+      const hay = [entry.event, entry.message, entry.siteId, entry.level]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(filter);
+    });
+    list.replaceChildren();
+    const empty = el("logs-empty");
+    if (empty) empty.hidden = items.length > 0;
+    for (const entry of items) {
+      const siteId = entry.siteId ? String(entry.siteId) : "";
+      list.append(
+        h(
+          "li",
+          { class: "log-item level-" + (entry.level || "info") },
+          h(
+            "div",
+            { class: "log-head" },
+            h("time", { class: "log-time", text: formatTs(entry.ts) }),
+            h("span", { class: "log-level", text: String(entry.level || "info") }),
+            h("code", { class: "log-event", text: String(entry.event || "") }),
+            siteId ? h("span", { class: "log-site", text: siteId }) : null,
+          ),
+          h("p", { class: "log-message", text: String(entry.message || "") }),
+        ),
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tabs
+  // ---------------------------------------------------------------------------
+  function selectTab(name) {
+    const tabs = document.querySelectorAll(".tab");
+    for (const btn of tabs) {
+      const is = btn.dataset.tab === name;
+      btn.classList.toggle("is-active", is);
+      btn.setAttribute("aria-selected", is ? "true" : "false");
+      btn.tabIndex = is ? 0 : -1;
+    }
+    for (const [panel, tab] of [
+      ["panel-sites", "sites"],
+      ["panel-settings", "settings"],
+      ["panel-logs", "logs"],
+    ]) {
+      const node = el(panel);
+      if (node) node.hidden = tab !== name;
+    }
+    if (name === "settings") loadSettings();
+    if (name === "logs") loadLogs();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Data refresh
+  // ---------------------------------------------------------------------------
   async function loadProviders() {
     try {
-      const data = await api("/api/magpie/providers");
-      state.providers = data.providers || [];
-      renderProviders();
-      toast(`本机 Provider ${state.providers.length} 个`);
-    } catch (err) {
-      toast(`读取 Provider 失败：${err.message}`, true);
+      const data = await api("api/magpie/providers");
+      const list = Array.isArray(data && data.providers) ? data.providers : [];
+      state.providerIds = new Set(list.map((p) => String(p && p.id)));
+    } catch {
+      state.providerIds = new Set();
     }
   }
 
-  // ---------- events ----------
-  document.querySelectorAll(".tab").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab.dataset.tab}`));
-      if (tab.dataset.tab === "checkin") loadLogs();
-      if (tab.dataset.tab === "sync" && !state.providers.length) loadProviders().catch(() => {});
-    });
-  });
-
-  document.getElementById("refresh").addEventListener("click", () => loadAll());
-  document.getElementById("theme-toggle").addEventListener("click", () => {
-    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-    applyTheme(next);
-  });
-  document.getElementById("add-site").addEventListener("click", () => openSiteDialog(null));
-  document.getElementById("cancel-site").addEventListener("click", () => document.getElementById("site-dialog").close());
-  document.getElementById("site-form").addEventListener("submit", submitSite);
-  document.getElementById("import-template").addEventListener("click", () => document.getElementById("import-dialog").showModal());
-  document.getElementById("cancel-import").addEventListener("click", () => document.getElementById("import-dialog").close());
-  document.getElementById("import-form").addEventListener("submit", submitImport);
-  document.getElementById("settings-form").addEventListener("submit", submitSettings);
-  document.getElementById("refresh-providers").addEventListener("click", loadProviders);
-  document.getElementById("refresh-balance").addEventListener("click", () => {
-    (async () => {
-      let ok = 0;
-      let failed = 0;
-      for (const site of state.sites.filter((s) => s.hasKey && s.checkinMode !== "none")) {
-        try {
-          await api(`/api/sites/${site.id}/balance`);
-          ok++;
-        } catch {
-          failed++;
-        }
+  async function refreshAll(quiet) {
+    if (!API_TOKEN) return false;
+    if (!quiet) setConn("刷新中…", "pending");
+    try {
+      const data = await api("api/overview");
+      state.overview = data || null;
+      state.sites = Array.isArray(data && data.sites)
+        ? data.sites.filter((s) => s && typeof s === "object")
+        : [];
+      state.counts = (data && data.counts) || null;
+      state.warnings = Array.isArray(data && data.warnings) ? data.warnings : [];
+      state.recentLogs = Array.isArray(data && data.logs) ? data.logs : [];
+      renderDate();
+      renderWarnings();
+      renderCounts();
+      renderSites();
+      // Provider membership is a best-effort extra: never block the dashboard
+      // on a slow/missing Magpie CLI.
+      loadProviders()
+        .then(() => {
+          if (state.sites.length) renderSites();
+        })
+        .catch(() => {});
+      if (state.logsLoaded) renderLogs();
+      setConn("已连接", "ok");
+      const sub = el("overview-sub");
+      if (sub) {
+        const c = state.counts || {};
+        sub.textContent = `共 ${formatNumber(Number.isFinite(c.sites) ? c.sites : state.sites.length)} 个站点 · 最近日志 ${state.recentLogs.length} 条`;
       }
-      toast(`余额刷新：成功 ${ok}，失败 ${failed}`, failed > 0);
-      await loadAll();
-    })();
-  });
-  document.getElementById("open-settings").addEventListener("click", () => {
-    document.querySelector('.tab[data-tab="settings"]').click();
-  });
-  document.getElementById("sync-all").addEventListener("click", async (e) => {
-    const eligible = state.sites.filter((s) => (s.deployTarget === "remote_only" || s.deployTarget === "both") && s.health?.healthy);
-    if (!eligible.length) return toast("没有 24h 内健康且 deployTarget 含远端的站点", true);
-    if (!confirm(`推送 ${eligible.length} 个站点到远端？`)) return;
-    await run(e.currentTarget, "批量推送", async () => {
-      let ok = 0;
-      const errors = [];
-      for (const site of eligible) {
-        try {
-          await api(`/api/remote/sync/${site.id}`, { method: "POST", body: {} });
-          ok++;
-        } catch (err) {
-          errors.push(`${site.id}: ${err.message}`);
-        }
-      }
-      return { message: `成功 ${ok}，失败 ${eligible.length - ok}${errors.length ? `\n${errors.join("\n")}` : ""}` };
-    });
-  });
+      return true;
+    } catch (err) {
+      setConn("连接失败", "bad");
+      if (!quiet) toast((err && err.message) || "无法连接本地 Service", true);
+      return false;
+    }
+  }
 
-  (async function boot() {
+  async function manualRefresh() {
+    if (!API_TOKEN) {
+      try {
+        await openSession();
+      } catch (err) {
+        toast((err && err.message) || "会话握手失败", true);
+        return;
+      }
+    }
+    await refreshAll();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Events
+  // ---------------------------------------------------------------------------
+  function bindEvents() {
+    applyTheme(currentTheme);
+
+    const themeBtn = el("theme-toggle");
+    if (themeBtn) {
+      themeBtn.addEventListener("click", () => applyTheme(currentTheme === "dark" ? "light" : "dark"));
+    }
+
+    const refreshBtn = el("refresh");
+    if (refreshBtn) refreshBtn.addEventListener("click", () => runAction(refreshBtn, manualRefresh));
+
+    const addBtn = el("add-site");
+    if (addBtn) addBtn.addEventListener("click", openAddDialog);
+
+    const discoverBtn = el("discover-btn");
+    if (discoverBtn) discoverBtn.addEventListener("click", () => runAction(discoverBtn, runDiscover));
+
+    const urlInput = el("discover-url");
+    if (urlInput) {
+      urlInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          if (discoverBtn) runAction(discoverBtn, runDiscover);
+        }
+      });
+    }
+
+    const originInput = el("wz-origin");
+    if (originInput) {
+      originInput.addEventListener("input", () => {
+        const createBtn = el("create-draft");
+        if (createBtn && !wizard.draft) createBtn.disabled = !val("wz-origin").trim();
+      });
+    }
+
+    const createBtn = el("create-draft");
+    if (createBtn) createBtn.addEventListener("click", () => runAction(createBtn, createDraft));
+
+    const finalSaveBtn = el("final-save");
+    if (finalSaveBtn) finalSaveBtn.addEventListener("click", () => runAction(finalSaveBtn, finalSave));
+
+    const backBtn = el("back-step1");
+    if (backBtn) {
+      backBtn.addEventListener("click", () => {
+        updateStepChips(1);
+        const step1 = el("wizard-step1");
+        const step2 = el("wizard-step2");
+        if (step1) step1.hidden = false;
+        if (step2) step2.hidden = true;
+        const cb = el("create-draft");
+        if (cb) {
+          cb.disabled = false;
+          cb.textContent = "保存草稿修改并继续";
+        }
+      });
+    }
+
+    const finalDeploy = el("final-deploy");
+    const finalMode = el("final-mode");
+    if (finalDeploy) finalDeploy.addEventListener("change", updateFinalHint);
+    if (finalMode) finalMode.addEventListener("change", updateFinalHint);
+
+    const editForm = el("edit-form");
+    if (editForm) {
+      editForm.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        runAction(el("save-edit"), saveEdit);
+      });
+    }
+
+    const settingsForm = el("settings-form");
+    if (settingsForm) {
+      settingsForm.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        saveSettings();
+      });
+    }
+
+    const clearToken = el("clear-remote-token");
+    if (clearToken) {
+      clearToken.addEventListener("click", () => {
+        state.clearRemoteToken = !state.clearRemoteToken;
+        updateRemoteTokenState();
+      });
+    }
+
+    const logsRefresh = el("logs-refresh");
+    if (logsRefresh) logsRefresh.addEventListener("click", () => runAction(logsRefresh, loadLogs));
+    const logFilter = el("log-filter");
+    if (logFilter) logFilter.addEventListener("input", renderLogs);
+    const logLevel = el("log-level");
+    if (logLevel) logLevel.addEventListener("change", renderLogs);
+
+    for (const btn of document.querySelectorAll(".tab")) {
+      btn.addEventListener("click", () => selectTab(btn.dataset.tab));
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+          ev.preventDefault();
+          const tabs = Array.from(document.querySelectorAll(".tab"));
+          const idx = tabs.indexOf(btn);
+          const next = tabs[(idx + (ev.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+          if (next) {
+            next.focus();
+            selectTab(next.dataset.tab);
+          }
+        }
+      });
+    }
+
+    for (const btn of document.querySelectorAll("[data-close]")) {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-close");
+        if (id === "add-dialog") requestCloseAdd();
+        else closeDialog(id);
+      });
+    }
+
+    const addDialog = el("add-dialog");
+    if (addDialog) {
+      addDialog.addEventListener("cancel", (ev) => {
+        ev.preventDefault();
+        requestCloseAdd();
+      });
+    }
+    for (const id of ["add-dialog", "token-dialog", "cred-dialog"]) {
+      const d = el(id);
+      if (d) d.addEventListener("close", clearTransientKeys);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Boot
+  // ---------------------------------------------------------------------------
+  async function boot() {
+    bindEvents();
+    setConn("连接中…", "pending");
+    renderCounts();
+    renderDate();
     try {
       await openSession();
     } catch (err) {
-      const conn = document.getElementById("conn");
-      if (conn) {
-        conn.textContent = "未连接";
-        conn.classList.add("bad");
-      }
-      toast(`页面会话初始化失败：${err.message}`, true);
+      setConn("鉴权失败", "bad");
+      toast((err && err.message) || "会话握手失败", true);
       return;
     }
-    await loadAll();
-    loadLogs();
-  })();
+    await refreshAll();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot, { once: true });
+  } else {
+    boot();
+  }
 })();

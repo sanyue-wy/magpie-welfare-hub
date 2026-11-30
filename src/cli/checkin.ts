@@ -2,10 +2,15 @@ import { appendFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { pathsFor, resolveDataDir } from "../shared/paths.ts";
 import { Logger } from "../shared/log.ts";
-import { Vault } from "../shared/vault.ts";
+import { Vault, VaultV1Error } from "../shared/vault.ts";
 import { readSettings } from "../shared/settings.ts";
 import { SiteStore } from "../service/store.ts";
-import { dryRunWithKey, startupCatchup, type CheckinContext } from "../service/checkin.ts";
+import {
+  credentialOf,
+  dryRunWithCredential,
+  startupCatchup,
+  type CheckinContext,
+} from "../service/checkin.ts";
 import { acquireCheckinLock } from "../shared/lock.ts";
 import { dayKey } from "../shared/time.ts";
 import { redact } from "../shared/redact.ts";
@@ -19,10 +24,16 @@ const paths = pathsFor(dataDir);
 await mkdir(dataDir, { recursive: true });
 
 const logger = new Logger(paths.logs);
-const vault = new Vault(paths.vault, paths.vaultBak);
+// The CLI never migrates v1 -> v2. Only the Service performs that one-time
+// migration; a scheduled task must not rewrite the credential store.
+const vault = new Vault(paths.vault, paths.vaultBak, {
+  v1BackupPath: paths.vaultV1Bak,
+  migrate: false,
+});
 const now = Date.now;
 
 try {
+  await assertVaultReadable(vault, paths.vault);
   const settings = await readSettings(paths.settings);
   const store = new SiteStore({ paths, vault, logger, now });
   const ctx: CheckinContext = {
@@ -43,28 +54,38 @@ try {
       try {
         const sites = await store.list();
         const targets = sites.filter(
-          (s) => s.checkinMode === "http_auto" && (!siteFilter || s.id === siteFilter),
+          (s) =>
+            s.checkinMode === "http_auto" &&
+            s.authStatus !== "needs_relogin" &&
+            (!siteFilter || s.id === siteFilter),
         );
-        const keys = await store.readVault((d) => ({ ...d.siteKeys }));
+        const credentials = await store.readCredentialBatch();
         let ok = 0;
         let failed = 0;
         try {
           for (const site of targets) {
             const today = dayKey(now());
             const state = await store.checkinState(site.id);
-            if (state.days?.[today]?.status === "ok") continue;
-            const key = keys[site.id];
-            if (!key) {
+            const status = state.days?.[today]?.status;
+            if (status === "ok" || status === "manual") continue;
+            const cred = credentialOf(credentials[site.id]);
+            if (!cred) {
               failed++;
-              logger.warn("cli.dryrun", `站点 ${site.id} 无 Key`, site.id);
+              logger.warn("cli.dryrun", `站点 ${site.id} 无凭据`, site.id);
               continue;
             }
-            const result = await dryRunWithKey(ctx, site, key);
+            const result = await dryRunWithCredential(ctx, site, cred);
             if (result.ok) ok++;
             else failed++;
           }
         } finally {
-          for (const k of Object.keys(keys)) delete (keys as any)[k];
+          for (const entry of Object.values(credentials)) {
+            if (entry.mgmt) {
+              delete entry.mgmt.accessToken;
+              delete entry.mgmt.cookie;
+            }
+            delete entry.apiKey;
+          }
         }
         summary = `dryRun 完成：${targets.length} 个 http_auto 站点，成功 ${ok}，失败 ${failed}`;
       } finally {
@@ -84,12 +105,33 @@ try {
   console.log(`[welfare-hub] ${summary}`);
   process.exit(0);
 } catch (err: any) {
+  if (err instanceof VaultV1Error) {
+    const message =
+      "检测到 v1 凭据库：CLI 只读退出，未迁移、未签到。请先启动 Welfare Hub 服务完成一次性迁移。";
+    logger.warn("cli.vault_v1", message);
+    await logger.flush().catch(() => {});
+    await writeTaskLog(message, true).catch(() => {});
+    console.error(`[welfare-hub] ${message}`);
+    process.exit(3);
+  }
   const message = `CLI 签到异常：${redact(String(err?.message ?? err))}`;
   logger.error("cli.checkin", message);
   await logger.flush().catch(() => {});
   await writeTaskLog(message, true).catch(() => {});
   console.error(`[welfare-hub] ${message}`);
   process.exit(1);
+}
+
+async function assertVaultReadable(vault: Vault, vaultPath: string): Promise<void> {
+  try {
+    await vault.with(() => {});
+  } catch (err) {
+    if (err instanceof VaultV1Error) throw err;
+    // A missing vault is fine (no credentials yet); other errors surface below.
+    if ((err as any)?.code === "ENOENT") return;
+    throw err;
+  }
+  void vaultPath;
 }
 
 function readFlag(name: string): string | undefined {

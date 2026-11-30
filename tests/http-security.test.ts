@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createConnection } from "node:net";
-import { makeApp, base, api, type TestApp } from "./helpers.ts";
+import { makeApp, base, api, createSite, type TestApp } from "./helpers.ts";
 
 let t: TestApp;
 
@@ -40,6 +40,13 @@ describe("HTTP auth and headers", () => {
     const r = await api(t.app, "/api/sites");
     expect(r.status).toBe(200);
     expect(Array.isArray(r.json.sites)).toBe(true);
+  });
+
+  test("removed probe endpoint returns 404", async () => {
+    await createSite(t.app, { id: "probe404" });
+    const r = await api(t.app, "/api/sites/probe404/probe", { method: "POST", body: { confirm: true } });
+    expect(r.status).toBe(404);
+    expect(r.json.error.code).toBe("not_found");
   });
 
   test("master token is no longer accepted via query string", async () => {
@@ -189,14 +196,14 @@ describe("page shell", () => {
 
   test("CSS carries both light and dark theme palettes and no external CDN", async () => {
     const css = await (await fetch(`${base(t.app)}/assets/app.css`)).text();
-    for (const color of ["#eef8f7", "#ffffff", "#0f9e99", "#18b7b0", "#05171a", "#0a2428", "#2fe3d0", "#22c3bd"]) {
+    for (const color of ["#e9f6f5", "#ffffff", "#0d9d97", "#14c0b6", "#04171a", "#092328", "#35e0cf", "#6ff4e4"]) {
       expect(css.toLowerCase()).toContain(color);
     }
     expect(css).not.toContain("https://cdn");
     expect(css).not.toContain("@import url(http");
   });
 
-  test("JS exchanges the nonce for a session token, omits credentials, uses noopener noreferrer", async () => {
+  test("JS exchanges the nonce for a session token, omits credentials, opens links only via the Service", async () => {
     const js = await (await fetch(`${base(t.app)}/assets/app.js`)).text();
     expect(js).toContain('new URL("./", location.href)');
     expect(js).toContain('apiUrl("api/session")');
@@ -206,7 +213,11 @@ describe("page shell", () => {
     expect(js).not.toContain("searchParams.get(\"token\")");
     expect(js).toContain("X-Plugin-Token");
     expect(js).toContain('credentials: "omit"');
-    expect(js).toContain('rel: "noopener noreferrer"');
+    // External pages are opened by the Service (`POST /api/sites/:id/open`),
+    // so the page itself must never navigate or open a window.
+    expect(js).not.toContain("window.open");
+    expect(js).not.toContain('target="_blank"');
+    expect(js).toContain("/open");
     expect(js).not.toContain("innerHTML");
     expect(js).not.toContain("https://cdn");
   });

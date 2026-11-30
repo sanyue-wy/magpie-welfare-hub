@@ -85,11 +85,11 @@ export function diagnostic(outcome: HttpOutcome): string | null {
   if (outcome.timedOut) return "请求超时，请检查网络或代理";
   if (outcome.error && !outcome.status) return outcome.error;
   if (outcome.redirected) {
-    return `站点返回 ${outcome.status} 重定向${outcome.location ? ` → ${outcome.location}` : ""}，未跟随；若为登录/风控跳转，请把签到模式切回 manual_only`;
+    return `站点返回 ${outcome.status} 重定向${outcome.location ? ` → ${outcome.location}` : ""}，未跟随；若为登录/风控跳转，请把签到模式切回 manual_link`;
   }
   if (outcome.status === 401) return "401 鉴权失败：Key 无效、过期或该接口需要网页登录态";
   if (outcome.status === 403) return "403 被拒绝：Key 无权限或触发了站点风控";
-  if (outcome.challenge) return "检测到 JavaScript/WAF 挑战，纯 HTTP 无法完成；请把签到模式切回 manual_only";
+  if (outcome.challenge) return "检测到 JavaScript/WAF 挑战，纯 HTTP 无法完成；请把签到模式切回 manual_link";
   if (outcome.status === 429) return "429 请求过于频繁，请稍后再试";
   if (outcome.status >= 500) return `上游 ${outcome.status} 错误，站点暂时不可用`;
   return null;

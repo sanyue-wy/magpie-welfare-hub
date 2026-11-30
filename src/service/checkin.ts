@@ -1,5 +1,11 @@
 import type { Paths } from "../shared/paths.ts";
-import type { Site, SiteCheckinState } from "../shared/types.ts";
+import type {
+  CheckinSource,
+  MgmtCredential,
+  Site,
+  SiteCheckinState,
+  DayStatus,
+} from "../shared/types.ts";
 import { acquireCheckinLock } from "../shared/lock.ts";
 import { dayKey, dayDiff } from "../shared/time.ts";
 import { httpRequest, parseJsonBody, diagnostic } from "../shared/http.ts";
@@ -17,11 +23,15 @@ export interface CheckinContext {
   settings: Settings;
 }
 
+export type AuthCredential =
+  | { kind: "mgmt"; mgmt: MgmtCredential }
+  | { kind: "apiKey"; key: string };
+
 export interface CheckinResult {
   ok: boolean;
   siteId: string;
   day: string;
-  status: "ok" | "fail" | "dry";
+  status: "ok" | "manual" | "fail" | "dry";
   streak: number;
   dryRun: boolean;
   idempotent: boolean;
@@ -29,7 +39,7 @@ export interface CheckinResult {
   httpStatus?: number;
 }
 
-export function authHeaders(site: Site, key: string): Record<string, string> {
+export function apiKeyHeaders(site: Site, key: string): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: "application/json",
     Authorization: `Bearer ${key}`,
@@ -38,21 +48,38 @@ export function authHeaders(site: Site, key: string): Record<string, string> {
   return headers;
 }
 
-export async function fetchSelf(ctx: CheckinContext, site: Site, key: string) {
-  const url = `${site.origin}/api/user/self`;
-  const outcome = await httpRequest(url, {
+/** Kept as an alias for tests and older callers. */
+export const authHeaders = apiKeyHeaders;
+
+export function mgmtHeaders(site: Site, mgmt: MgmtCredential): Record<string, string> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (mgmt.accessToken) headers.Authorization = `Bearer ${mgmt.accessToken}`;
+  if (mgmt.cookie) headers.Cookie = mgmt.cookie;
+  const userId = mgmt.userId ?? site.userId;
+  if (userId) headers["New-Api-User"] = userId;
+  return headers;
+}
+
+export function credentialHeaders(site: Site, cred: AuthCredential): Record<string, string> {
+  return cred.kind === "mgmt" ? mgmtHeaders(site, cred.mgmt) : apiKeyHeaders(site, cred.key);
+}
+
+export async function fetchSelf(ctx: CheckinContext, site: Site, cred: AuthCredential) {
+  const outcome = await httpRequest(`${site.origin}/api/user/self`, {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: authHeaders(site, key),
+    headers: credentialHeaders(site, cred),
   });
   return { outcome, json: parseJsonBody(outcome.body) };
 }
 
-export async function getBalance(ctx: CheckinContext, site: Site, key: string) {
-  const { outcome, json } = await fetchSelf(ctx, site, key);
+export async function getBalance(ctx: CheckinContext, site: Site, cred: AuthCredential) {
+  const { outcome, json } = await fetchSelf(ctx, site, cred);
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
-    throw new ApiError(502, "balance_failed", diag ?? `余额接口返回 ${outcome.status}`);
+    throw new ApiError(502, "balance_failed", diag ?? `余额接口返回 ${outcome.status}`, {
+      status: outcome.status,
+    });
   }
   const data = extractData(json);
   const quota = numberField(data, "quota");
@@ -65,24 +92,29 @@ export async function getBalance(ctx: CheckinContext, site: Site, key: string) {
     remainingUsd: quota / perUsd,
     usedUsd: used / perUsd,
     fetchedAt: new Date(ctx.now()).toISOString(),
+    source: cred.kind,
   };
 }
 
-export async function getTokens(ctx: CheckinContext, site: Site, key: string) {
+export async function getTokens(ctx: CheckinContext, site: Site, cred: AuthCredential) {
   const outcome = await httpRequest(`${site.origin}/api/token/?p=1&size=100`, {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: authHeaders(site, key),
+    headers: credentialHeaders(site, cred),
   });
   const diag = diagnostic(outcome);
-  if (!outcome.ok || diag) throw new ApiError(502, "tokens_failed", diag ?? `Token 接口返回 ${outcome.status}`);
+  if (!outcome.ok || diag) {
+    throw new ApiError(502, "tokens_failed", diag ?? `Token 接口返回 ${outcome.status}`, {
+      status: outcome.status,
+    });
+  }
   const parsed = parseJsonBody(outcome.body);
   const data = extractData(parsed);
   const items = Array.isArray(data) ? data : Array.isArray((data as any)?.items) ? (data as any).items : [];
   return items.map((item: any) => {
     const rawKey = String(item?.key ?? "");
     return {
-      id: item?.id,
+      id: item?.id ?? null,
       name: String(item?.name ?? ""),
       maskedKey: rawKey ? maskForDisplay(rawKey) : "",
       remainQuota: nullableNumber(item?.remain_quota),
@@ -93,91 +125,188 @@ export async function getTokens(ctx: CheckinContext, site: Site, key: string) {
   });
 }
 
-export async function dryRunSite(ctx: CheckinContext, site: Site): Promise<CheckinResult> {
-  return ctx.store.withKey(site.id, (key) => dryRunWithKey(ctx, site, key));
+/**
+ * Fetch exactly one full token key on demand. The result is returned to the
+ * caller and never logged or persisted.
+ */
+export async function getTokenKey(
+  ctx: CheckinContext,
+  site: Site,
+  cred: AuthCredential,
+  tokenId: string,
+): Promise<string> {
+  if (!/^\d+$/.test(tokenId)) throw new ApiError(400, "token_id_invalid", "tokenId 必须是数字");
+  const outcome = await httpRequest(`${site.origin}/api/token/${tokenId}`, {
+    fetchImpl: ctx.fetchImpl,
+    timeoutMs: ctx.settings.checkinTimeoutMs,
+    headers: credentialHeaders(site, cred),
+  });
+  const diag = diagnostic(outcome);
+  if (!outcome.ok || diag) {
+    throw new ApiError(502, "token_key_failed", diag ?? `Token 详情接口返回 ${outcome.status}`, {
+      status: outcome.status,
+    });
+  }
+  const data = extractData(parseJsonBody(outcome.body));
+  const key = String(data?.key ?? "").trim();
+  if (!key) throw new ApiError(404, "token_key_missing", "该 Token 没有可读取的 Key");
+  return key;
 }
 
-/** Batch callers decrypt once and pass the key in. */
-export async function dryRunWithKey(ctx: CheckinContext, site: Site, key: string): Promise<CheckinResult> {
-  {
-    const { outcome } = await fetchSelf(ctx, site, key);
-    const diag = diagnostic(outcome);
-    const today = dayKey(ctx.now());
-    if (!outcome.ok || diag) {
-      await record(ctx, site, today, "fail", "dryrun", diag ?? `HTTP ${outcome.status}`, true);
-      return {
-        ok: false, siteId: site.id, day: today, status: "fail", streak: (await ctx.store.checkinState(site.id)).streak,
-        dryRun: true, idempotent: false, message: diag ?? `dryRun 失败：HTTP ${outcome.status}`, httpStatus: outcome.status,
-      };
-    }
-    const state = await record(ctx, site, today, "dry", "dryrun", undefined, true);
+export async function dryRunSite(ctx: CheckinContext, site: Site): Promise<CheckinResult> {
+  return ctx.store.withSiteAuth(site.id, (cred) => dryRunWithCredential(ctx, site, cred));
+}
+
+export async function dryRunWithCredential(
+  ctx: CheckinContext,
+  site: Site,
+  cred: AuthCredential,
+): Promise<CheckinResult> {
+  const { outcome } = await fetchSelf(ctx, site, cred);
+  const diag = diagnostic(outcome);
+  const today = dayKey(ctx.now());
+  if (!outcome.ok || diag) {
+    await record(ctx, site, today, "fail", "dryrun", diag ?? `HTTP ${outcome.status}`, true);
     return {
-      ok: true, siteId: site.id, day: today, status: "dry", streak: state.streak,
-      dryRun: true, idempotent: false, message: "dryRun 成功（仅请求 /api/user/self，未调用签到接口）",
-      httpStatus: outcome.status,
+      ok: false, siteId: site.id, day: today, status: "fail",
+      streak: (await ctx.store.checkinState(site.id)).streak,
+      dryRun: true, idempotent: false,
+      message: diag ?? `dryRun 失败：HTTP ${outcome.status}`, httpStatus: outcome.status,
     };
   }
+  const state = await record(ctx, site, today, "dry", "dryrun", undefined, true);
+  return {
+    ok: true, siteId: site.id, day: today, status: "dry", streak: state.streak,
+    dryRun: true, idempotent: false,
+    message: "dryRun 成功（仅请求 /api/user/self，未调用签到接口）",
+    httpStatus: outcome.status,
+  };
 }
 
+/** HTTP sign-in is only allowed for http_auto sites. */
 export async function httpCheckin(
   ctx: CheckinContext,
   site: Site,
   source: "auto" | "manual" | "cli",
   note?: string,
 ): Promise<CheckinResult> {
+  if (site.checkinMode !== "http_auto") {
+    throw new ApiError(409, "checkin_mode_requires_other_flow", `该站点 checkinMode=${site.checkinMode}，不能执行 HTTP 签到`);
+  }
   const today = dayKey(ctx.now());
   const before = await ctx.store.checkinState(site.id);
-  if (before.days?.[today]?.status === "ok") {
+  if (isDone(before.days?.[today]?.status)) {
     return {
-      ok: true, siteId: site.id, day: today, status: "ok", streak: before.streak,
-      dryRun: false, idempotent: true, message: "今日已签到，幂等跳过",
+      ok: true, siteId: site.id, day: today, status: before.days[today].status === "manual" ? "manual" : "ok",
+      streak: before.streak, dryRun: false, idempotent: true, message: "今日已签到，幂等跳过",
     };
   }
-  return ctx.store.withKey(site.id, (key) => httpCheckinWithKey(ctx, site, key, source, note));
+  return ctx.store.withSiteAuth(site.id, (cred) => httpCheckinWithCredential(ctx, site, cred, source, note));
 }
 
-/** Batch callers decrypt once and pass the key in, avoiding a second DPAPI call. */
-export async function httpCheckinWithKey(
+export async function httpCheckinWithCredential(
   ctx: CheckinContext,
   site: Site,
-  key: string,
+  cred: AuthCredential,
   source: "auto" | "manual" | "cli",
   note?: string,
 ): Promise<CheckinResult> {
   const today = dayKey(ctx.now());
   const before = await ctx.store.checkinState(site.id);
-  if (before.days?.[today]?.status === "ok") {
+  if (isDone(before.days?.[today]?.status)) {
     return {
-      ok: true, siteId: site.id, day: today, status: "ok", streak: before.streak,
-      dryRun: false, idempotent: true, message: "今日已签到，幂等跳过",
+      ok: true, siteId: site.id, day: today,
+      status: before.days[today].status === "manual" ? "manual" : "ok",
+      streak: before.streak, dryRun: false, idempotent: true, message: "今日已签到，幂等跳过",
     };
   }
 
-  {
-    const url = `${site.origin}${site.checkinPath ?? "/api/user/sign_in"}`;
-    const outcome = await httpRequest(url, {
-      fetchImpl: ctx.fetchImpl,
-      method: "POST",
-      timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: { ...authHeaders(site, key), "Content-Type": "application/json" },
-      body: "{}",
-    });
+  const url = `${site.origin}${site.checkinPath ?? "/api/user/sign_in"}`;
+  const outcome = await httpRequest(url, {
+    fetchImpl: ctx.fetchImpl,
+    method: "POST",
+    timeoutMs: ctx.settings.checkinTimeoutMs,
+    headers: { ...credentialHeaders(site, cred), "Content-Type": "application/json" },
+    body: "{}",
+  });
+  const diag = diagnostic(outcome);
+  const parsed = parseJsonBody(outcome.body);
+  const apiFailure = apiSaysFailed(parsed);
+  const ok = outcome.ok && !diag && !apiFailure;
+  const message = ok
+    ? "签到成功"
+    : diag ?? (apiFailure ? `站点返回失败：${apiFailure}` : `签到接口返回 HTTP ${outcome.status}`);
+
+  const state = await record(ctx, site, today, ok ? "ok" : "fail", source, ok ? note : message, false);
+  if (ok) ctx.logger.info("checkin.ok", `站点 ${site.id} 签到成功（${source}）`, site.id);
+  else ctx.logger.warn("checkin.fail", `站点 ${site.id} 签到失败：${message}`, site.id);
+  return {
+    ok, siteId: site.id, day: today, status: ok ? "ok" : "fail", streak: state.streak,
+    dryRun: false, idempotent: false, message, httpStatus: outcome.status,
+  };
+}
+
+/**
+ * Browser-assisted check-in confirmation. No HTTP sign-in call. Reads
+ * /api/user/self and looks for an explicit "checked in today" flag; when the
+ * site exposes one and it is true the day is recorded as ok, otherwise the
+ * user's manual confirmation is recorded as manual.
+ */
+export async function confirmBrowserCheckin(ctx: CheckinContext, site: Site, note?: string): Promise<CheckinResult> {
+  if (site.checkinMode !== "browser_assist") {
+    throw new ApiError(409, "checkin_mode_not_browser", `该站点 checkinMode=${site.checkinMode}，不是 browser_assist`);
+  }
+  return ctx.store.withSiteAuth(site.id, async (cred) => {
+    const { outcome, json } = await fetchSelf(ctx, site, cred);
     const diag = diagnostic(outcome);
-    const parsed = parseJsonBody(outcome.body);
-    const apiFailure = apiSaysFailed(parsed);
-    const ok = outcome.ok && !diag && !apiFailure;
-    const message = ok
-      ? "签到成功"
-      : diag ?? (apiFailure ? `站点返回失败：${apiFailure}` : `签到接口返回 HTTP ${outcome.status}`);
-
-    const state = await record(ctx, site, today, ok ? "ok" : "fail", source, ok ? note : message, false);
-    if (ok) ctx.logger.info("checkin.ok", `站点 ${site.id} 签到成功（${source}）`, site.id);
-    else ctx.logger.warn("checkin.fail", `站点 ${site.id} 签到失败：${message}`, site.id);
+    const today = dayKey(ctx.now());
+    if (!outcome.ok || diag) {
+      throw new ApiError(502, "browser_confirm_failed", diag ?? `确认失败：HTTP ${outcome.status}`, {
+        status: outcome.status,
+      });
+    }
+    const confirmed = detectSelfCheckin(json, today);
+    const status: DayStatus = confirmed ? "ok" : "manual";
+    const state = await record(ctx, site, today, status, "browser", note, false);
+    ctx.logger.info(
+      "checkin.browser",
+      `站点 ${site.id} 浏览器签到已${confirmed ? "自动确认" : "人工确认"}`,
+      site.id,
+    );
     return {
-      ok, siteId: site.id, day: today, status: ok ? "ok" : "fail", streak: state.streak,
-      dryRun: false, idempotent: false, message, httpStatus: outcome.status,
+      ok: true, siteId: site.id, day: today, status, streak: state.streak,
+      dryRun: false, idempotent: false,
+      message: confirmed
+        ? "浏览器签到已确认（站内状态显示今日已签到）"
+        : "浏览器签到已确认（站点未暴露签到状态，记为人工）",
+      httpStatus: outcome.status,
     };
-  }
+  });
+}
+
+/** Read common New-API/one-api checked-in fields without assuming one schema. */
+function detectSelfCheckin(parsed: unknown, today: string): boolean {
+  const data = extractData(parsed);
+  if (!data || typeof data !== "object") return false;
+  const obj = data as any;
+  const flags = [
+    obj.checked_in_today,
+    obj.check_in_today,
+    obj.is_checked_in,
+    obj.today_signed_in,
+    obj.sign_in_today,
+    obj.checkin?.checked_in_today,
+    obj.checkin?.today,
+  ];
+  if (flags.some((v) => v === true)) return true;
+  const dates = [
+    obj.checkin_date,
+    obj.check_in_date,
+    obj.last_checkin_date,
+    obj.last_sign_in_date,
+    obj.checkin?.date,
+  ];
+  return dates.some((v) => typeof v === "string" && v.slice(0, 10) === today);
 }
 
 /** Manual punch-in: no network, UTC+8 idempotent, gap > 1 day resets streak to 1. */
@@ -185,16 +314,17 @@ export async function manualPunch(ctx: CheckinContext, site: Site, note?: string
   const today = dayKey(ctx.now());
   const state = await ctx.store.checkinState(site.id);
   const existing = state.days?.[today];
-  if (existing?.status === "ok") {
+  if (isDone(existing?.status)) {
     return {
-      ok: true, siteId: site.id, day: today, status: "ok", streak: state.streak,
-      dryRun: false, idempotent: true, message: "今日已打卡，幂等",
+      ok: true, siteId: site.id, day: today,
+      status: existing.status === "manual" ? "manual" : "ok",
+      streak: state.streak, dryRun: false, idempotent: true, message: "今日已打卡，幂等",
     };
   }
-  const next = await record(ctx, site, today, "ok", "manual", note, false);
+  const next = await record(ctx, site, today, "manual", "manual", note, false);
   ctx.logger.info("checkin.manual", `站点 ${site.id} 人工打卡`, site.id);
   return {
-    ok: true, siteId: site.id, day: today, status: "ok", streak: next.streak,
+    ok: true, siteId: site.id, day: today, status: "manual", streak: next.streak,
     dryRun: false, idempotent: false, message: "人工打卡成功",
   };
 }
@@ -203,23 +333,21 @@ async function record(
   ctx: CheckinContext,
   site: Site,
   today: string,
-  status: "ok" | "fail" | "dry",
-  source: "auto" | "manual" | "cli" | "dryrun",
+  status: DayStatus,
+  source: CheckinSource,
   note: string | undefined,
   preserveStreak: boolean,
 ): Promise<SiteCheckinState> {
   const current = await ctx.store.checkinState(site.id);
   const days = { ...current.days };
   const prev = days[today];
-  if (prev?.status === "ok" && status !== "ok") {
-    return current;
-  }
+  if (isDone(prev?.status) && !isDone(status)) return current;
   const at = new Date(ctx.now()).toISOString();
-  if (status === "dry" && prev?.status === "ok") return current;
+  if (status === "dry" && isDone(prev?.status)) return current;
 
   let streak = current.streak;
   let lastDay = current.lastDay;
-  if (status === "ok") {
+  if (isDone(status)) {
     if (lastDay === today) {
       streak = current.streak;
     } else if (lastDay && dayDiff(lastDay, today) === 1) {
@@ -242,9 +370,14 @@ async function record(
   return next;
 }
 
+function isDone(status: DayStatus | undefined): boolean {
+  return status === "ok" || status === "manual";
+}
+
 /**
  * Startup catch-up. Acquires the shared lock; skips when another host/CLI owns
- * it. Sites that already failed today are not retried automatically.
+ * it. Only http_auto sites run, and sites that already failed today are not
+ * retried automatically.
  */
 export async function startupCatchup(ctx: CheckinContext): Promise<{
   skipped: boolean;
@@ -262,28 +395,27 @@ export async function startupCatchup(ctx: CheckinContext): Promise<{
   let failed = 0;
   try {
     const sites = await ctx.store.list();
-    const targets = sites.filter((s) => s.checkinMode === "http_auto");
+    const targets = sites.filter((s) => s.checkinMode === "http_auto" && s.authStatus !== "needs_relogin");
     if (!targets.length) return { skipped: false, checked: 0, ok: 0, failed: 0 };
     const today = dayKey(ctx.now());
-    // One vault decryption for the whole batch; the copy dies with this scope.
-    const keys = await ctx.store.readVault((d) => ({ ...d.siteKeys }));
+    const creds = await ctx.store.readCredentialBatch();
     try {
       for (const site of targets) {
         try {
           const state = await ctx.store.checkinState(site.id);
           const rec = state.days?.[today];
-          if (rec?.status === "ok") continue;
+          if (isDone(rec?.status)) continue;
           if (rec?.status === "fail") {
             ctx.logger.info("checkin.catchup", `站点 ${site.id} 今日已失败，自动补签不重试`, site.id);
             continue;
           }
-          const key = keys[site.id];
-          if (!key) {
-            ctx.logger.warn("checkin.catchup", `站点 ${site.id} 无 Key，跳过`, site.id);
+          const cred = credentialOf(creds[site.id]);
+          if (!cred) {
+            ctx.logger.warn("checkin.catchup", `站点 ${site.id} 无凭据，跳过`, site.id);
             continue;
           }
           checked++;
-          const result = await httpCheckinWithKey(ctx, site, key, "auto");
+          const result = await httpCheckinWithCredential(ctx, site, cred, "auto");
           if (result.ok) ok++;
           else failed++;
         } catch (err: any) {
@@ -292,12 +424,25 @@ export async function startupCatchup(ctx: CheckinContext): Promise<{
         }
       }
     } finally {
-      for (const k of Object.keys(keys)) delete (keys as any)[k];
+      for (const entry of Object.values(creds)) {
+        if (entry.mgmt) {
+          delete entry.mgmt.accessToken;
+          delete entry.mgmt.cookie;
+        }
+        delete entry.apiKey;
+      }
     }
     return { skipped: false, checked, ok, failed };
   } finally {
     await lock.release();
   }
+}
+
+export function credentialOf(entry: { mgmt?: MgmtCredential; apiKey?: string } | undefined): AuthCredential | null {
+  if (!entry) return null;
+  if (entry.mgmt?.accessToken || entry.mgmt?.cookie) return { kind: "mgmt", mgmt: entry.mgmt };
+  if (entry.apiKey) return { kind: "apiKey", key: entry.apiKey };
+  return null;
 }
 
 function extractData(parsed: unknown): any {

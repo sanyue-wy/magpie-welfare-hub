@@ -1,8 +1,8 @@
 // @bun
 // src/service/app.ts
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
-import { readFile as readFile5, access as access3 } from "fs/promises";
-import { join as join3, resolve, sep } from "path";
+import { readFile as readFile7, access as access4 } from "fs/promises";
+import { join as join4, resolve, sep } from "path";
 
 // src/shared/json.ts
 import { mkdir, readFile, rename, unlink, writeFile } from "fs/promises";
@@ -161,12 +161,14 @@ function pathsFor(dataDir) {
     sites: join(dataDir, "sites.json"),
     settings: join(dataDir, "settings.json"),
     checkins: join(dataDir, "checkins.json"),
-    health: join(dataDir, "health.json"),
-    probes: join(dataDir, "probes.json"),
+    catalog: join(dataDir, "catalog.json"),
+    legacyProbes: join(dataDir, "probes.json"),
     balances: join(dataDir, "balances.json"),
     logs: join(dataDir, "logs.jsonl"),
     vault: join(dataDir, "vault.bin"),
     vaultBak: join(dataDir, "vault.bin.bak"),
+    vaultV1Bak: join(dataDir, "vault.v1.bak"),
+    browserProfile: join(dataDir, "browser-profile"),
     lock: join(dataDir, "checkin.lock"),
     taskLog: join(dataDir, "checkin-task.log"),
     aclMarker: join(dataDir, ".acl-ok")
@@ -183,7 +185,7 @@ function currentWindowsUser() {
 }
 
 // src/shared/vault.ts
-import { copyFile, mkdir as mkdir3, readFile as readFile2, rename as rename2, unlink as unlink2, writeFile as writeFile2, access } from "fs/promises";
+import { access, copyFile, mkdir as mkdir3, readFile as readFile2, rename as rename2, unlink as unlink2, writeFile as writeFile2 } from "fs/promises";
 import { dirname as dirname3 } from "path";
 
 // src/shared/process.ts
@@ -196,10 +198,10 @@ async function runProcess(cmd, args, opts = {}) {
   return runNode(cmd, args, opts, timeoutMs);
 }
 async function runBun(cmd, args, opts, timeoutMs) {
-  const Bun = globalThis.Bun;
+  const Bun2 = globalThis.Bun;
   let proc;
   try {
-    proc = Bun.spawn({
+    proc = Bun2.spawn({
       cmd: [cmd, ...args],
       stdin: opts.stdin !== undefined ? "pipe" : "ignore",
       stdout: "pipe",
@@ -298,49 +300,68 @@ var DECRYPT_PS = [
   "$plain=[System.Security.Cryptography.ProtectedData]::Unprotect($cipher,$null,'CurrentUser')",
   "[Console]::Out.Write([Convert]::ToBase64String($plain))"
 ].join("; ");
+
+class VaultV1Error extends Error {
+  vaultPath;
+  constructor(vaultPath) {
+    super("vault.bin \u4ECD\u662F version 1\uFF1B\u8BF7\u5148\u542F\u52A8\u4E00\u6B21 Magpie \u63D2\u4EF6\u4EE5\u5B8C\u6210\u8FC1\u79FB\uFF0CCLI \u4E0D\u4F1A\u5199\u5165\u65E7\u5E93");
+    this.vaultPath = vaultPath;
+    this.name = "VaultV1Error";
+  }
+}
 function isWindows() {
   return process.platform === "win32";
+}
+function cloneEmpty() {
+  return { version: 2, sites: {} };
+}
+function looksV2(data) {
+  return !!data && data.version === 2 && !!data.sites && typeof data.sites === "object" && !Array.isArray(data.sites);
 }
 
 class Vault {
   vaultPath;
   backupPath;
-  constructor(vaultPath, backupPath) {
+  opts;
+  lastMigration = null;
+  constructor(vaultPath, backupPath, opts = {}) {
     this.vaultPath = vaultPath;
     this.backupPath = backupPath;
+    this.opts = opts;
+  }
+  get migrationReport() {
+    return this.lastMigration;
   }
   async read() {
-    let cipherB64;
-    try {
-      cipherB64 = (await readFile2(this.vaultPath, "utf8")).trim();
-    } catch (err) {
-      if (err?.code === "ENOENT")
-        return { siteKeys: {} };
-      throw err;
-    }
-    if (!cipherB64)
-      return { siteKeys: {} };
-    const plainB64 = await this.runPowerShell(DECRYPT_PS, cipherB64);
-    const parsed = JSON.parse(Buffer.from(plainB64, "base64").toString("utf8"));
-    return { siteKeys: {}, ...parsed, siteKeys: { ...parsed.siteKeys ?? {} } };
+    const { data, cipher } = await this.readDecrypted();
+    if (looksV2(data))
+      return this.normalizeV2(data);
+    if (!cipher)
+      return cloneEmpty();
+    if (this.opts.migrate === false)
+      throw new VaultV1Error(this.vaultPath);
+    return this.migrateV1();
   }
   async with(fn) {
     const data = await this.read();
     try {
       return await fn(data);
     } finally {
-      for (const k of Object.keys(data.siteKeys))
-        delete data.siteKeys[k];
-      delete data.remoteToken;
-      delete data.uiToken;
+      clearSecrets(data);
     }
   }
   async update(fn) {
-    const current = await this.read();
-    const next = await fn(current);
-    await this.write(next);
+    await withFileLock(this.vaultPath, async () => {
+      const current = await this.read();
+      const next = await fn(current);
+      await this.write(next);
+    });
   }
   async write(data) {
+    const normalized = { ...data, version: 2, sites: { ...data.sites ?? {} } };
+    await this.writeData(normalized);
+  }
+  async writeData(data) {
     await mkdir3(dirname3(this.vaultPath), { recursive: true });
     const plainB64 = Buffer.from(JSON.stringify(data), "utf8").toString("base64");
     const cipherB64 = await this.runPowerShell(ENCRYPT_PS, plainB64);
@@ -354,23 +375,143 @@ class Vault {
       throw err;
     }
   }
+  async readDecrypted() {
+    let cipher = "";
+    try {
+      cipher = (await readFile2(this.vaultPath, "utf8")).trim();
+    } catch (err) {
+      if (err?.code === "ENOENT")
+        return { data: cloneEmpty(), cipher: "" };
+      throw err;
+    }
+    if (!cipher)
+      return { data: cloneEmpty(), cipher: "" };
+    const plainB64 = await this.runPowerShell(DECRYPT_PS, cipher);
+    return { data: JSON.parse(Buffer.from(plainB64, "base64").toString("utf8")), cipher };
+  }
+  async migrateV1() {
+    let result = cloneEmpty();
+    await withFileLock(`${this.vaultPath}.migrate`, async () => {
+      const { data } = await this.readDecrypted();
+      if (looksV2(data)) {
+        result = this.normalizeV2(data);
+        return;
+      }
+      const v1 = data ?? {};
+      const migrated = {
+        version: 2,
+        sites: {},
+        remoteToken: typeof v1.remoteToken === "string" ? v1.remoteToken : undefined,
+        uiToken: typeof v1.uiToken === "string" ? v1.uiToken : undefined,
+        migratedAt: new Date().toISOString()
+      };
+      const mgmtSites = [];
+      const apiKeySites = [];
+      const warnings = [];
+      for (const [id, raw] of Object.entries(v1.siteKeys ?? {})) {
+        const key = String(raw ?? "").trim();
+        if (!key)
+          continue;
+        if (/^sk-/i.test(key)) {
+          migrated.sites[id] = { apiKey: key, updatedAt: migrated.migratedAt };
+          apiKeySites.push(id);
+        } else {
+          const mgmt = { accessToken: key, updatedAt: migrated.migratedAt };
+          migrated.sites[id] = { mgmt, updatedAt: migrated.migratedAt };
+          mgmtSites.push(id);
+          warnings.push(`${id}: \u65E7 Key \u4E0D\u662F sk- \u524D\u7F00\uFF0C\u5DF2\u5F52\u5165\u7BA1\u7406\u51ED\u636E\uFF1B\u8FDC\u7AEF\u540C\u6B65\u524D\u8BF7\u786E\u8BA4\u5B83\u4E0D\u662F API Key`);
+        }
+      }
+      const v1Backup = this.opts.v1BackupPath ?? `${this.vaultPath}.v1.bak`;
+      try {
+        await access(v1Backup);
+      } catch {
+        await copyFile(this.vaultPath, v1Backup).catch(() => {});
+      }
+      await this.writeData(migrated);
+      this.lastMigration = {
+        migrated: true,
+        fromVersion: Number(v1.version ?? 1),
+        mgmtSites,
+        apiKeySites,
+        warnings
+      };
+      result = migrated;
+    });
+    return result;
+  }
+  normalizeV2(data) {
+    const sites = {};
+    for (const [id, raw] of Object.entries(data.sites ?? {})) {
+      if (!raw || typeof raw !== "object")
+        continue;
+      const cred = {};
+      if (typeof raw.apiKey === "string" && raw.apiKey.trim())
+        cred.apiKey = raw.apiKey.trim();
+      if (raw.mgmt && typeof raw.mgmt === "object") {
+        const mgmt = {};
+        if (typeof raw.mgmt.accessToken === "string" && raw.mgmt.accessToken.trim()) {
+          mgmt.accessToken = raw.mgmt.accessToken.trim();
+        }
+        if (typeof raw.mgmt.cookie === "string" && raw.mgmt.cookie.trim()) {
+          mgmt.cookie = raw.mgmt.cookie.trim();
+        }
+        if (typeof raw.mgmt.userId === "string" && raw.mgmt.userId.trim()) {
+          mgmt.userId = raw.mgmt.userId.trim();
+        }
+        if (typeof raw.mgmt.updatedAt === "string")
+          mgmt.updatedAt = raw.mgmt.updatedAt;
+        if (Object.keys(mgmt).length)
+          cred.mgmt = mgmt;
+      }
+      if (typeof raw.updatedAt === "string")
+        cred.updatedAt = raw.updatedAt;
+      if (Object.keys(cred).length)
+        sites[id] = cred;
+    }
+    return {
+      version: 2,
+      sites,
+      remoteToken: typeof data.remoteToken === "string" ? data.remoteToken : undefined,
+      uiToken: typeof data.uiToken === "string" ? data.uiToken : undefined,
+      migratedAt: data.migratedAt
+    };
+  }
   async runPowerShell(script, stdin) {
     if (!isWindows()) {
       throw new Error("magpie-welfare-hub \u7684\u51ED\u636E\u5E93\u4F7F\u7528 Windows DPAPI\uFF0C\u5F53\u524D\u5E73\u53F0\u4E0D\u53D7\u652F\u6301");
     }
-    const result = await runProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { stdin, timeoutMs: 30000 });
-    if (result.spawnError)
-      throw new Error(`PowerShell \u542F\u52A8\u5931\u8D25: ${result.spawnError}`);
-    if (result.timedOut)
-      throw new Error("PowerShell DPAPI \u8C03\u7528\u8D85\u65F6\uFF0830s\uFF09");
-    if (result.code !== 0) {
-      throw new Error(`DPAPI \u8C03\u7528\u5931\u8D25\uFF08exit ${result.code}\uFF09: ${result.stderr.trim().slice(0, 300)}`);
+    let last = null;
+    for (let attempt = 0;attempt < 2; attempt++) {
+      const result = await runProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { stdin, timeoutMs: 30000 });
+      if (!result.spawnError && !result.timedOut) {
+        if (result.code !== 0) {
+          throw new Error(`DPAPI \u8C03\u7528\u5931\u8D25\uFF08exit ${result.code}\uFF09: ${result.stderr.trim().slice(0, 300)}`);
+        }
+        const out = result.stdout.trim();
+        if (!out)
+          throw new Error("DPAPI \u8FD4\u56DE\u4E3A\u7A7A");
+        return out;
+      }
+      last = result;
+      await Bun.sleep(150);
     }
-    const out = result.stdout.trim();
-    if (!out)
-      throw new Error("DPAPI \u8FD4\u56DE\u4E3A\u7A7A");
-    return out;
+    if (last?.spawnError)
+      throw new Error(`PowerShell \u542F\u52A8\u5931\u8D25: ${last.spawnError}`);
+    throw new Error("PowerShell DPAPI \u8C03\u7528\u8D85\u65F6\uFF0830s\uFF09");
   }
+}
+function clearSecrets(data) {
+  for (const cred of Object.values(data.sites ?? {})) {
+    if (cred?.mgmt) {
+      delete cred.mgmt.accessToken;
+      delete cred.mgmt.cookie;
+      delete cred.mgmt.userId;
+    }
+    delete cred.apiKey;
+  }
+  delete data.remoteToken;
+  delete data.uiToken;
 }
 async function hardenDataDir(dataDir, user) {
   if (!isWindows())
@@ -479,14 +620,25 @@ function clampNumber(v, fallback, min, max) {
 }
 var PROTO_SET = new Set(["openai", "anthropic", "gemini"]);
 var SITE_TYPE_SET = new Set(["new-api", "one-api", "veloera", "sub2api", "custom"]);
-var CHECKIN_MODE_SET = new Set(["manual_only", "http_auto", "none"]);
+var CHECKIN_MODE_SET = new Set(["http_auto", "browser_assist", "manual_link", "none"]);
 var DEPLOY_TARGET_SET = new Set(["local_only", "remote_only", "both"]);
+var AUTH_FLAG_SET = new Set(["needs_relogin", "apikey_invalid"]);
+function normalizeCheckinMode(raw, fallback = "manual_link") {
+  const value = String(raw ?? "");
+  if (value === "manual_only")
+    return "manual_link";
+  return CHECKIN_MODE_SET.has(value) ? value : fallback;
+}
 
 // src/shared/settings.ts
 var DEFAULT_SETTINGS = {
-  probeLimitPerHour: 3,
   checkinTimeoutMs: 15000,
   cliTimeoutMs: 30000,
+  loginTimeoutMs: 600000,
+  browser: {
+    kind: "auto",
+    executablePath: ""
+  },
   remote: {
     sshHost: "LightsailUS",
     localPort: 13431,
@@ -512,10 +664,16 @@ async function saveSettings(path, patch) {
 function mergeSettings(base, patch) {
   const p = isPlainObject(patch) ? patch : {};
   const remote = isPlainObject(p.remote) ? p.remote : {};
+  const browser = isPlainObject(p.browser) ? p.browser : {};
+  const kind = String(browser.kind ?? base.browser.kind);
   return {
-    probeLimitPerHour: clampNumber(p.probeLimitPerHour ?? base.probeLimitPerHour, base.probeLimitPerHour, 1, 50),
     checkinTimeoutMs: clampNumber(p.checkinTimeoutMs ?? base.checkinTimeoutMs, base.checkinTimeoutMs, 1000, 60000),
     cliTimeoutMs: clampNumber(p.cliTimeoutMs ?? base.cliTimeoutMs, base.cliTimeoutMs, 1000, 120000),
+    loginTimeoutMs: clampNumber(p.loginTimeoutMs ?? base.loginTimeoutMs, base.loginTimeoutMs, 30000, 1800000),
+    browser: {
+      kind: kind === "edge" || kind === "chrome" ? kind : "auto",
+      executablePath: typeof browser.executablePath === "string" ? browser.executablePath.trim() : base.browser.executablePath
+    },
     remote: {
       sshHost: stringOr(remote.sshHost, base.remote.sshHost),
       localPort: clampNumber(remote.localPort ?? base.remote.localPort, base.remote.localPort, 1, 65535),
@@ -548,14 +706,6 @@ function dayStart(day) {
 function dayDiff(a, b) {
   return Math.round((dayStart(b) - dayStart(a)) / 86400000);
 }
-function isIsoWithin(iso, now, windowMs) {
-  if (!iso)
-    return false;
-  const t = Date.parse(iso);
-  return Number.isFinite(t) && now - t >= 0 && now - t <= windowMs;
-}
-var HOUR_MS = 3600000;
-var DAY_MS = 86400000;
 
 // src/service/store.ts
 class ApiError extends Error {
@@ -580,7 +730,25 @@ class SiteStore {
   }
   async list() {
     const file = await readJson(this.deps.paths.sites, { sites: [] });
-    return Array.isArray(file.sites) ? file.sites : [];
+    const raw = Array.isArray(file.sites) ? file.sites : [];
+    let changed = false;
+    const sites = raw.filter((s) => s && typeof s === "object").map((s) => {
+      const mode = normalizeCheckinMode(s.checkinMode);
+      const authStatus = AUTH_FLAG_SET.has(String(s.authStatus)) ? s.authStatus : undefined;
+      if (mode !== s.checkinMode || authStatus !== s.authStatus) {
+        changed = true;
+        const next = { ...s, checkinMode: mode };
+        if (authStatus)
+          next.authStatus = authStatus;
+        else
+          delete next.authStatus;
+        return next;
+      }
+      return s;
+    });
+    if (changed)
+      await writeJsonAtomic(this.deps.paths.sites, { sites });
+    return sites;
   }
   async get(id) {
     return (await this.list()).find((s) => s.id === id) ?? null;
@@ -601,10 +769,10 @@ class SiteStore {
       throw new ApiError(400, "deploy_target_required", "deployTarget \u5FC5\u987B\u7531\u7528\u6237\u9009\u62E9\uFF0C\u7981\u6B62\u9ED8\u8BA4 both");
     }
     if (deployTarget === "both" && body.confirmMultiIp !== true) {
-      throw new ApiError(409, "multi_ip_confirm_required", "\u672C\u5730 IP \u4E0E\u7F8E\u56FD\u8FDC\u7AEF IP \u540C\u65F6\u4F7F\u7528\u540C\u4E00\u516C\u76CA\u7AD9 Key\uFF0C\u53EF\u80FD\u89E6\u53D1\u591A IP \u6EE5\u7528\u5C01\u53F7\u3002\u8BF7\u786E\u8BA4\u540E\u518D\u521B\u5EFA\u3002");
+      throw new ApiError(409, "multi_ip_confirm_required", "\u672C\u5730 IP \u4E0E\u7F8E\u56FD\u8FDC\u7AEF IP \u540C\u65F6\u4F7F\u7528\u540C\u4E00\u7AD9\u70B9 Key\uFF0C\u53EF\u80FD\u89E6\u53D1\u591A IP \u6EE5\u7528\u5C01\u53F7\u3002\u8BF7\u786E\u8BA4\u540E\u518D\u521B\u5EFA\u3002");
     }
     if (site.checkinMode === "http_auto") {
-      throw new ApiError(409, "dry_run_required", "\u542F\u7528 http_auto \u524D\u5FC5\u987B\u5148\u4FDD\u5B58\u7AD9\u70B9\u5E76\u5B8C\u6210\u4E00\u6B21\u5F53\u65E5 dryRun \u6210\u529F\uFF1B\u8BF7\u5148\u7528 manual_only \u521B\u5EFA\u5E76\u6D4B\u8BD5\u3002");
+      throw new ApiError(409, "dry_run_required", "\u542F\u7528 http_auto \u524D\u5FC5\u987B\u5148\u4FDD\u5B58\u7AD9\u70B9\u5E76\u5B8C\u6210\u4E00\u6B21\u5F53\u65E5 dryRun \u6210\u529F\uFF1B\u8BF7\u5148\u7528 manual_link \u521B\u5EFA\u5E76\u6D4B\u8BD5\u3002");
     }
     const sites = await this.list();
     if (sites.some((s) => s.id === site.id)) {
@@ -613,18 +781,25 @@ class SiteStore {
     if (sites.some((s) => s.remoteId === site.remoteId)) {
       throw new ApiError(409, "remote_id_exists", `remoteId ${site.remoteId} \u5DF2\u88AB\u5360\u7528`);
     }
-    const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-    if (apiKey) {
-      await this.deps.vault.with(async (data) => {
-        data.siteKeys[site.id] = apiKey;
-        await this.deps.vault.write(data);
+    const apiKey = stringValue(body.apiKey);
+    const mgmt = mgmtFromBody(body);
+    if (apiKey || mgmt) {
+      await this.deps.vault.update((data) => {
+        const cred = data.sites[site.id] ?? {};
+        if (apiKey)
+          cred.apiKey = apiKey;
+        if (mgmt)
+          cred.mgmt = { ...mgmt, updatedAt: new Date(this.deps.now()).toISOString() };
+        cred.updatedAt = new Date(this.deps.now()).toISOString();
+        data.sites[site.id] = cred;
+        return data;
       });
     }
     await updateJson(this.deps.paths.sites, { sites: [] }, (file) => ({
       sites: [...file.sites, site]
     }));
     this.deps.logger.info("site.create", `\u65B0\u589E\u7AD9\u70B9 ${site.id}`, site.id);
-    return this.view(site, apiKey.length > 0);
+    return this.view(site, { apiKey, mgmt });
   }
   async update(id, input) {
     const body = isPlainObject(input) ? input : {};
@@ -633,44 +808,72 @@ class SiteStore {
     const next = await this.normalizeNew(patch, existing);
     if (next.checkinMode === "http_auto" && existing.checkinMode !== "http_auto") {
       const state = await this.checkinState(id);
-      if (state.days?.[dayKey(this.deps.now())]?.status !== "dry") {
+      const rec = state.days?.[dayKey(this.deps.now())];
+      if (rec?.status !== "dry" && rec?.status !== "ok" && rec?.status !== "manual") {
         throw new ApiError(409, "dry_run_required", "\u5207\u6362\u5230 http_auto \u524D\u5FC5\u987B\u5148\u5B8C\u6210\u4E00\u6B21\u5F53\u65E5 dryRun \u6210\u529F");
       }
     }
     if (next.deployTarget === "both" && existing.deployTarget !== "both" && body.confirmMultiIp !== true) {
-      throw new ApiError(409, "multi_ip_confirm_required", "\u672C\u5730 IP \u4E0E\u7F8E\u56FD\u8FDC\u7AEF IP \u540C\u65F6\u4F7F\u7528\u540C\u4E00\u516C\u76CA\u7AD9 Key\uFF0C\u53EF\u80FD\u89E6\u53D1\u591A IP \u6EE5\u7528\u5C01\u53F7\u3002\u8BF7\u786E\u8BA4\u540E\u518D\u5207\u6362\u3002");
+      throw new ApiError(409, "multi_ip_confirm_required", "\u672C\u5730 IP \u4E0E\u7F8E\u56FD\u8FDC\u7AEF IP \u540C\u65F6\u4F7F\u7528\u540C\u4E00\u7AD9\u70B9 Key\uFF0C\u53EF\u80FD\u89E6\u53D1\u591A IP \u6EE5\u7528\u5C01\u53F7\u3002\u8BF7\u786E\u8BA4\u540E\u518D\u5207\u6362\u3002");
     }
     const sites = await this.list();
     if (sites.some((s) => s.id !== id && s.remoteId === next.remoteId)) {
       throw new ApiError(409, "remote_id_exists", `remoteId ${next.remoteId} \u5DF2\u88AB\u5360\u7528`);
     }
+    const credentialPatch = hasCredentialPatch(body);
+    let cred = await this.credential(id);
+    if (credentialPatch) {
+      await this.deps.vault.update((data) => {
+        cred = data.sites[id] ?? {};
+        if (typeof body.apiKey === "string") {
+          const key = body.apiKey.trim();
+          if (key)
+            cred.apiKey = key;
+          else
+            delete cred.apiKey;
+        }
+        if (body.clearApiKey === true)
+          delete cred.apiKey;
+        const mgmt = mgmtFromBody(body);
+        if (mgmt) {
+          const merged = { ...cred.mgmt ?? {} };
+          if (mgmt.accessToken !== undefined)
+            merged.accessToken = mgmt.accessToken || undefined;
+          if (mgmt.cookie !== undefined)
+            merged.cookie = mgmt.cookie || undefined;
+          if (mgmt.userId !== undefined)
+            merged.userId = mgmt.userId || undefined;
+          merged.updatedAt = new Date(this.deps.now()).toISOString();
+          if (merged.accessToken || merged.cookie || merged.userId)
+            cred.mgmt = merged;
+          else
+            delete cred.mgmt;
+        }
+        if (body.clearMgmt === true)
+          delete cred.mgmt;
+        cred.updatedAt = new Date(this.deps.now()).toISOString();
+        if (cred.apiKey || cred.mgmt)
+          data.sites[id] = cred;
+        else
+          delete data.sites[id];
+        return data;
+      });
+      delete next.authStatus;
+    }
     await updateJson(this.deps.paths.sites, { sites: [] }, (file) => ({
       sites: file.sites.map((s) => s.id === id ? next : s)
     }));
-    let hasKey = false;
-    await this.deps.vault.with(async (data) => {
-      if (typeof body.apiKey === "string") {
-        if (body.apiKey.trim())
-          data.siteKeys[id] = body.apiKey.trim();
-        else
-          delete data.siteKeys[id];
-        await this.deps.vault.write(data);
-      }
-      hasKey = !!data.siteKeys[id];
-    });
     this.deps.logger.info("site.update", `\u66F4\u65B0\u7AD9\u70B9 ${id}`, id);
-    return this.view(next, hasKey);
+    return this.view(next, cred);
   }
   async remove(id) {
     await this.require(id);
     await updateJson(this.deps.paths.sites, { sites: [] }, (file) => ({
       sites: file.sites.filter((s) => s.id !== id)
     }));
-    await this.deps.vault.with(async (data) => {
-      if (data.siteKeys[id]) {
-        delete data.siteKeys[id];
-        await this.deps.vault.write(data);
-      }
+    await this.deps.vault.update((data) => {
+      delete data.sites[id];
+      return data;
     });
     await updateJson(this.deps.paths.checkins, { sites: {} }, (file) => {
       const sites = { ...file.sites };
@@ -679,51 +882,102 @@ class SiteStore {
     });
     this.deps.logger.info("site.remove", `\u5220\u9664\u7AD9\u70B9 ${id}`, id);
   }
-  async view(site, hasKey) {
+  async markAuth(id, flag) {
+    await this.require(id);
+    await updateJson(this.deps.paths.sites, { sites: [] }, (file) => ({
+      sites: file.sites.map((s) => {
+        if (s.id !== id)
+          return s;
+        const next = { ...s };
+        if (flag)
+          next.authStatus = flag;
+        else
+          delete next.authStatus;
+        return next;
+      })
+    }));
+  }
+  async view(site, cred) {
+    const credentials = cred ?? await this.credential(site.id);
     const state = await this.checkinState(site.id);
     const today = dayKey(this.deps.now());
     const record = state.days?.[today];
+    const status = record?.status === "ok" ? "ok" : record?.status === "manual" ? "manual" : record?.status === "fail" ? "fail" : "none";
+    const hasMgmt = !!(credentials.mgmt?.accessToken || credentials.mgmt?.cookie);
+    const hasApiKey = !!credentials.apiKey;
     return {
       ...site,
-      hasKey,
+      hasKey: hasMgmt || hasApiKey,
+      hasMgmt,
+      hasApiKey,
+      authState: authStateOf(site, hasMgmt, hasApiKey),
       checkin: {
         today,
-        status: record?.status === "ok" ? "ok" : record?.status === "fail" ? "fail" : "none",
+        status,
         streak: state.streak ?? 0,
         lastOkDay: state.lastDay ?? null,
         lastFailDay: lastFailDay(state),
         dryRunOkToday: record?.status === "dry"
-      }
+      },
+      remoteEligible: false
     };
   }
   async views() {
     const sites = await this.list();
-    return Promise.all(sites.map(async (site) => {
-      const hasKey = await this.hasKey(site.id);
-      return this.view(site, hasKey);
-    }));
+    const batch = await this.readCredentialBatch();
+    return Promise.all(sites.map((site) => this.view(site, batch[site.id])));
   }
-  async withKey(id, fn) {
-    await this.require(id);
-    return this.deps.vault.with(async (data) => {
-      const key = data.siteKeys[id] ?? "";
-      if (!key)
-        throw new ApiError(400, "missing_key", `\u7AD9\u70B9 ${id} \u672A\u4FDD\u5B58 API Key`);
-      return fn(key);
-    });
+  async credential(id) {
+    return this.deps.vault.with((data) => cloneCredential(data.sites[id]));
   }
-  async hasKey(id) {
-    return this.deps.vault.with((data) => !!data.siteKeys[id]);
+  async readCredentialBatch() {
+    return this.deps.vault.with((data) => JSON.parse(JSON.stringify(data.sites ?? {})));
   }
   async readVault(fn) {
     return this.deps.vault.with(fn);
   }
-  async updateVault(fn) {
-    return this.deps.vault.with(async (data) => {
-      const result = await fn(data);
-      await this.deps.vault.write(data);
-      return result;
+  async withMgmt(id, fn) {
+    await this.require(id);
+    return this.deps.vault.with((data) => {
+      const mgmt = data.sites[id]?.mgmt;
+      if (!mgmt?.accessToken && !mgmt?.cookie) {
+        throw new ApiError(409, "mgmt_missing", `\u7AD9\u70B9 ${id} \u6CA1\u6709\u7BA1\u7406\u51ED\u636E\uFF1B\u8BF7\u5148\u767B\u5F55\u6216\u7C98\u8D34 cURL`);
+      }
+      return fn(mgmt);
     });
+  }
+  async withApiKey(id, fn) {
+    await this.require(id);
+    return this.deps.vault.with((data) => {
+      const key = data.sites[id]?.apiKey;
+      if (!key)
+        throw new ApiError(409, "api_key_missing", `\u7AD9\u70B9 ${id} \u6CA1\u6709 API Key\uFF1B\u8BF7\u5148\u83B7\u53D6`);
+      return fn(key);
+    });
+  }
+  async withSiteAuth(id, fn) {
+    await this.require(id);
+    return this.deps.vault.with((data) => {
+      const cred = credentialOf(data.sites[id]);
+      if (!cred)
+        throw new ApiError(409, "credential_missing", `\u7AD9\u70B9 ${id} \u6CA1\u6709\u53EF\u7528\u51ED\u636E\uFF1B\u8BF7\u5148\u767B\u5F55\u6216\u7C98\u8D34 cURL`);
+      return fn(cred);
+    });
+  }
+  async withKey(id, fn) {
+    return this.withApiKey(id, fn);
+  }
+  async hasKey(id) {
+    const cred = await this.credential(id);
+    return !!cred.apiKey || !!cred.mgmt?.accessToken || !!cred.mgmt?.cookie;
+  }
+  async updateVault(fn) {
+    let result;
+    await this.deps.vault.update(async (data) => {
+      result = await fn(data);
+      return data;
+    });
+    return result;
   }
   async checkinState(id) {
     const file = await readJson(this.deps.paths.checkins, { sites: {} });
@@ -756,7 +1010,7 @@ class SiteStore {
     }
     const proto = pick(body.proto ?? existing?.proto ?? "openai", PROTO_SET, "proto");
     const siteType = pick(body.siteType ?? existing?.siteType ?? "new-api", SITE_TYPE_SET, "siteType");
-    const checkinMode = pick(body.checkinMode ?? existing?.checkinMode ?? "manual_only", CHECKIN_MODE_SET, "checkinMode");
+    const checkinMode = normalizeCheckinMode(body.checkinMode ?? existing?.checkinMode ?? "manual_link");
     const deployTarget = pick(body.deployTarget ?? existing?.deployTarget ?? "local_only", DEPLOY_TARGET_SET, "deployTarget");
     const remoteIdRaw = body.remoteId ?? existing?.remoteId ?? REMOTE_ID_MAP[id] ?? id;
     const remoteId = String(remoteIdRaw);
@@ -767,6 +1021,7 @@ class SiteStore {
     if (!(quotaPerUsd > 0))
       throw new ApiError(400, "invalid_quota", "quotaPerUsd \u5FC5\u987B\u4E3A\u6B63\u6570");
     const checkinPath = sanitizePath(body.checkinPath ?? existing?.checkinPath ?? "/api/user/sign_in");
+    const checkinPage = sanitizePath(body.checkinPage ?? existing?.checkinPage ?? "/console/personal");
     const userIdRaw = body.userId ?? existing?.userId;
     const userId = userIdRaw === undefined || userIdRaw === null || String(userIdRaw).trim() === "" ? undefined : String(userIdRaw).trim();
     const nowIso = new Date(this.deps.now()).toISOString();
@@ -782,7 +1037,9 @@ class SiteStore {
       deployTarget,
       quotaPerUsd,
       checkinPath,
+      checkinPage,
       ...userId ? { userId } : {},
+      ...existing?.authStatus ? { authStatus: existing.authStatus } : {},
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso
     };
@@ -803,15 +1060,12 @@ class SiteStore {
         report.expandedPseudo.push(String(entry?.id ?? entry));
       }
     } else if (isPlainObject(pseudo)) {
-      for (const [key, entry] of Object.entries(pseudo)) {
-        const value = isPlainObject(entry) ? { id: key, ...entry } : { id: key };
-        candidates.push({ raw: value, pseudo: true });
-        report.expandedPseudo.push(key);
+      for (const [id, entry] of Object.entries(pseudo)) {
+        candidates.push({ raw: { id, ...isPlainObject(entry) ? entry : {} }, pseudo: true });
+        report.expandedPseudo.push(id);
       }
-    } else if (pseudo !== undefined) {
-      report.ignoredFields["no_daily_checkin"] = ["\u5E94\u4E3A\u6570\u7EC4\u6216\u5BF9\u8C61"];
     }
-    const allowed = new Set([
+    const known = new Set([
       "id",
       "remoteId",
       "name",
@@ -821,28 +1075,28 @@ class SiteStore {
       "siteType",
       "proto",
       "checkinMode",
+      "checkinPath",
+      "checkinPage",
       "deployTarget",
       "quotaPerUsd",
-      "checkinPath",
       "userId",
       "apiKey",
-      "confirmMultiIp"
+      "accessToken",
+      "cookie",
+      "mgmt"
     ]);
-    for (const { raw, pseudo: isPseudo } of candidates) {
-      if (!isPlainObject(raw)) {
-        report.skipped.push(String(raw));
-        continue;
-      }
+    for (const { raw: rawValue, pseudo: isPseudo } of candidates) {
+      const raw = isPlainObject(rawValue) ? rawValue : {};
       const id = String(raw.id ?? "").trim();
       if (!ID_RE.test(id)) {
-        report.skipped.push(`${id || "(no id)"}: id \u975E\u6CD5`);
+        report.skipped.push(`${id || "(\u7A7A id)"}: id \u975E\u6CD5`);
         continue;
       }
       if (taken.has(id)) {
         report.skipped.push(`${id}: \u5DF2\u5B58\u5728\uFF0C\u4E0D\u8986\u76D6`);
         continue;
       }
-      const unknown = Object.keys(raw).filter((k) => !allowed.has(k));
+      const unknown = Object.keys(raw).filter((k) => !known.has(k));
       if (unknown.length)
         report.ignoredFields[id] = unknown;
       const originRaw = raw.origin ?? raw.url ?? raw.baseUrl;
@@ -859,7 +1113,7 @@ class SiteStore {
       const siteType = SITE_TYPE_SET.has(String(raw.siteType)) ? String(raw.siteType) : "new-api";
       const deployTarget = DEPLOY_TARGET_SET.has(String(raw.deployTarget)) ? String(raw.deployTarget) : "local_only";
       if (deployTarget === "both") {
-        report.skipped.push(`${id}: deployTarget=both \u9700\u4EBA\u683C\u5316\u786E\u8BA4\uFF0C\u5BFC\u5165\u4E0D\u81EA\u52A8\u91C7\u7528`);
+        report.skipped.push(`${id}: deployTarget=both \u987B\u4EBA\u5DE5\u786E\u8BA4\uFF0C\u5BFC\u5165\u4E0D\u81EA\u52A8\u91C7\u7528`);
         continue;
       }
       const remoteIdRaw = String(raw.remoteId ?? REMOTE_ID_MAP[id] ?? id);
@@ -871,10 +1125,10 @@ class SiteStore {
         report.skipped.push(`${id}: remoteId ${remoteIdRaw} \u5DF2\u5B58\u5728\uFF0C\u4E0D\u8986\u76D6`);
         continue;
       }
-      let importedMode = isPseudo ? "none" : CHECKIN_MODE_SET.has(String(raw.checkinMode)) ? String(raw.checkinMode) : "manual_only";
+      let importedMode = isPseudo ? "none" : normalizeCheckinMode(raw.checkinMode);
       if (importedMode === "http_auto") {
-        importedMode = "manual_only";
-        (report.ignoredFields[id] ??= []).push("checkinMode: http_auto \u9700\u5148\u5F53\u65E5 dryRun\uFF0C\u5DF2\u5BFC\u5165\u4E3A manual_only");
+        importedMode = "manual_link";
+        (report.ignoredFields[id] ??= []).push("checkinMode: http_auto \u9700\u5148\u5F53\u65E5 dryRun\uFF0C\u5DF2\u5BFC\u5165\u4E3A manual_link");
       }
       const nowIso = new Date(this.deps.now()).toISOString();
       const site = {
@@ -889,16 +1143,24 @@ class SiteStore {
         deployTarget,
         quotaPerUsd: numberOr(raw.quotaPerUsd, 500000),
         checkinPath: sanitizePath(raw.checkinPath ?? "/api/user/sign_in"),
+        checkinPage: sanitizePath(raw.checkinPage ?? "/console/personal"),
         createdAt: nowIso,
         updatedAt: nowIso
       };
       if (typeof raw.userId === "string" && raw.userId.trim())
         site.userId = raw.userId.trim();
-      const apiKey = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
-      if (apiKey) {
-        await this.deps.vault.with(async (data) => {
-          data.siteKeys[id] = apiKey;
-          await this.deps.vault.write(data);
+      const apiKey = stringValue(raw.apiKey);
+      const mgmt = mgmtFromBody(raw);
+      if (apiKey || mgmt) {
+        await this.deps.vault.update((data) => {
+          const cred = {};
+          if (apiKey)
+            cred.apiKey = apiKey;
+          if (mgmt)
+            cred.mgmt = { ...mgmt, updatedAt: nowIso };
+          cred.updatedAt = nowIso;
+          data.sites[id] = cred;
+          return data;
         });
       }
       await updateJson(this.deps.paths.sites, { sites: [] }, (file) => ({
@@ -912,6 +1174,43 @@ class SiteStore {
     return report;
   }
 }
+function authStateOf(site, hasMgmt, hasApiKey) {
+  if (site.authStatus === "needs_relogin")
+    return "needs_relogin";
+  if (site.authStatus === "apikey_invalid")
+    return "apikey_invalid";
+  if (hasMgmt)
+    return "ok";
+  return "unauthenticated";
+}
+function mgmtFromBody(body) {
+  const source = isPlainObject(body.mgmt) ? body.mgmt : body;
+  const accessToken = stringValue(source.accessToken);
+  const cookie = stringValue(source.cookie);
+  const userId = stringValue(source.userId) || stringValue(body.userId);
+  if (!accessToken && !cookie && !userId)
+    return null;
+  return {
+    ...accessToken ? { accessToken } : {},
+    ...cookie ? { cookie } : {},
+    ...userId ? { userId } : {}
+  };
+}
+function hasCredentialPatch(body) {
+  return typeof body.apiKey === "string" || body.clearApiKey === true || body.clearMgmt === true || isPlainObject(body.mgmt) || body.accessToken !== undefined || body.cookie !== undefined;
+}
+function cloneCredential(cred) {
+  return JSON.parse(JSON.stringify(cred ?? {}));
+}
+function credentialOf(entry) {
+  if (!entry)
+    return null;
+  if (entry.mgmt?.accessToken || entry.mgmt?.cookie)
+    return { kind: "mgmt", mgmt: entry.mgmt };
+  if (entry.apiKey)
+    return { kind: "apiKey", key: entry.apiKey };
+  return null;
+}
 function lastFailDay(state) {
   const days = Object.entries(state.days ?? {}).filter(([, rec]) => rec.status === "fail").map(([day]) => day).sort();
   return days.at(-1) ?? null;
@@ -922,20 +1221,22 @@ function pick(value, allowed, field) {
     throw new ApiError(400, `invalid_${field}`, `${field} \u53D6\u503C\u975E\u6CD5\uFF1A${v}`);
   return v;
 }
-function cleanName(value) {
-  return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80);
-}
 function numberOr(value, fallback) {
   const n = typeof value === "number" ? value : Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
+function cleanName(value) {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80);
+}
 function sanitizePath(value) {
   const raw = String(value ?? "").trim();
-  if (!raw)
-    return "/api/user/sign_in";
-  if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("://"))
-    return "/api/user/sign_in";
+  if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\") || raw.includes("..")) {
+    return "/";
+  }
   return raw.slice(0, 200);
+}
+function stringValue(value) {
+  return typeof value === "string" ? value.trim() : "";
 }
 
 // src/shared/lock.ts
@@ -1047,14 +1348,14 @@ function diagnostic(outcome) {
   if (outcome.error && !outcome.status)
     return outcome.error;
   if (outcome.redirected) {
-    return `\u7AD9\u70B9\u8FD4\u56DE ${outcome.status} \u91CD\u5B9A\u5411${outcome.location ? ` \u2192 ${outcome.location}` : ""}\uFF0C\u672A\u8DDF\u968F\uFF1B\u82E5\u4E3A\u767B\u5F55/\u98CE\u63A7\u8DF3\u8F6C\uFF0C\u8BF7\u628A\u7B7E\u5230\u6A21\u5F0F\u5207\u56DE manual_only`;
+    return `\u7AD9\u70B9\u8FD4\u56DE ${outcome.status} \u91CD\u5B9A\u5411${outcome.location ? ` \u2192 ${outcome.location}` : ""}\uFF0C\u672A\u8DDF\u968F\uFF1B\u82E5\u4E3A\u767B\u5F55/\u98CE\u63A7\u8DF3\u8F6C\uFF0C\u8BF7\u628A\u7B7E\u5230\u6A21\u5F0F\u5207\u56DE manual_link`;
   }
   if (outcome.status === 401)
     return "401 \u9274\u6743\u5931\u8D25\uFF1AKey \u65E0\u6548\u3001\u8FC7\u671F\u6216\u8BE5\u63A5\u53E3\u9700\u8981\u7F51\u9875\u767B\u5F55\u6001";
   if (outcome.status === 403)
     return "403 \u88AB\u62D2\u7EDD\uFF1AKey \u65E0\u6743\u9650\u6216\u89E6\u53D1\u4E86\u7AD9\u70B9\u98CE\u63A7";
   if (outcome.challenge)
-    return "\u68C0\u6D4B\u5230 JavaScript/WAF \u6311\u6218\uFF0C\u7EAF HTTP \u65E0\u6CD5\u5B8C\u6210\uFF1B\u8BF7\u628A\u7B7E\u5230\u6A21\u5F0F\u5207\u56DE manual_only";
+    return "\u68C0\u6D4B\u5230 JavaScript/WAF \u6311\u6218\uFF0C\u7EAF HTTP \u65E0\u6CD5\u5B8C\u6210\uFF1B\u8BF7\u628A\u7B7E\u5230\u6A21\u5F0F\u5207\u56DE manual_link";
   if (outcome.status === 429)
     return "429 \u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5";
   if (outcome.status >= 500)
@@ -1070,7 +1371,7 @@ function parseJsonBody(body) {
 }
 
 // src/service/checkin.ts
-function authHeaders(site, key) {
+function apiKeyHeaders(site, key) {
   const headers = {
     Accept: "application/json",
     Authorization: `Bearer ${key}`
@@ -1079,20 +1380,35 @@ function authHeaders(site, key) {
     headers["New-Api-User"] = site.userId;
   return headers;
 }
-async function fetchSelf(ctx, site, key) {
-  const url = `${site.origin}/api/user/self`;
-  const outcome = await httpRequest(url, {
+function mgmtHeaders(site, mgmt) {
+  const headers = { Accept: "application/json" };
+  if (mgmt.accessToken)
+    headers.Authorization = `Bearer ${mgmt.accessToken}`;
+  if (mgmt.cookie)
+    headers.Cookie = mgmt.cookie;
+  const userId = mgmt.userId ?? site.userId;
+  if (userId)
+    headers["New-Api-User"] = userId;
+  return headers;
+}
+function credentialHeaders(site, cred) {
+  return cred.kind === "mgmt" ? mgmtHeaders(site, cred.mgmt) : apiKeyHeaders(site, cred.key);
+}
+async function fetchSelf(ctx, site, cred) {
+  const outcome = await httpRequest(`${site.origin}/api/user/self`, {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: authHeaders(site, key)
+    headers: credentialHeaders(site, cred)
   });
   return { outcome, json: parseJsonBody(outcome.body) };
 }
-async function getBalance(ctx, site, key) {
-  const { outcome, json } = await fetchSelf(ctx, site, key);
+async function getBalance(ctx, site, cred) {
+  const { outcome, json } = await fetchSelf(ctx, site, cred);
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
-    throw new ApiError(502, "balance_failed", diag ?? `\u4F59\u989D\u63A5\u53E3\u8FD4\u56DE ${outcome.status}`);
+    throw new ApiError(502, "balance_failed", diag ?? `\u4F59\u989D\u63A5\u53E3\u8FD4\u56DE ${outcome.status}`, {
+      status: outcome.status
+    });
   }
   const data = extractData(json);
   const quota = numberField(data, "quota");
@@ -1104,25 +1420,29 @@ async function getBalance(ctx, site, key) {
     usedQuota: used,
     remainingUsd: quota / perUsd,
     usedUsd: used / perUsd,
-    fetchedAt: new Date(ctx.now()).toISOString()
+    fetchedAt: new Date(ctx.now()).toISOString(),
+    source: cred.kind
   };
 }
-async function getTokens(ctx, site, key) {
+async function getTokens(ctx, site, cred) {
   const outcome = await httpRequest(`${site.origin}/api/token/?p=1&size=100`, {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: authHeaders(site, key)
+    headers: credentialHeaders(site, cred)
   });
   const diag = diagnostic(outcome);
-  if (!outcome.ok || diag)
-    throw new ApiError(502, "tokens_failed", diag ?? `Token \u63A5\u53E3\u8FD4\u56DE ${outcome.status}`);
+  if (!outcome.ok || diag) {
+    throw new ApiError(502, "tokens_failed", diag ?? `Token \u63A5\u53E3\u8FD4\u56DE ${outcome.status}`, {
+      status: outcome.status
+    });
+  }
   const parsed = parseJsonBody(outcome.body);
   const data = extractData(parsed);
   const items = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : [];
   return items.map((item) => {
     const rawKey = String(item?.key ?? "");
     return {
-      id: item?.id,
+      id: item?.id ?? null,
       name: String(item?.name ?? ""),
       maskedKey: rawKey ? maskForDisplay(rawKey) : "",
       remainQuota: nullableNumber(item?.remain_quota),
@@ -1131,129 +1451,203 @@ async function getTokens(ctx, site, key) {
     };
   });
 }
-async function dryRunSite(ctx, site) {
-  return ctx.store.withKey(site.id, (key) => dryRunWithKey(ctx, site, key));
+async function getTokenKey(ctx, site, cred, tokenId) {
+  if (!/^\d+$/.test(tokenId))
+    throw new ApiError(400, "token_id_invalid", "tokenId \u5FC5\u987B\u662F\u6570\u5B57");
+  const outcome = await httpRequest(`${site.origin}/api/token/${tokenId}`, {
+    fetchImpl: ctx.fetchImpl,
+    timeoutMs: ctx.settings.checkinTimeoutMs,
+    headers: credentialHeaders(site, cred)
+  });
+  const diag = diagnostic(outcome);
+  if (!outcome.ok || diag) {
+    throw new ApiError(502, "token_key_failed", diag ?? `Token \u8BE6\u60C5\u63A5\u53E3\u8FD4\u56DE ${outcome.status}`, {
+      status: outcome.status
+    });
+  }
+  const data = extractData(parseJsonBody(outcome.body));
+  const key = String(data?.key ?? "").trim();
+  if (!key)
+    throw new ApiError(404, "token_key_missing", "\u8BE5 Token \u6CA1\u6709\u53EF\u8BFB\u53D6\u7684 Key");
+  return key;
 }
-async function dryRunWithKey(ctx, site, key) {
-  {
-    const { outcome } = await fetchSelf(ctx, site, key);
+async function dryRunSite(ctx, site) {
+  return ctx.store.withSiteAuth(site.id, (cred) => dryRunWithCredential(ctx, site, cred));
+}
+async function dryRunWithCredential(ctx, site, cred) {
+  const { outcome } = await fetchSelf(ctx, site, cred);
+  const diag = diagnostic(outcome);
+  const today = dayKey(ctx.now());
+  if (!outcome.ok || diag) {
+    await record(ctx, site, today, "fail", "dryrun", diag ?? `HTTP ${outcome.status}`, true);
+    return {
+      ok: false,
+      siteId: site.id,
+      day: today,
+      status: "fail",
+      streak: (await ctx.store.checkinState(site.id)).streak,
+      dryRun: true,
+      idempotent: false,
+      message: diag ?? `dryRun \u5931\u8D25\uFF1AHTTP ${outcome.status}`,
+      httpStatus: outcome.status
+    };
+  }
+  const state = await record(ctx, site, today, "dry", "dryrun", undefined, true);
+  return {
+    ok: true,
+    siteId: site.id,
+    day: today,
+    status: "dry",
+    streak: state.streak,
+    dryRun: true,
+    idempotent: false,
+    message: "dryRun \u6210\u529F\uFF08\u4EC5\u8BF7\u6C42 /api/user/self\uFF0C\u672A\u8C03\u7528\u7B7E\u5230\u63A5\u53E3\uFF09",
+    httpStatus: outcome.status
+  };
+}
+async function httpCheckin(ctx, site, source, note) {
+  if (site.checkinMode !== "http_auto") {
+    throw new ApiError(409, "checkin_mode_requires_other_flow", `\u8BE5\u7AD9\u70B9 checkinMode=${site.checkinMode}\uFF0C\u4E0D\u80FD\u6267\u884C HTTP \u7B7E\u5230`);
+  }
+  const today = dayKey(ctx.now());
+  const before = await ctx.store.checkinState(site.id);
+  if (isDone(before.days?.[today]?.status)) {
+    return {
+      ok: true,
+      siteId: site.id,
+      day: today,
+      status: before.days[today].status === "manual" ? "manual" : "ok",
+      streak: before.streak,
+      dryRun: false,
+      idempotent: true,
+      message: "\u4ECA\u65E5\u5DF2\u7B7E\u5230\uFF0C\u5E42\u7B49\u8DF3\u8FC7"
+    };
+  }
+  return ctx.store.withSiteAuth(site.id, (cred) => httpCheckinWithCredential(ctx, site, cred, source, note));
+}
+async function httpCheckinWithCredential(ctx, site, cred, source, note) {
+  const today = dayKey(ctx.now());
+  const before = await ctx.store.checkinState(site.id);
+  if (isDone(before.days?.[today]?.status)) {
+    return {
+      ok: true,
+      siteId: site.id,
+      day: today,
+      status: before.days[today].status === "manual" ? "manual" : "ok",
+      streak: before.streak,
+      dryRun: false,
+      idempotent: true,
+      message: "\u4ECA\u65E5\u5DF2\u7B7E\u5230\uFF0C\u5E42\u7B49\u8DF3\u8FC7"
+    };
+  }
+  const url = `${site.origin}${site.checkinPath ?? "/api/user/sign_in"}`;
+  const outcome = await httpRequest(url, {
+    fetchImpl: ctx.fetchImpl,
+    method: "POST",
+    timeoutMs: ctx.settings.checkinTimeoutMs,
+    headers: { ...credentialHeaders(site, cred), "Content-Type": "application/json" },
+    body: "{}"
+  });
+  const diag = diagnostic(outcome);
+  const parsed = parseJsonBody(outcome.body);
+  const apiFailure = apiSaysFailed(parsed);
+  const ok = outcome.ok && !diag && !apiFailure;
+  const message = ok ? "\u7B7E\u5230\u6210\u529F" : diag ?? (apiFailure ? `\u7AD9\u70B9\u8FD4\u56DE\u5931\u8D25\uFF1A${apiFailure}` : `\u7B7E\u5230\u63A5\u53E3\u8FD4\u56DE HTTP ${outcome.status}`);
+  const state = await record(ctx, site, today, ok ? "ok" : "fail", source, ok ? note : message, false);
+  if (ok)
+    ctx.logger.info("checkin.ok", `\u7AD9\u70B9 ${site.id} \u7B7E\u5230\u6210\u529F\uFF08${source}\uFF09`, site.id);
+  else
+    ctx.logger.warn("checkin.fail", `\u7AD9\u70B9 ${site.id} \u7B7E\u5230\u5931\u8D25\uFF1A${message}`, site.id);
+  return {
+    ok,
+    siteId: site.id,
+    day: today,
+    status: ok ? "ok" : "fail",
+    streak: state.streak,
+    dryRun: false,
+    idempotent: false,
+    message,
+    httpStatus: outcome.status
+  };
+}
+async function confirmBrowserCheckin(ctx, site, note) {
+  if (site.checkinMode !== "browser_assist") {
+    throw new ApiError(409, "checkin_mode_not_browser", `\u8BE5\u7AD9\u70B9 checkinMode=${site.checkinMode}\uFF0C\u4E0D\u662F browser_assist`);
+  }
+  return ctx.store.withSiteAuth(site.id, async (cred) => {
+    const { outcome, json } = await fetchSelf(ctx, site, cred);
     const diag = diagnostic(outcome);
     const today = dayKey(ctx.now());
     if (!outcome.ok || diag) {
-      await record(ctx, site, today, "fail", "dryrun", diag ?? `HTTP ${outcome.status}`, true);
-      return {
-        ok: false,
-        siteId: site.id,
-        day: today,
-        status: "fail",
-        streak: (await ctx.store.checkinState(site.id)).streak,
-        dryRun: true,
-        idempotent: false,
-        message: diag ?? `dryRun \u5931\u8D25\uFF1AHTTP ${outcome.status}`,
-        httpStatus: outcome.status
-      };
+      throw new ApiError(502, "browser_confirm_failed", diag ?? `\u786E\u8BA4\u5931\u8D25\uFF1AHTTP ${outcome.status}`, {
+        status: outcome.status
+      });
     }
-    const state = await record(ctx, site, today, "dry", "dryrun", undefined, true);
+    const confirmed = detectSelfCheckin(json, today);
+    const status = confirmed ? "ok" : "manual";
+    const state = await record(ctx, site, today, status, "browser", note, false);
+    ctx.logger.info("checkin.browser", `\u7AD9\u70B9 ${site.id} \u6D4F\u89C8\u5668\u7B7E\u5230\u5DF2${confirmed ? "\u81EA\u52A8\u786E\u8BA4" : "\u4EBA\u5DE5\u786E\u8BA4"}`, site.id);
     return {
       ok: true,
       siteId: site.id,
       day: today,
-      status: "dry",
-      streak: state.streak,
-      dryRun: true,
-      idempotent: false,
-      message: "dryRun \u6210\u529F\uFF08\u4EC5\u8BF7\u6C42 /api/user/self\uFF0C\u672A\u8C03\u7528\u7B7E\u5230\u63A5\u53E3\uFF09",
-      httpStatus: outcome.status
-    };
-  }
-}
-async function httpCheckin(ctx, site, source, note) {
-  const today = dayKey(ctx.now());
-  const before = await ctx.store.checkinState(site.id);
-  if (before.days?.[today]?.status === "ok") {
-    return {
-      ok: true,
-      siteId: site.id,
-      day: today,
-      status: "ok",
-      streak: before.streak,
-      dryRun: false,
-      idempotent: true,
-      message: "\u4ECA\u65E5\u5DF2\u7B7E\u5230\uFF0C\u5E42\u7B49\u8DF3\u8FC7"
-    };
-  }
-  return ctx.store.withKey(site.id, (key) => httpCheckinWithKey(ctx, site, key, source, note));
-}
-async function httpCheckinWithKey(ctx, site, key, source, note) {
-  const today = dayKey(ctx.now());
-  const before = await ctx.store.checkinState(site.id);
-  if (before.days?.[today]?.status === "ok") {
-    return {
-      ok: true,
-      siteId: site.id,
-      day: today,
-      status: "ok",
-      streak: before.streak,
-      dryRun: false,
-      idempotent: true,
-      message: "\u4ECA\u65E5\u5DF2\u7B7E\u5230\uFF0C\u5E42\u7B49\u8DF3\u8FC7"
-    };
-  }
-  {
-    const url = `${site.origin}${site.checkinPath ?? "/api/user/sign_in"}`;
-    const outcome = await httpRequest(url, {
-      fetchImpl: ctx.fetchImpl,
-      method: "POST",
-      timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: { ...authHeaders(site, key), "Content-Type": "application/json" },
-      body: "{}"
-    });
-    const diag = diagnostic(outcome);
-    const parsed = parseJsonBody(outcome.body);
-    const apiFailure = apiSaysFailed(parsed);
-    const ok = outcome.ok && !diag && !apiFailure;
-    const message = ok ? "\u7B7E\u5230\u6210\u529F" : diag ?? (apiFailure ? `\u7AD9\u70B9\u8FD4\u56DE\u5931\u8D25\uFF1A${apiFailure}` : `\u7B7E\u5230\u63A5\u53E3\u8FD4\u56DE HTTP ${outcome.status}`);
-    const state = await record(ctx, site, today, ok ? "ok" : "fail", source, ok ? note : message, false);
-    if (ok)
-      ctx.logger.info("checkin.ok", `\u7AD9\u70B9 ${site.id} \u7B7E\u5230\u6210\u529F\uFF08${source}\uFF09`, site.id);
-    else
-      ctx.logger.warn("checkin.fail", `\u7AD9\u70B9 ${site.id} \u7B7E\u5230\u5931\u8D25\uFF1A${message}`, site.id);
-    return {
-      ok,
-      siteId: site.id,
-      day: today,
-      status: ok ? "ok" : "fail",
+      status,
       streak: state.streak,
       dryRun: false,
       idempotent: false,
-      message,
+      message: confirmed ? "\u6D4F\u89C8\u5668\u7B7E\u5230\u5DF2\u786E\u8BA4\uFF08\u7AD9\u5185\u72B6\u6001\u663E\u793A\u4ECA\u65E5\u5DF2\u7B7E\u5230\uFF09" : "\u6D4F\u89C8\u5668\u7B7E\u5230\u5DF2\u786E\u8BA4\uFF08\u7AD9\u70B9\u672A\u66B4\u9732\u7B7E\u5230\u72B6\u6001\uFF0C\u8BB0\u4E3A\u4EBA\u5DE5\uFF09",
       httpStatus: outcome.status
     };
-  }
+  });
+}
+function detectSelfCheckin(parsed, today) {
+  const data = extractData(parsed);
+  if (!data || typeof data !== "object")
+    return false;
+  const obj = data;
+  const flags = [
+    obj.checked_in_today,
+    obj.check_in_today,
+    obj.is_checked_in,
+    obj.today_signed_in,
+    obj.sign_in_today,
+    obj.checkin?.checked_in_today,
+    obj.checkin?.today
+  ];
+  if (flags.some((v) => v === true))
+    return true;
+  const dates = [
+    obj.checkin_date,
+    obj.check_in_date,
+    obj.last_checkin_date,
+    obj.last_sign_in_date,
+    obj.checkin?.date
+  ];
+  return dates.some((v) => typeof v === "string" && v.slice(0, 10) === today);
 }
 async function manualPunch(ctx, site, note) {
   const today = dayKey(ctx.now());
   const state = await ctx.store.checkinState(site.id);
   const existing = state.days?.[today];
-  if (existing?.status === "ok") {
+  if (isDone(existing?.status)) {
     return {
       ok: true,
       siteId: site.id,
       day: today,
-      status: "ok",
+      status: existing.status === "manual" ? "manual" : "ok",
       streak: state.streak,
       dryRun: false,
       idempotent: true,
       message: "\u4ECA\u65E5\u5DF2\u6253\u5361\uFF0C\u5E42\u7B49"
     };
   }
-  const next = await record(ctx, site, today, "ok", "manual", note, false);
+  const next = await record(ctx, site, today, "manual", "manual", note, false);
   ctx.logger.info("checkin.manual", `\u7AD9\u70B9 ${site.id} \u4EBA\u5DE5\u6253\u5361`, site.id);
   return {
     ok: true,
     siteId: site.id,
     day: today,
-    status: "ok",
+    status: "manual",
     streak: next.streak,
     dryRun: false,
     idempotent: false,
@@ -1264,15 +1658,14 @@ async function record(ctx, site, today, status, source, note, preserveStreak) {
   const current = await ctx.store.checkinState(site.id);
   const days = { ...current.days };
   const prev = days[today];
-  if (prev?.status === "ok" && status !== "ok") {
+  if (isDone(prev?.status) && !isDone(status))
     return current;
-  }
   const at = new Date(ctx.now()).toISOString();
-  if (status === "dry" && prev?.status === "ok")
+  if (status === "dry" && isDone(prev?.status))
     return current;
   let streak = current.streak;
   let lastDay = current.lastDay;
-  if (status === "ok") {
+  if (isDone(status)) {
     if (lastDay === today) {
       streak = current.streak;
     } else if (lastDay && dayDiff(lastDay, today) === 1) {
@@ -1292,6 +1685,9 @@ async function record(ctx, site, today, status, source, note, preserveStreak) {
   await ctx.store.writeCheckinState(site.id, next);
   return next;
 }
+function isDone(status) {
+  return status === "ok" || status === "manual";
+}
 async function startupCatchup(ctx) {
   const lock = await acquireCheckinLock(ctx.paths.lock, { now: ctx.now });
   if (!lock) {
@@ -1303,29 +1699,29 @@ async function startupCatchup(ctx) {
   let failed = 0;
   try {
     const sites = await ctx.store.list();
-    const targets = sites.filter((s) => s.checkinMode === "http_auto");
+    const targets = sites.filter((s) => s.checkinMode === "http_auto" && s.authStatus !== "needs_relogin");
     if (!targets.length)
       return { skipped: false, checked: 0, ok: 0, failed: 0 };
     const today = dayKey(ctx.now());
-    const keys = await ctx.store.readVault((d) => ({ ...d.siteKeys }));
+    const creds = await ctx.store.readCredentialBatch();
     try {
       for (const site of targets) {
         try {
           const state = await ctx.store.checkinState(site.id);
           const rec = state.days?.[today];
-          if (rec?.status === "ok")
+          if (isDone(rec?.status))
             continue;
           if (rec?.status === "fail") {
             ctx.logger.info("checkin.catchup", `\u7AD9\u70B9 ${site.id} \u4ECA\u65E5\u5DF2\u5931\u8D25\uFF0C\u81EA\u52A8\u8865\u7B7E\u4E0D\u91CD\u8BD5`, site.id);
             continue;
           }
-          const key = keys[site.id];
-          if (!key) {
-            ctx.logger.warn("checkin.catchup", `\u7AD9\u70B9 ${site.id} \u65E0 Key\uFF0C\u8DF3\u8FC7`, site.id);
+          const cred = credentialOf2(creds[site.id]);
+          if (!cred) {
+            ctx.logger.warn("checkin.catchup", `\u7AD9\u70B9 ${site.id} \u65E0\u51ED\u636E\uFF0C\u8DF3\u8FC7`, site.id);
             continue;
           }
           checked++;
-          const result = await httpCheckinWithKey(ctx, site, key, "auto");
+          const result = await httpCheckinWithCredential(ctx, site, cred, "auto");
           if (result.ok)
             ok++;
           else
@@ -1336,13 +1732,27 @@ async function startupCatchup(ctx) {
         }
       }
     } finally {
-      for (const k of Object.keys(keys))
-        delete keys[k];
+      for (const entry of Object.values(creds)) {
+        if (entry.mgmt) {
+          delete entry.mgmt.accessToken;
+          delete entry.mgmt.cookie;
+        }
+        delete entry.apiKey;
+      }
     }
     return { skipped: false, checked, ok, failed };
   } finally {
     await lock.release();
   }
+}
+function credentialOf2(entry) {
+  if (!entry)
+    return null;
+  if (entry.mgmt?.accessToken || entry.mgmt?.cookie)
+    return { kind: "mgmt", mgmt: entry.mgmt };
+  if (entry.apiKey)
+    return { kind: "apiKey", key: entry.apiKey };
+  return null;
 }
 function extractData(parsed) {
   if (parsed && typeof parsed === "object") {
@@ -1384,8 +1794,8 @@ function maskForDisplay(raw) {
 }
 
 // src/service/balance.ts
-async function balanceFor(ctx, site, key) {
-  const current = await getBalance(ctx, site, key);
+async function balanceFor(ctx, site, cred) {
+  const current = await getBalance(ctx, site, cred);
   const today = dayKey(ctx.now());
   const file = await readJson(ctx.paths.balances, { sites: {} });
   const prev = file.sites?.[site.id]?.days?.[today];
@@ -1412,8 +1822,9 @@ function round6(n) {
   return Math.round(n * 1e6) / 1e6;
 }
 
-// src/service/probe.ts
-function probeHeaders(proto, key) {
+// src/service/catalog.ts
+import { readFile as readFile4 } from "fs/promises";
+function catalogHeaders(proto, key) {
   if (proto === "anthropic") {
     return { "x-api-key": key, "anthropic-version": "2023-06-01", Accept: "application/json" };
   }
@@ -1422,182 +1833,161 @@ function probeHeaders(proto, key) {
   }
   return { Authorization: `Bearer ${key}`, Accept: "application/json" };
 }
-async function modelsUrl(proto, baseUrl) {
+function modelsUrl(proto, baseUrl) {
   const base = baseUrl.replace(/\/+$/, "");
   if (proto === "gemini") {
     return base.endsWith("/v1beta") ? [`${base}/models`] : [`${base}/v1beta/models`];
   }
   return [`${base}/models`, `${base}/v1/models`];
 }
-async function listModels(ctx, site, key, opts = {}) {
-  const urls = await modelsUrl(site.proto, site.baseUrl);
+async function fetchModels(ctx, site, key, opts = {}) {
+  const urls = modelsUrl(site.proto, site.baseUrl);
   let lastDiag = "";
   let lastStatus = 0;
   for (const url of urls) {
     const outcome = await httpRequest(url, {
       fetchImpl: ctx.fetchImpl,
       timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: probeHeaders(site.proto, key)
+      headers: catalogHeaders(site.proto, key)
     });
     lastStatus = outcome.status;
     const diag = diagnostic(outcome);
     if (outcome.ok && !diag) {
-      const models = parseModels(site.proto, parseJsonBody(outcome.body));
+      const models = parseModels(parseJsonBody(outcome.body));
+      const ok = models.length > 0;
       if (opts.record !== false) {
-        await recordHealth(ctx.paths.health, site.id, (h) => ({
-          ...h,
-          healthy: false,
-          lastOkAt: new Date(ctx.now()).toISOString(),
-          lastAttemptAt: new Date(ctx.now()).toISOString(),
+        await recordCatalog(ctx.paths.catalog, site.id, {
+          ok,
           models,
-          lastError: undefined
-        }));
+          fetchedAt: new Date(ctx.now()).toISOString(),
+          lastStatus: outcome.status,
+          lastError: ok ? undefined : "\u6A21\u578B\u5217\u8868\u4E3A\u7A7A"
+        });
       }
-      ctx.logger.info("probe.models", `\u7AD9\u70B9 ${site.id} \u62C9\u53D6\u6A21\u578B ${models.length} \u4E2A`, site.id);
-      return models;
+      if (ok)
+        ctx.logger.info("catalog.models", `\u7AD9\u70B9 ${site.id} \u62C9\u53D6\u6A21\u578B ${models.length} \u4E2A`, site.id);
+      return { ok, models, status: outcome.status, message: ok ? "\u6A21\u578B\u76EE\u5F55\u5DF2\u66F4\u65B0" : "\u6A21\u578B\u5217\u8868\u4E3A\u7A7A" };
     }
     lastDiag = diag ?? `HTTP ${outcome.status}`;
     if (outcome.status !== 404)
       break;
   }
+  const message = lastDiag || `HTTP ${lastStatus}`;
   if (opts.record !== false) {
-    await recordHealth(ctx.paths.health, site.id, (h) => ({
-      ...h,
-      lastAttemptAt: new Date(ctx.now()).toISOString(),
-      lastError: redact(lastDiag || `HTTP ${lastStatus}`).slice(0, 300)
-    }));
+    await recordCatalog(ctx.paths.catalog, site.id, {
+      ok: false,
+      models: [],
+      fetchedAt: new Date(ctx.now()).toISOString(),
+      lastStatus,
+      lastError: redact(message).slice(0, 300)
+    });
   }
-  throw new ApiError(502, "models_failed", `\u6A21\u578B\u5217\u8868\u5931\u8D25\uFF1A${lastDiag || `HTTP ${lastStatus}`}`);
+  return { ok: false, models: [], status: lastStatus, message: `\u6A21\u578B\u5217\u8868\u5931\u8D25\uFF1A${message}` };
 }
-async function probeSite(ctx, site, key, model) {
-  const limit = ctx.settings.probeLimitPerHour;
-  const now = ctx.now();
-  await enforceRateLimit(ctx.paths.probes, site.id, limit, now);
-  const health = (await readHealth(ctx.paths.health))[site.id];
-  let useModel = model?.trim() || health?.models?.[0];
-  if (!useModel) {
-    const models = await listModels(ctx, site, key);
-    useModel = models[0];
+async function getCatalog(ctx, siteId) {
+  const file = await readCatalog(ctx.paths);
+  return viewOf(file.sites[siteId]);
+}
+async function readCatalog(paths) {
+  let raw;
+  try {
+    raw = await readFile4(paths.catalog, "utf8");
+  } catch (err) {
+    if (err?.code !== "ENOENT")
+      throw err;
+    const migrated = await migrateProbes(paths);
+    if (migrated)
+      return migrated;
+    return { sites: {} };
   }
-  if (!useModel)
-    throw new ApiError(502, "no_model", "\u7AD9\u70B9\u6CA1\u6709\u53EF\u7528\u6A21\u578B\uFF0C\u65E0\u6CD5\u63A2\u6D3B");
-  const request = buildProbeRequest(site, useModel, key);
-  const outcome = await httpRequest(request.url, {
-    fetchImpl: ctx.fetchImpl,
-    method: "POST",
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: request.headers,
-    body: JSON.stringify(request.body)
-  });
-  const diag = diagnostic(outcome);
-  const zeroed = detectsZero(outcome.body, outcome.status);
-  const ok = outcome.ok && !diag && !zeroed;
-  const message = ok ? "\u63A2\u6D3B\u6210\u529F" : zeroed ? "\u63A2\u6D3B\u663E\u793A\u989D\u5EA6/\u4F59\u989D\u4E0D\u8DB3\uFF0C\u5DF2\u6807\u8BB0\u5F52\u96F6" : diag ?? `\u63A2\u6D3B\u5931\u8D25\uFF1AHTTP ${outcome.status}`;
-  await recordHealth(ctx.paths.health, site.id, (h) => ({
-    ...h,
-    healthy: ok ? true : zeroed ? false : h.healthy,
-    lastAttemptAt: new Date(now).toISOString(),
-    ...ok ? { lastOkAt: new Date(now).toISOString(), zeroed: false, lastError: undefined } : {},
-    ...zeroed ? { zeroed: true } : {},
-    ...!ok && !zeroed ? { lastError: redact(message).slice(0, 300) } : {}
+  if (!raw.trim())
+    return { sites: {} };
+  try {
+    const parsed = JSON.parse(raw);
+    return { sites: { ...parsed.sites ?? {} }, migratedFrom: parsed.migratedFrom };
+  } catch {
+    return { sites: {} };
+  }
+}
+async function migrateProbes(paths) {
+  let raw;
+  try {
+    raw = await readFile4(paths.legacyProbes, "utf8");
+  } catch {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const sites = {};
+  for (const [id, entry] of Object.entries(parsed?.sites ?? {})) {
+    const models = Array.isArray(entry?.models) ? entry.models.map((m) => String(m?.id ?? m?.name ?? m)).filter(Boolean).slice(0, 500) : [];
+    const fetchedAt = typeof entry?.lastOkAt === "string" ? entry.lastOkAt : typeof entry?.fetchedAt === "string" ? entry.fetchedAt : new Date(0).toISOString();
+    sites[id] = {
+      ok: models.length > 0,
+      models,
+      fetchedAt,
+      ...models.length ? {} : { lastError: "\u7531 probes.json \u8FC1\u79FB\uFF0C\u539F\u6587\u4EF6\u4E0D\u542B\u6A21\u578B\u5217\u8868" }
+    };
+  }
+  const catalog = { sites, migratedFrom: "probes.json" };
+  await writeJsonAtomic(paths.catalog, catalog);
+  return catalog;
+}
+async function recordCatalog(path, siteId, entry) {
+  await updateJson(path, { sites: {} }, (file) => ({
+    ...file,
+    sites: { ...file.sites, [siteId]: entry }
   }));
-  if (ok)
-    ctx.logger.info("probe.ok", `\u7AD9\u70B9 ${site.id} \u63A2\u6D3B\u6210\u529F (${useModel})`, site.id);
-  else
-    ctx.logger.warn("probe.fail", `\u7AD9\u70B9 ${site.id} \u63A2\u6D3B\u5931\u8D25\uFF1A${message}`, site.id);
-  return { ok, model: useModel, status: outcome.status, message };
 }
-function healthView(h, now) {
-  const base = h ?? {
-    healthy: false,
-    lastOkAt: null,
-    lastAttemptAt: null,
-    zeroed: false,
-    models: []
-  };
-  const healthy = !base.zeroed && isIsoWithin(base.lastOkAt, now, DAY_MS);
-  return { ...base, healthy };
-}
-async function readHealth(paths) {
-  const file = await readJson(paths.health, { sites: {} });
-  return file.sites ?? {};
-}
-async function getHealth(ctx, siteId) {
-  const h = (await readHealth(ctx.paths))[siteId];
-  return healthView(h, ctx.now());
-}
-async function recordHealth(path, siteId, fn) {
-  await updateJson(path, { sites: {} }, (file) => {
-    const prev = file.sites[siteId] ?? {
-      healthy: false,
-      lastOkAt: null,
-      lastAttemptAt: null,
-      zeroed: false,
-      models: []
-    };
-    return { sites: { ...file.sites, [siteId]: fn(prev) } };
-  });
-}
-async function enforceRateLimit(path, siteId, limit, now) {
-  let retryAfter = 0;
-  await updateJson(path, { sites: {} }, (file) => {
-    const entry = file.sites[siteId] ?? { times: [] };
-    const recent = entry.times.map((t) => Date.parse(t)).filter((t) => Number.isFinite(t) && now - t < HOUR_MS);
-    if (recent.length >= limit) {
-      const oldest = Math.min(...recent);
-      retryAfter = Math.max(1, Math.ceil((oldest + HOUR_MS - now) / 1000));
-      throw new ApiError(429, "probe_rate_limited", `\u8BE5\u7AD9\u70B9\u6BCF\u5C0F\u65F6\u6700\u591A\u63A2\u6D3B ${limit} \u6B21\uFF0C\u8BF7 ${retryAfter} \u79D2\u540E\u518D\u8BD5`, {
-        retryAfter
-      });
-    }
-    recent.push(now);
-    return {
-      sites: { ...file.sites, [siteId]: { times: recent.map((t) => new Date(t).toISOString()) } }
-    };
-  });
-}
-function buildProbeRequest(site, model, key) {
-  const base = site.baseUrl.replace(/\/+$/, "");
-  if (site.proto === "anthropic") {
-    return {
-      url: `${base}/messages`,
-      headers: { ...probeHeaders("anthropic", key), "content-type": "application/json" },
-      body: { model, max_tokens: 1, messages: [{ role: "user", content: "ping" }] }
-    };
-  }
-  if (site.proto === "gemini") {
-    const root = base.endsWith("/v1beta") ? base : `${base}/v1beta`;
-    return {
-      url: `${root}/models/${encodeURIComponent(model.replace(/^models\//, ""))}:generateContent`,
-      headers: { ...probeHeaders("gemini", key), "content-type": "application/json" },
-      body: {
-        contents: [{ parts: [{ text: "ping" }] }],
-        generationConfig: { maxOutputTokens: 1 }
-      }
-    };
-  }
-  const root = /\/v\d+$/.test(base) ? base : `${base}/v1`;
+function catalogView(entry) {
   return {
-    url: `${root}/chat/completions`,
-    headers: { ...probeHeaders("openai", key), "content-type": "application/json" },
-    body: { model, messages: [{ role: "user", content: "ping" }], max_tokens: 1, stream: false }
+    ok: !!entry?.ok,
+    models: Array.isArray(entry?.models) ? entry.models : [],
+    fetchedAt: entry?.fetchedAt ?? null,
+    lastError: entry?.lastError,
+    lastStatus: entry?.lastStatus
   };
 }
-function parseModels(proto, parsed) {
+function viewOf(entry) {
+  return catalogView(entry);
+}
+function isRemoteEligible(site, opts) {
+  if (site.deployTarget === "local_only")
+    return false;
+  if (!opts.hasApiKey)
+    return false;
+  if (site.authStatus === "apikey_invalid")
+    return false;
+  const catalog = opts.catalog;
+  if (!catalog?.ok || !catalog.models?.length)
+    return false;
+  if (opts.balance) {
+    if (!opts.balance.ok)
+      return false;
+    if (opts.balance.remainingUsd <= 0)
+      return false;
+  }
+  return true;
+}
+function assertApiKeyFound(key, siteId) {
+  if (!key)
+    throw new ApiError(409, "api_key_missing", `\u7AD9\u70B9 ${siteId} \u6CA1\u6709 API Key\uFF1B\u8BF7\u5148\u767B\u5F55\u6216\u7C98\u8D34 cURL \u83B7\u53D6`);
+  return key;
+}
+function parseModels(parsed) {
   if (!parsed || typeof parsed !== "object")
     return [];
   const obj = parsed;
   const arr = Array.isArray(obj.data) ? obj.data : Array.isArray(obj.models) ? obj.models : [];
   return arr.map((m) => String(m?.id ?? m?.name ?? "").replace(/^models\//, "")).filter(Boolean).slice(0, 500);
 }
-function detectsZero(body, status) {
-  if (status >= 200 && status < 300)
-    return false;
-  return /insufficient|quota|balance|\u4F59\u989D|\u989D\u5EA6\u4E0D\u8DB3|\u4F59\u989D\u4E0D\u8DB3|exceeded/i.test(body);
-}
 
 // src/service/magpie.ts
-import { readFile as readFile4 } from "fs/promises";
+import { readFile as readFile5 } from "fs/promises";
 var ID_LIKE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
 var HOST_LIKE = /[.:]/;
 
@@ -1689,7 +2079,7 @@ ${result.stderr}`).trim() };
     }
     let fixture = {};
     try {
-      fixture = JSON.parse(await readFile4(path, "utf8"));
+      fixture = JSON.parse(await readFile5(path, "utf8"));
     } catch (err) {
       return { code: 1, stdout: "", stderr: `\u6869\u5939\u5177\u8BFB\u53D6\u5931\u8D25\uFF1A${err?.message ?? err}` };
     }
@@ -1831,12 +2221,12 @@ async function openSshTunnel(settings) {
     "ServerAliveInterval=15",
     sshHost
   ];
-  const Bun = globalThis.Bun;
-  if (!Bun?.spawn)
+  const Bun2 = globalThis.Bun;
+  if (!Bun2?.spawn)
     throw new ApiError(500, "tunnel_unsupported", "\u5F53\u524D\u8FD0\u884C\u65F6\u4E0D\u80FD\u542F\u52A8 ssh \u8FDB\u7A0B");
   let proc;
   try {
-    proc = Bun.spawn({
+    proc = Bun2.spawn({
       cmd: ["ssh", ...args],
       stdin: "ignore",
       stdout: "ignore",
@@ -1998,6 +2388,1570 @@ function compareVersionsDesc(a, b) {
   return a.localeCompare(b);
 }
 
+// src/service/curl.ts
+var WARNING = {
+  unsupported: "\u65E0\u6CD5\u8BC6\u522B\u7684\u8F93\u5165\u683C\u5F0F\uFF1A\u8BF7\u7C98\u8D34 cURL \u6216 fetch(...) \u7247\u6BB5",
+  noUrl: "\u672A\u627E\u5230\u7AD9\u70B9 URL\uFF08\u9700\u8981 http/https \u5730\u5740\uFF09",
+  badUrl: "\u7AD9\u70B9 URL \u65E0\u6548\uFF0C\u5DF2\u5FFD\u7565",
+  insecure: "\u7AD9\u70B9\u5FC5\u987B\u4F7F\u7528 https\uFF08\u4EC5\u672C\u673A\u56DE\u73AF\u5730\u5740\u5141\u8BB8 http \u8C03\u8BD5\uFF09",
+  noCredentials: "\u672A\u53D1\u73B0 Cookie\u3001\u8BBF\u95EE\u4EE4\u724C\u6216 API Key",
+  authMaybeMgmt: "Authorization \u53EF\u80FD\u662F\u7BA1\u7406\u4EE4\u724C",
+  authOtherScheme: "Authorization \u4E0D\u662F Bearer \u4EE4\u724C\uFF0C\u5DF2\u5FFD\u7565",
+  fetchUrlLiteral: "fetch \u7684 URL \u4E0D\u662F\u53EF\u89E3\u6790\u7684\u5B57\u7B26\u4E32\u5B57\u9762\u91CF",
+  fetchUrlTemplate: "fetch URL \u5305\u542B\u6A21\u677F\u63D2\u503C\uFF0C\u65E0\u6CD5\u89E3\u6790",
+  fetchHeaders: "\u65E0\u6CD5\u89E3\u6790 fetch \u7684 headers\uFF0C\u4EC5\u652F\u6301\u5BF9\u8C61\u3001\u6570\u7EC4\u6216 new Headers(...)",
+  templateValue: "headers \u5305\u542B\u6A21\u677F\u63D2\u503C\uFF0C\u90E8\u5206\u503C\u53EF\u80FD\u65E0\u6CD5\u4F7F\u7528"
+};
+var KNOWN_BODY_KEYS = new Set([
+  "cookie",
+  "authorization",
+  "x-api-key",
+  "new-api-user",
+  "x-user-id"
+]);
+function warn(d, message) {
+  if (!d.warnings.includes(message))
+    d.warnings.push(message);
+}
+function applyHeader(d, rawName, rawValue) {
+  const name = rawName.trim().toLowerCase();
+  const value = rawValue.trim();
+  if (!name || name.startsWith(":"))
+    return;
+  if (name === "cookie") {
+    if (value && !d.cookie)
+      d.cookie = value;
+    return;
+  }
+  if (name === "authorization") {
+    const bearer = /^bearer\s+(.+)$/i.exec(value);
+    if (bearer) {
+      const token = bearer[1].trim();
+      if (token) {
+        if (!d.accessToken)
+          d.accessToken = token;
+        if (/^sk-/i.test(token))
+          warn(d, WARNING.authMaybeMgmt);
+      }
+    } else if (value) {
+      warn(d, WARNING.authOtherScheme);
+    }
+    return;
+  }
+  if (name === "x-api-key") {
+    if (value && d.apiKey === undefined)
+      d.apiKey = value;
+    return;
+  }
+  if (name === "new-api-user") {
+    if (value && d.newApiUser === undefined)
+      d.newApiUser = value;
+    return;
+  }
+  if (name === "x-user-id") {
+    if (value && d.xUserId === undefined)
+      d.xUserId = value;
+  }
+}
+function applyHeaderToken(d, raw) {
+  const idx = raw.indexOf(":");
+  if (idx <= 0)
+    return;
+  applyHeader(d, raw.slice(0, idx), raw.slice(idx + 1));
+}
+function setCookie(d, value) {
+  if (value && !d.cookie)
+    d.cookie = value;
+}
+function isWindowsCmd(text) {
+  return /\^\r?\n/.test(text) || /\^"/.test(text);
+}
+function preprocessWindowsCmd(text) {
+  return text.replace(/\^"/g, '"').replace(/\^[ \t]*\r?\n/g, " ").replace(/\r\n/g, `
+`);
+}
+var ANSI_ESCAPES = {
+  n: `
+`,
+  r: "\r",
+  t: "\t",
+  b: "\b",
+  f: "\f",
+  v: "\v",
+  "0": "\x00",
+  "\\": "\\",
+  "'": "'",
+  '"': '"'
+};
+function tokenizeShell(input, cmd) {
+  const tokens = [];
+  let cur = "";
+  let has = false;
+  let mode = "none";
+  let i = 0;
+  const push = () => {
+    if (has) {
+      tokens.push(cur);
+      cur = "";
+      has = false;
+    }
+  };
+  while (i < input.length) {
+    const ch = input[i];
+    if (mode === "single") {
+      if (ch === "'") {
+        mode = "none";
+        i++;
+      } else {
+        cur += ch;
+        i++;
+        has = true;
+      }
+      continue;
+    }
+    if (mode === "double" || mode === "ansi") {
+      if (ch === "\\") {
+        const next = input[i + 1];
+        if (next === undefined) {
+          i++;
+          continue;
+        }
+        if (next === `
+`) {
+          i += 2;
+          continue;
+        }
+        if (next === "\r") {
+          i += input[i + 2] === `
+` ? 3 : 2;
+          continue;
+        }
+        if (mode === "double") {
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            cur += next;
+            i += 2;
+            has = true;
+            continue;
+          }
+          cur += "\\";
+          cur += next;
+          i += 2;
+          has = true;
+          continue;
+        }
+        if (next in ANSI_ESCAPES) {
+          cur += ANSI_ESCAPES[next];
+          i += 2;
+          has = true;
+          continue;
+        }
+        if (next === "x") {
+          const hex = input.slice(i + 2, i + 4);
+          if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+            cur += String.fromCharCode(parseInt(hex, 16));
+            i += 4;
+            has = true;
+            continue;
+          }
+        }
+        cur += next;
+        i += 2;
+        has = true;
+        continue;
+      }
+      const closing = mode === "double" ? '"' : "'";
+      if (ch === closing) {
+        if (cmd && mode === "double" && input[i + 1] === '"') {
+          cur += '"';
+          i += 2;
+          has = true;
+          continue;
+        }
+        mode = "none";
+        i++;
+        continue;
+      }
+      cur += ch;
+      i++;
+      has = true;
+      continue;
+    }
+    if (ch === "'") {
+      mode = "single";
+      i++;
+      has = true;
+      continue;
+    }
+    if (ch === '"') {
+      mode = "double";
+      i++;
+      has = true;
+      continue;
+    }
+    if (ch === "$" && input[i + 1] === "'") {
+      mode = "ansi";
+      i += 2;
+      has = true;
+      continue;
+    }
+    if (ch === "\\" && !cmd) {
+      const next = input[i + 1];
+      if (next === undefined) {
+        i++;
+        continue;
+      }
+      if (next === `
+`) {
+        i += 2;
+        continue;
+      }
+      if (next === "\r") {
+        i += input[i + 2] === `
+` ? 3 : 2;
+        continue;
+      }
+      cur += next;
+      i += 2;
+      has = true;
+      continue;
+    }
+    if (cmd && ch === "^") {
+      const next = input[i + 1];
+      if (next === undefined) {
+        i++;
+        continue;
+      }
+      if (next === `
+`) {
+        i += 2;
+        continue;
+      }
+      if (next === "\r") {
+        i += input[i + 2] === `
+` ? 3 : 2;
+        continue;
+      }
+      cur += next;
+      i += 2;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      push();
+      i++;
+      continue;
+    }
+    cur += ch;
+    i++;
+    has = true;
+  }
+  push();
+  return tokens;
+}
+var VALUE_FLAGS = new Set([
+  "-o",
+  "--output",
+  "-A",
+  "--user-agent",
+  "-e",
+  "--referer",
+  "-x",
+  "--proxy",
+  "--proxy-user",
+  "-U",
+  "-u",
+  "--user",
+  "-m",
+  "--max-time",
+  "--connect-timeout",
+  "-T",
+  "--upload-file",
+  "-w",
+  "--write-out",
+  "-X",
+  "--request",
+  "-c",
+  "--cookie-jar",
+  "-E",
+  "--cert",
+  "--cert-type",
+  "--key",
+  "--key-type",
+  "--pass",
+  "--cacert",
+  "--capath",
+  "--resolve",
+  "--connect-to",
+  "--interface",
+  "--local-port",
+  "--retry",
+  "--retry-delay",
+  "--retry-max-time",
+  "--limit-rate",
+  "--max-filesize",
+  "--http-version",
+  "--dns-servers",
+  "--tls-max",
+  "--ciphers",
+  "--engine",
+  "--form",
+  "-F",
+  "--form-string",
+  "--url-query",
+  "--header-file",
+  "--oauth2-bearer",
+  "--proto",
+  "--proto-redir"
+]);
+var DATA_FLAGS = new Set([
+  "-d",
+  "--data",
+  "--data-raw",
+  "--data-binary",
+  "--data-urlencode",
+  "--json",
+  "--json-file"
+]);
+var DATA_FLAG_NAMES = [
+  "--data",
+  "--data-raw",
+  "--data-binary",
+  "--data-urlencode",
+  "--json",
+  "--json-file"
+];
+function scanBody(d, body) {
+  const text = body.trim();
+  if (!text)
+    return;
+  if (text.startsWith("{") || text.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(text);
+      const objects = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of objects) {
+        if (!item || typeof item !== "object" || Array.isArray(item))
+          continue;
+        for (const [key, value] of Object.entries(item)) {
+          if (!KNOWN_BODY_KEYS.has(key.toLowerCase()))
+            continue;
+          if (typeof value === "string" || typeof value === "number") {
+            applyHeader(d, key, String(value));
+          }
+        }
+      }
+      return;
+    } catch {}
+  }
+  const re = /(?:^|[?&\s,;{])\s*["']?(cookie|authorization|x-api-key|new-api-user|x-user-id)["']?\s*[:=]\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s&,;}]+)/gi;
+  for (const match of text.matchAll(re)) {
+    let value = match[2];
+    if (value.startsWith('"') && value.endsWith('"') || value.startsWith("'") && value.endsWith("'")) {
+      value = value.slice(1, -1);
+    }
+    applyHeader(d, match[1], value);
+  }
+}
+function parseCurl(text) {
+  const d = { warnings: [] };
+  const cmd = isWindowsCmd(text);
+  const tokens = tokenizeShell(cmd ? preprocessWindowsCmd(text) : text, cmd);
+  let start = 0;
+  const curlIndex = tokens.findIndex((t) => /^(?:.*[\\/])?curl(?:\.exe)?$/i.test(t));
+  if (curlIndex >= 0)
+    start = curlIndex + 1;
+  for (let i = start;i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token === "-H" || token === "--header") {
+      const value = tokens[++i];
+      if (value !== undefined)
+        applyHeaderToken(d, value);
+      continue;
+    }
+    if (token.startsWith("--header=")) {
+      applyHeaderToken(d, token.slice("--header=".length));
+      continue;
+    }
+    if (!token.startsWith("--") && token.startsWith("-H") && token.length > 2) {
+      applyHeaderToken(d, token.slice(2));
+      continue;
+    }
+    if (token === "-b" || token === "--cookie") {
+      setCookie(d, tokens[++i]);
+      continue;
+    }
+    if (token.startsWith("--cookie=")) {
+      setCookie(d, token.slice("--cookie=".length));
+      continue;
+    }
+    if (!token.startsWith("--") && token.startsWith("-b") && token.length > 2) {
+      setCookie(d, token.slice(2));
+      continue;
+    }
+    if (token === "--url") {
+      const value = tokens[++i];
+      if (value && d.url === undefined)
+        d.url = value;
+      continue;
+    }
+    if (token.startsWith("--url=")) {
+      if (d.url === undefined)
+        d.url = token.slice("--url=".length);
+      continue;
+    }
+    if (DATA_FLAGS.has(token)) {
+      const value = tokens[++i];
+      if (value)
+        scanBody(d, value);
+      continue;
+    }
+    let dataInline;
+    for (const flag of DATA_FLAG_NAMES) {
+      if (token.startsWith(flag + "=")) {
+        dataInline = token.slice(flag.length + 1);
+        break;
+      }
+    }
+    if (dataInline !== undefined) {
+      scanBody(d, dataInline);
+      continue;
+    }
+    if (!token.startsWith("--") && token.startsWith("-d") && token.length > 2) {
+      scanBody(d, token.slice(2));
+      continue;
+    }
+    if (VALUE_FLAGS.has(token)) {
+      i++;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      continue;
+    }
+    if (d.url === undefined && /^https?:\/\//i.test(token))
+      d.url = token;
+  }
+  return d;
+}
+var SIMPLE_ESCAPES = {
+  n: `
+`,
+  r: "\r",
+  t: "\t",
+  b: "\b",
+  f: "\f",
+  v: "\v",
+  "0": "\x00"
+};
+function readJsString(src, start) {
+  const quote = src[start];
+  if (quote !== '"' && quote !== "'" && quote !== "`")
+    return null;
+  let out = "";
+  let interpolated = false;
+  let i = start + 1;
+  while (i < src.length) {
+    const ch = src[i];
+    if (quote === "`" && ch === "$" && src[i + 1] === "{") {
+      interpolated = true;
+      const close = findMatching(src, i + 1, "{", "}");
+      if (close === -1) {
+        out += src.slice(i);
+        return { value: out, end: src.length, interpolated };
+      }
+      out += src.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = src[i + 1];
+      if (next === undefined) {
+        i++;
+        break;
+      }
+      if (next === `
+`) {
+        i += 2;
+        continue;
+      }
+      if (next === "\r") {
+        i += src[i + 2] === `
+` ? 3 : 2;
+        continue;
+      }
+      if (next === "x") {
+        const hex = src.slice(i + 2, i + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 4;
+          continue;
+        }
+      }
+      if (next === "u") {
+        if (src[i + 2] === "{") {
+          const close = src.indexOf("}", i + 3);
+          const hex = close === -1 ? "" : src.slice(i + 3, close);
+          if (/^[0-9a-fA-F]{1,6}$/.test(hex)) {
+            out += String.fromCodePoint(parseInt(hex, 16));
+            i = close + 1;
+            continue;
+          }
+        } else {
+          const hex = src.slice(i + 2, i + 6);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+            out += String.fromCharCode(parseInt(hex, 16));
+            i += 6;
+            continue;
+          }
+        }
+      }
+      if (next in SIMPLE_ESCAPES) {
+        out += SIMPLE_ESCAPES[next];
+        i += 2;
+        continue;
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    if (ch === quote)
+      return { value: out, end: i + 1, interpolated };
+    out += ch;
+    i++;
+  }
+  return { value: out, end: src.length, interpolated };
+}
+function skipSpaceAndComments(src, start) {
+  let i = start;
+  while (i < src.length) {
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf(`
+`, i + 2);
+      i = nl === -1 ? src.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      i = end === -1 ? src.length : end + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+function findMatching(src, openIndex, openChar, closeChar) {
+  let depth = 0;
+  let i = openIndex;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const s = readJsString(src, i);
+      i = s ? s.end : i + 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf(`
+`, i + 2);
+      i = nl === -1 ? src.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      i = end === -1 ? src.length : end + 2;
+      continue;
+    }
+    if (ch === openChar)
+      depth++;
+    else if (ch === closeChar) {
+      depth--;
+      if (depth === 0)
+        return i;
+    }
+    i++;
+  }
+  return -1;
+}
+function findTopLevelComma(src) {
+  let depth = 0;
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const s = readJsString(src, i);
+      i = s ? s.end : i + 1;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{")
+      depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth === 0)
+        return -1;
+      depth--;
+    } else if (ch === "," && depth === 0)
+      return i;
+    i++;
+  }
+  return -1;
+}
+function findProperty(src, key) {
+  const wanted = key.toLowerCase();
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const s = readJsString(src, i);
+      if (!s) {
+        i++;
+        continue;
+      }
+      const after = skipSpaceAndComments(src, s.end);
+      if (s.value.trim().toLowerCase() === wanted && src[after] === ":")
+        return after + 1;
+      i = s.end;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf(`
+`, i + 2);
+      i = nl === -1 ? src.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      i = end === -1 ? src.length : end + 2;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i;
+      while (j < src.length && /[A-Za-z0-9_$]/.test(src[j]))
+        j++;
+      const ident = src.slice(i, j);
+      if (ident.toLowerCase() === wanted) {
+        const after = skipSpaceAndComments(src, j);
+        if (src[after] === ":")
+          return after + 1;
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return -1;
+}
+function skipToNextEntry(src, start) {
+  let depth = 0;
+  let i = start;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const s = readJsString(src, i);
+      i = s ? s.end : i + 1;
+      continue;
+    }
+    if (ch === "{" || ch === "[" || ch === "(")
+      depth++;
+    else if (ch === "}" || ch === "]" || ch === ")") {
+      if (depth === 0)
+        return i;
+      depth--;
+    } else if (ch === "," && depth === 0)
+      return i;
+    i++;
+  }
+  return i;
+}
+function parseHeadersObject(src, start) {
+  const pairs = [];
+  let interpolated = false;
+  let i = start + 1;
+  while (i < src.length) {
+    i = skipSpaceAndComments(src, i);
+    if (i >= src.length)
+      break;
+    if (src[i] === "}")
+      break;
+    if (src[i] === ",") {
+      i++;
+      continue;
+    }
+    if (src.startsWith("...", i)) {
+      i = skipToNextEntry(src, i + 3);
+      if (src[i] === ",")
+        i++;
+      continue;
+    }
+    let key = "";
+    if (src[i] === '"' || src[i] === "'" || src[i] === "`") {
+      const s = readJsString(src, i);
+      if (!s)
+        break;
+      key = s.value;
+      if (s.interpolated)
+        interpolated = true;
+      i = s.end;
+    } else {
+      const keyStart = i;
+      while (i < src.length && !/[\s:,{}]/.test(src[i]))
+        i++;
+      key = src.slice(keyStart, i);
+    }
+    i = skipSpaceAndComments(src, i);
+    if (src[i] !== ":") {
+      i = skipToNextEntry(src, i);
+      if (src[i] === ",")
+        i++;
+      continue;
+    }
+    i = skipSpaceAndComments(src, i + 1);
+    let value = "";
+    if (src[i] === '"' || src[i] === "'" || src[i] === "`") {
+      const s = readJsString(src, i);
+      if (!s)
+        break;
+      i = s.end;
+      const after = skipSpaceAndComments(src, i);
+      if (s.interpolated || src[after] === "+") {
+        interpolated = true;
+        value = "";
+      } else {
+        value = s.value;
+      }
+    } else if (src[i] === "{" || src[i] === "[") {
+      const closeChar = src[i] === "{" ? "}" : "]";
+      const end = findMatching(src, i, src[i], closeChar);
+      i = end === -1 ? src.length : end + 1;
+      value = "";
+      interpolated = true;
+    } else {
+      const valueStart = i;
+      while (i < src.length && !/[,}]/.test(src[i]))
+        i++;
+      const raw = src.slice(valueStart, i).trim();
+      value = /^-?\d+$/.test(raw) ? raw : "";
+      if (!value)
+        interpolated = true;
+    }
+    if (key && value)
+      pairs.push([key, value]);
+    i = skipSpaceAndComments(src, i);
+    if (src[i] === ",") {
+      i++;
+      continue;
+    }
+    if (src[i] === "}")
+      break;
+    i = skipToNextEntry(src, i);
+    if (src[i] === ",")
+      i++;
+  }
+  return { pairs, interpolated };
+}
+function parseHeadersArray(src, start) {
+  const pairs = [];
+  let interpolated = false;
+  let i = start + 1;
+  while (i < src.length) {
+    i = skipSpaceAndComments(src, i);
+    if (i >= src.length)
+      break;
+    if (src[i] === "]")
+      break;
+    if (src[i] === ",") {
+      i++;
+      continue;
+    }
+    if (src[i] === "[") {
+      const tupleStart = i;
+      let j = skipSpaceAndComments(src, i + 1);
+      const name = readJsString(src, j);
+      if (name) {
+        j = skipSpaceAndComments(src, name.end);
+        if (src[j] === ",") {
+          j = skipSpaceAndComments(src, j + 1);
+          const value = readJsString(src, j);
+          if (value) {
+            if (name.interpolated || value.interpolated)
+              interpolated = true;
+            else if (name.value && value.value)
+              pairs.push([name.value, value.value]);
+          }
+        }
+      }
+      const end = findMatching(src, tupleStart, "[", "]");
+      i = end === -1 ? src.length : end + 1;
+      continue;
+    }
+    if (src[i] === "{") {
+      const obj = parseHeadersObject(src, i);
+      if (obj.interpolated)
+        interpolated = true;
+      const name = obj.pairs.find(([k]) => k.toLowerCase() === "name");
+      const value = obj.pairs.find(([k]) => k.toLowerCase() === "value");
+      if (name && value)
+        pairs.push([name[1], value[1]]);
+      const end = findMatching(src, i, "{", "}");
+      i = end === -1 ? src.length : end + 1;
+      continue;
+    }
+    i = skipToNextEntry(src, i);
+    if (src[i] === ",")
+      i++;
+  }
+  return { pairs, interpolated };
+}
+function parseHeadersValue(src, position) {
+  const i = skipSpaceAndComments(src, position);
+  const wrapped = /^(?:new\s+)?Headers\s*\(/i.exec(src.slice(i));
+  if (wrapped) {
+    const openIndex = i + wrapped[0].length - 1;
+    const closeIndex = findMatching(src, openIndex, "(", ")");
+    if (closeIndex === -1)
+      return null;
+    return parseHeadersValue(src, openIndex + 1);
+  }
+  if (src[i] === "{")
+    return parseHeadersObject(src, i);
+  if (src[i] === "[")
+    return parseHeadersArray(src, i);
+  return null;
+}
+function parseFetch(text) {
+  const d = { warnings: [] };
+  let src = text;
+  if (/fetch\s*\(\s*\\["'`]/.test(src)) {
+    src = src.replace(/\\"/g, '"').replace(/\\'/g, "'").replace(/\\`/g, "`");
+  }
+  const call = /fetch\s*\(/i.exec(src);
+  if (!call) {
+    warn(d, WARNING.unsupported);
+    return d;
+  }
+  const openIndex = call.index + call[0].length - 1;
+  const closeIndex = findMatching(src, openIndex, "(", ")");
+  const args = src.slice(openIndex + 1, closeIndex === -1 ? src.length : closeIndex);
+  let i = skipSpaceAndComments(args, 0);
+  let url = readJsString(args, i);
+  if (!url) {
+    const request = /^new\s+Request\s*\(\s*/i.exec(args.slice(i));
+    if (request) {
+      url = readJsString(args, i + request[0].length);
+    }
+  }
+  if (url) {
+    d.url = url.value;
+    if (url.interpolated)
+      warn(d, WARNING.fetchUrlTemplate);
+  } else {
+    warn(d, WARNING.fetchUrlLiteral);
+  }
+  let rest = "";
+  if (url) {
+    const after = skipSpaceAndComments(args, url.end);
+    if (args[after] === ",")
+      rest = args.slice(after + 1);
+  } else {
+    const comma = findTopLevelComma(args);
+    if (comma >= 0)
+      rest = args.slice(comma + 1);
+  }
+  if (rest) {
+    const headersAt = findProperty(rest, "headers");
+    if (headersAt >= 0) {
+      const headers = parseHeadersValue(rest, headersAt);
+      if (!headers) {
+        warn(d, WARNING.fetchHeaders);
+      } else {
+        for (const [name, value] of headers.pairs)
+          applyHeader(d, name, value);
+        if (headers.interpolated)
+          warn(d, WARNING.templateValue);
+      }
+    }
+  }
+  return d;
+}
+function resolveOrigin(d) {
+  if (!d.url) {
+    warn(d, WARNING.noUrl);
+    return;
+  }
+  let url;
+  try {
+    url = new URL(d.url.trim());
+  } catch {
+    warn(d, WARNING.badUrl);
+    return;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    warn(d, WARNING.badUrl);
+    return;
+  }
+  if (url.username || url.password || !url.hostname) {
+    warn(d, WARNING.badUrl);
+    return;
+  }
+  const { origin, issue } = normalizeOrigin(url.origin);
+  if (!origin) {
+    if (issue && issue.includes("https"))
+      warn(d, WARNING.insecure);
+    else
+      warn(d, WARNING.badUrl);
+    return;
+  }
+  return origin;
+}
+function parseCurlOrFetch(text) {
+  const input = typeof text === "string" ? text : "";
+  if (!input.trim())
+    return { warnings: [WARNING.unsupported] };
+  const trimmed = input.trimStart();
+  const startsFetch = /^(?:await\s+)?fetch\s*\(/i.test(trimmed);
+  const hasFetch = /\bfetch\s*\(/i.test(input);
+  const hasCurl = /(?:^|[\s;])curl(?:\.exe)?(?:\s|$)/i.test(input);
+  let draft;
+  if (startsFetch)
+    draft = parseFetch(input);
+  else if (hasCurl)
+    draft = parseCurl(input);
+  else if (hasFetch)
+    draft = parseFetch(input);
+  else
+    return { warnings: [WARNING.unsupported] };
+  const origin = resolveOrigin(draft);
+  const userId = draft.newApiUser ?? draft.xUserId;
+  if (!draft.cookie && !draft.accessToken && !draft.apiKey) {
+    warn(draft, WARNING.noCredentials);
+  }
+  const result = { warnings: draft.warnings };
+  if (origin)
+    result.origin = origin;
+  if (draft.accessToken)
+    result.accessToken = draft.accessToken;
+  if (draft.cookie)
+    result.cookie = draft.cookie;
+  if (userId)
+    result.userId = userId;
+  if (draft.apiKey)
+    result.apiKey = draft.apiKey;
+  return result;
+}
+
+// src/service/discover.ts
+var DEFAULT_QUOTA_PER_USD = 500000;
+var DEFAULT_CHECKIN_PAGE = "/console/personal";
+var DEFAULT_CHECKIN_PATHS = {
+  "new-api": "/api/user/sign_in",
+  "one-api": "/api/user/sign_in",
+  veloera: "/api/user/sign_in",
+  sub2api: "/api/user/checkin",
+  custom: "/api/user/sign_in"
+};
+var MAX_NAME_LENGTH = 80;
+var MAX_PAGE_LENGTH = 200;
+var MAX_BODY_BYTES = 1048576;
+var NEW_API_MARKERS = ["quota_per_unit", "display_in_currency", "turnstile_check", "checkin_enabled"];
+async function discoverSite(ctx, rawOrigin) {
+  const origin = validateOrigin(rawOrigin);
+  const base = defaultDiscovery(origin);
+  const warnings = base.warnings;
+  const outcome = await httpRequest(`${origin}/api/status`, {
+    fetchImpl: ctx.fetchImpl,
+    timeoutMs: ctx.settings?.checkinTimeoutMs ?? 15000,
+    maxBodyBytes: MAX_BODY_BYTES,
+    headers: { Accept: "application/json" }
+  }).catch((err) => ({
+    status: 0,
+    ok: false,
+    body: "",
+    headers: {},
+    redirected: false,
+    timedOut: false,
+    error: String(err?.message ?? err)
+  }));
+  if (!outcome.ok) {
+    if (outcome.status === 0) {
+      warnings.push(outcome.timedOut ? `\u8BBF\u95EE ${origin}/api/status \u8D85\u65F6\uFF0C\u5DF2\u6309 custom \u5904\u7406` : `\u65E0\u6CD5\u8BBF\u95EE ${origin}/api/status\uFF0C\u5DF2\u6309 custom \u5904\u7406`);
+    } else if (outcome.redirected) {
+      warnings.push(`${origin}/api/status \u8FD4\u56DE ${outcome.status} \u91CD\u5B9A\u5411\uFF08\u672A\u8DDF\u968F\uFF09\uFF0C\u5DF2\u6309 custom \u5904\u7406`);
+    } else {
+      warnings.push(`${origin}/api/status \u8FD4\u56DE HTTP ${outcome.status}\uFF0C\u5DF2\u6309 custom \u5904\u7406`);
+    }
+    return base;
+  }
+  const parsed = parseJsonBody(outcome.body);
+  const data = extractStatusData(parsed);
+  if (!data) {
+    warnings.push(`${origin}/api/status \u672A\u8FD4\u56DE\u53EF\u8BC6\u522B\u7684 JSON\uFF08\u53EF\u80FD\u662F HTML \u6216\u767B\u5F55\u9875\uFF09\uFF0C\u5DF2\u6309 custom \u5904\u7406`);
+    return base;
+  }
+  const siteType = detectSiteType(data);
+  if (siteType === "custom") {
+    warnings.push("\u672A\u80FD\u4ECE /api/status \u8BC6\u522B\u7AD9\u70B9\u7C7B\u578B\uFF0C\u5DF2\u6309 custom \u5904\u7406");
+  }
+  const turnstile = data.turnstile_check === true;
+  const checkinMode = detectCheckinMode(data.checkin_enabled, turnstile);
+  const discovery = {
+    origin,
+    name: cleanName2(data.system_name) || cleanName2(data.site_name) || cleanName2(data.name) || safeHost(origin),
+    siteType,
+    proto: detectProto(data),
+    quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? DEFAULT_QUOTA_PER_USD,
+    checkinMode,
+    checkinPath: DEFAULT_CHECKIN_PATHS[siteType],
+    checkinPage: sanitizeCheckinPage(data.checkin_page),
+    loginMethods: detectLoginMethods(data),
+    turnstile,
+    warnings
+  };
+  return discovery;
+}
+function validateOrigin(rawOrigin) {
+  const raw = String(rawOrigin ?? "").trim();
+  const parsed = parseHttpUrl(raw, { requireHttps: true, allowPrivate: false });
+  if (parsed.url)
+    return parsed.url.origin;
+  const permissive = parseHttpUrl(raw, { requireHttps: true, allowPrivate: true });
+  if (permissive.url && isPrivateHost(permissive.url.hostname)) {
+    throw new ApiError(400, "discover_private_host", "\u7AD9\u70B9\u4E3B\u673A\u4E3A\u56DE\u73AF\u3001\u79C1\u7F51\u6216\u94FE\u8DEF\u672C\u5730\u5730\u5740\uFF0C\u5DF2\u62D2\u7EDD");
+  }
+  throw new ApiError(400, "discover_invalid_url", parsed.issue ?? "\u7AD9\u70B9 URL \u4E0D\u5408\u6CD5");
+}
+function defaultDiscovery(origin) {
+  return {
+    origin,
+    name: safeHost(origin),
+    siteType: "custom",
+    proto: "openai",
+    quotaPerUsd: DEFAULT_QUOTA_PER_USD,
+    checkinMode: "manual_link",
+    checkinPath: DEFAULT_CHECKIN_PATHS.custom,
+    checkinPage: DEFAULT_CHECKIN_PAGE,
+    loginMethods: ["password"],
+    turnstile: false,
+    warnings: []
+  };
+}
+function extractStatusData(parsed) {
+  if (!isPlainObject(parsed))
+    return null;
+  if (isPlainObject(parsed.data))
+    return parsed.data;
+  return parsed;
+}
+function detectSiteType(data) {
+  const explicit = lowerString(data.site_type ?? data.siteType ?? data.system_type ?? data.backend_type);
+  if (explicit === "veloera")
+    return "veloera";
+  if (explicit === "sub2api")
+    return "sub2api";
+  if (explicit === "one-api" || explicit === "one_api" || explicit === "oneapi")
+    return "one-api";
+  if (explicit === "new-api" || explicit === "new_api" || explicit === "newapi")
+    return "new-api";
+  if (data.veloera === true || data.veloera_checkin_enabled !== undefined)
+    return "veloera";
+  if (data.sub2api === true || data.sub2api_oauth !== undefined)
+    return "sub2api";
+  if (NEW_API_MARKERS.some((key) => data[key] !== undefined))
+    return "new-api";
+  if (data.version !== undefined || data.start_time !== undefined)
+    return "one-api";
+  return "custom";
+}
+function detectProto(data) {
+  const hasMarker = (needles) => Object.keys(data).some((key) => {
+    const k = key.toLowerCase();
+    if (!needles.some((n) => k.includes(n)))
+      return false;
+    const v = data[key];
+    return v === true || v === 1 || v === "true" || typeof v === "string" && v.trim() !== "";
+  });
+  if (hasMarker(["anthropic", "claude"]))
+    return "anthropic";
+  if (hasMarker(["gemini"]))
+    return "gemini";
+  return "openai";
+}
+function detectCheckinMode(checkinEnabled, turnstile) {
+  if (checkinEnabled === false)
+    return "none";
+  if (turnstile)
+    return "browser_assist";
+  return "http_auto";
+}
+function detectLoginMethods(data) {
+  const methods = [];
+  const push = (method) => {
+    if (!methods.includes(method))
+      methods.push(method);
+  };
+  const on = (v) => v === true || v === 1 || v === "true" || v === "1";
+  const passwordDisabled = data.password_login === false || data.disable_password_login === true;
+  if (!passwordDisabled)
+    push("password");
+  if (on(data.github_oauth) || on(data.github_login))
+    push("github");
+  if (on(data.linuxdo_oauth) || on(data.linuxdo_login))
+    push("linuxdo");
+  if (on(data.telegram_oauth) || on(data.telegram_login))
+    push("telegram");
+  if (on(data.wechat_oauth) || on(data.wechat_login))
+    push("wechat");
+  if (on(data.email_oauth) || on(data.email_login) || on(data.email_verification))
+    push("email");
+  if (on(data.oidc_oauth) || on(data.oidc_enabled) || on(data.oidc))
+    push("oidc");
+  if (Array.isArray(data.login_methods)) {
+    for (const raw of data.login_methods) {
+      if (typeof raw !== "string")
+        continue;
+      const method = raw.trim().toLowerCase();
+      if (/^[a-z][a-z0-9_-]{0,31}$/.test(method))
+        push(method);
+    }
+  }
+  return methods;
+}
+function sanitizeCheckinPage(raw) {
+  if (typeof raw !== "string")
+    return DEFAULT_CHECKIN_PAGE;
+  const page = raw.trim();
+  if (!page.startsWith("/") || page.startsWith("//"))
+    return DEFAULT_CHECKIN_PAGE;
+  if (page.length > MAX_PAGE_LENGTH)
+    return DEFAULT_CHECKIN_PAGE;
+  if (/[\u0000-\u001f\u007f\s]/.test(page))
+    return DEFAULT_CHECKIN_PAGE;
+  if (page.includes("\\"))
+    return DEFAULT_CHECKIN_PAGE;
+  return page;
+}
+function cleanName2(raw) {
+  if (typeof raw !== "string")
+    return "";
+  return raw.replace(/[\u0000-\u001f\u007f\u200b-\u200d\ufeff]/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_NAME_LENGTH).trim();
+}
+function positiveNumber(raw) {
+  if (typeof raw !== "number" && typeof raw !== "string")
+    return null;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+function lowerString(raw) {
+  return typeof raw === "string" ? raw.trim().toLowerCase() : "";
+}
+function safeHost(origin) {
+  try {
+    return new URL(origin).hostname;
+  } catch {
+    return origin;
+  }
+}
+
+// src/service/browser_login.ts
+import { access as access3, mkdir as mkdir4, readFile as readFile6, rename as rename3, rm } from "fs/promises";
+import { join as join3 } from "path";
+var sessions = new Map;
+function browserCandidates(env = process.env) {
+  const roots = [
+    env["PROGRAMFILES(X86)"],
+    env.PROGRAMFILES,
+    env.LOCALAPPDATA
+  ].filter((x) => !!x);
+  const out = [];
+  for (const root of roots) {
+    add(out, "edge", join3(root, "Microsoft", "Edge", "Application", "msedge.exe"));
+    add(out, "chrome", join3(root, "Google", "Chrome", "Application", "chrome.exe"));
+  }
+  return dedupe(out);
+}
+function add(out, kind, path) {
+  out.push({ kind, path });
+}
+function dedupe(list) {
+  const seen = new Set;
+  return list.filter((c) => {
+    const key = c.path.toLowerCase();
+    if (seen.has(key))
+      return false;
+    seen.add(key);
+    return true;
+  });
+}
+async function resolveBrowser(settings) {
+  const preferred = settings.browser.executablePath;
+  if (preferred) {
+    try {
+      await access3(preferred);
+      const lower = preferred.toLowerCase();
+      return { kind: lower.includes("msedge") ? "edge" : "chrome", path: preferred };
+    } catch {}
+  }
+  const candidates = browserCandidates();
+  const kind = settings.browser.kind;
+  const ordered = kind === "auto" ? candidates : [
+    ...candidates.filter((c) => c.kind === kind),
+    ...candidates.filter((c) => c.kind !== kind)
+  ];
+  for (const candidate of ordered) {
+    try {
+      await access3(candidate.path);
+      return candidate;
+    } catch {}
+  }
+  return null;
+}
+async function browserStatus(paths, settings) {
+  const candidates = [];
+  for (const candidate of browserCandidates()) {
+    try {
+      await access3(candidate.path);
+      candidates.push(candidate);
+    } catch {}
+  }
+  const preferred = await resolveBrowser(settings);
+  const profileDir = paths.browserProfile;
+  return {
+    candidates,
+    preferred,
+    profileDir,
+    running: sessions.size > 0,
+    profileLocked: await isProfileLocked(profileDir)
+  };
+}
+async function isProfileLocked(profileDir) {
+  for (const name of ["SingletonLock", "lockfile"]) {
+    const lock = join3(profileDir, name);
+    try {
+      await access3(lock);
+    } catch {
+      continue;
+    }
+    const probe = `${lock}.${process.pid}.probe`;
+    try {
+      await rename3(lock, probe);
+      await rename3(probe, lock);
+      return false;
+    } catch (err) {
+      if (err?.code === "EBUSY" || err?.code === "EPERM" || err?.code === "EACCES")
+        return true;
+      return true;
+    }
+  }
+  return false;
+}
+async function launchLogin(paths, settings, url, opts = {}) {
+  const existing = sessions.get("login");
+  if (existing && await pidAlive(existing.pid)) {
+    if (opts.debug === false) {
+      throw new ApiError(409, "browser_profile_locked", "\u8BF7\u5148\u5173\u95ED\u63D2\u4EF6\u6D4F\u89C8\u5668\u7A97\u53E3\uFF08\u767B\u5F55\u7A97\u53E3\u4ECD\u5360\u7528\u4E13\u7528 Profile\uFF09");
+    }
+    return { pid: existing.pid, profileDir: existing.profileDir, debugPort: existing.port, attached: false };
+  }
+  await mkdir4(paths.browserProfile, { recursive: true });
+  const debug = opts.debug !== false;
+  const portFile = join3(paths.browserProfile, "DevToolsActivePort");
+  if (process.env.BROWSER_LOGIN_STUB === "1") {
+    return {
+      pid: null,
+      profileDir: paths.browserProfile,
+      debugPort: debug ? await readDevToolsPort(portFile) : null,
+      attached: false,
+      kind: null,
+      stub: true
+    };
+  }
+  if (await isProfileLocked(paths.browserProfile)) {
+    throw new ApiError(409, "browser_profile_locked", "\u8BF7\u5148\u5173\u95ED\u63D2\u4EF6\u6D4F\u89C8\u5668\u7A97\u53E3\uFF08\u4E13\u7528 Profile \u6B63\u88AB\u5360\u7528\uFF09");
+  }
+  const browser = await resolveBrowser(settings);
+  if (!browser) {
+    throw new ApiError(409, "browser_not_found", "\u672A\u627E\u5230 Edge \u6216 Chrome\uFF1B\u8BF7\u5B89\u88C5\u6D4F\u89C8\u5668\uFF0C\u6216\u5728\u8BBE\u7F6E\u91CC\u586B\u5199\u6D4F\u89C8\u5668\u53EF\u6267\u884C\u6587\u4EF6\u8DEF\u5F84");
+  }
+  if (debug)
+    await rm(portFile, { force: true }).catch(() => {});
+  const args = [
+    `--user-data-dir=${paths.browserProfile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    ...debug ? ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"] : [],
+    url || "about:blank"
+  ];
+  const child = spawnDetached(browser.path, args);
+  if (!child)
+    throw new ApiError(500, "browser_spawn_failed", "\u6D4F\u89C8\u5668\u542F\u52A8\u5931\u8D25");
+  let port = null;
+  if (debug) {
+    port = await waitForDevToolsPort(portFile, settings.loginTimeoutMs);
+    if (!port) {
+      await closeChild(child);
+      throw new ApiError(502, "browser_debug_unavailable", "\u6D4F\u89C8\u5668\u767B\u5F55\u7A97\u53E3\u672A\u5F00\u653E\u8C03\u8BD5\u7AEF\u53E3\uFF1B\u8BF7\u91CD\u8BD5");
+    }
+    sessions.set("login", { child, pid: child.pid ?? 0, port, profileDir: paths.browserProfile });
+  }
+  return {
+    pid: child.pid ?? null,
+    profileDir: paths.browserProfile,
+    debugPort: port,
+    attached: false,
+    kind: browser.kind
+  };
+}
+async function launchAssist(paths, settings, url) {
+  return launchLogin(paths, settings, url, { debug: false });
+}
+async function captureCredentials(paths, site, opts = {}) {
+  const session = sessions.get("login");
+  const port = session?.port ?? await readDevToolsPort(join3(paths.browserProfile, "DevToolsActivePort"));
+  if (!port) {
+    throw new ApiError(409, "browser_not_logged_in", "\u6CA1\u6709\u53EF\u7528\u7684\u6D4F\u89C8\u5668\u767B\u5F55\u4F1A\u8BDD\uFF1B\u8BF7\u5148\u6253\u5F00\u767B\u5F55\u7A97\u53E3");
+  }
+  const timeoutMs = opts.timeoutMs ?? 15000;
+  const versionRes = await fetch(`http://127.0.0.1:${port}/json/version`, {
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!versionRes.ok)
+    throw new ApiError(502, "browser_cdp_failed", `\u6D4F\u89C8\u5668\u8C03\u8BD5\u7AEF\u70B9\u8FD4\u56DE ${versionRes.status}`);
+  const version = await versionRes.json();
+  const browserWs = version?.webSocketDebuggerUrl;
+  if (!browserWs)
+    throw new ApiError(502, "browser_cdp_failed", "\u6D4F\u89C8\u5668\u8C03\u8BD5\u7AEF\u70B9\u7F3A\u5C11 WebSocket \u5730\u5740");
+  const warnings = [];
+  const cookies = [];
+  const browser = await Cdp.connect(browserWs, timeoutMs);
+  try {
+    const result = await browser.send("Storage.getCookies", {});
+    if (Array.isArray(result?.cookies))
+      cookies.push(...result.cookies);
+  } finally {
+    await browser.close();
+  }
+  let userId = "";
+  try {
+    const listRes = await fetch(`http://127.0.0.1:${port}/json/list`, {
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const targets = await listRes.json();
+    const page = targets.find((t) => t?.type === "page" && String(t.url ?? "").startsWith(site.origin));
+    if (page?.webSocketDebuggerUrl) {
+      const target = await Cdp.connect(page.webSocketDebuggerUrl, timeoutMs);
+      try {
+        const evaluated = await target.send("Runtime.evaluate", {
+          expression: "(()=>{try{const u=JSON.parse(localStorage.getItem('user')||sessionStorage.getItem('user')||'null');return u?{id:u.id,userId:u.user_id}:null}catch{return null}})()",
+          returnByValue: true
+        });
+        const value = evaluated?.result?.value;
+        if (value && typeof value === "object") {
+          userId = String(value.id ?? value.userId ?? "");
+        }
+      } finally {
+        await target.close();
+      }
+    }
+  } catch (err) {
+    warnings.push(`\u8BFB\u53D6\u9875\u9762 localStorage \u5931\u8D25\uFF1A${String(err?.message ?? err).slice(0, 120)}`);
+  }
+  const cookie = cookieHeaderFor(site.origin, cookies);
+  if (!cookie)
+    warnings.push("\u672A\u6355\u83B7\u5230\u7AD9\u70B9 Cookie\uFF1B\u8BF7\u786E\u8BA4\u5DF2\u5728\u767B\u5F55\u7A97\u53E3\u5B8C\u6210\u767B\u5F55");
+  if (!userId)
+    warnings.push("\u672A\u6355\u83B7\u5230\u7528\u6237 ID\uFF1B\u4E2A\u522B\u7AD9\u70B9\u53EF\u80FD\u8981\u6C42 New-Api-User");
+  await closeLoginBrowser(paths);
+  return {
+    mgmt: {
+      ...cookie ? { cookie } : {},
+      ...userId ? { userId } : {},
+      updatedAt: new Date().toISOString()
+    },
+    warnings
+  };
+}
+async function closeLoginBrowser(paths) {
+  const session = sessions.get("login");
+  const port = session?.port ?? (paths ? await readDevToolsPort(join3(paths.browserProfile, "DevToolsActivePort")) : null);
+  if (!port) {
+    if (session)
+      sessions.delete("login");
+    return;
+  }
+  if (session)
+    sessions.delete("login");
+  try {
+    const versionRes = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(2000)
+    });
+    const version = await versionRes.json();
+    if (version?.webSocketDebuggerUrl) {
+      const cdp = await Cdp.connect(version.webSocketDebuggerUrl, 5000);
+      try {
+        await cdp.send("Browser.close", {});
+      } catch {}
+      await cdp.close().catch(() => {});
+    }
+  } catch {}
+  if (session) {
+    await waitExit(session.child, 5000);
+    if (await pidAlive(session.pid))
+      await closeChild(session.child);
+  }
+}
+async function openExternal(url) {
+  if (process.platform !== "win32") {
+    throw new ApiError(409, "open_external_unsupported", "\u5F53\u524D\u5E73\u53F0\u4E0D\u652F\u6301 explorer.exe");
+  }
+  const child = spawnDetached("explorer.exe", [url]);
+  if (!child)
+    throw new ApiError(500, "open_external_failed", "\u65E0\u6CD5\u542F\u52A8\u7CFB\u7EDF\u6D4F\u89C8\u5668");
+  child.unref?.();
+}
+function cookieHeaderFor(origin, cookies) {
+  let host = "";
+  try {
+    host = new URL(origin).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+  const pairs = cookies.filter((c) => {
+    const domain = String(c.domain ?? "").toLowerCase().replace(/^\./, "");
+    return domain === host || host.endsWith(`.${domain}`);
+  }).filter((c) => c.name && c.value !== undefined).map((c) => `${c.name}=${c.value}`);
+  return pairs.join("; ");
+}
+function spawnDetached(exe, args) {
+  const bun = globalThis.Bun;
+  if (!bun?.spawn)
+    return null;
+  try {
+    return bun.spawn([exe, ...args], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+      windowsHide: false
+    });
+  } catch {
+    return null;
+  }
+}
+async function waitForDevToolsPort(file, timeoutMs) {
+  const limit = Date.now() + Math.min(Math.max(timeoutMs, 3000), 30000);
+  while (Date.now() < limit) {
+    const port = await readDevToolsPort(file);
+    if (port)
+      return port;
+    await Bun.sleep(150);
+  }
+  return null;
+}
+async function readDevToolsPort(file) {
+  try {
+    const raw = await readFile6(file, "utf8");
+    const first = raw.split(/\r?\n/)[0]?.trim();
+    const port = Number(first);
+    return Number.isInteger(port) && port > 0 && port < 65536 ? port : null;
+  } catch {
+    return null;
+  }
+}
+async function pidAlive(pid) {
+  if (!pid)
+    return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function waitExit(child, timeoutMs) {
+  const exited = child?.exited;
+  if (!exited || typeof exited.then !== "function")
+    return;
+  await Promise.race([exited.catch(() => {}), Bun.sleep(timeoutMs)]);
+}
+async function closeChild(child) {
+  try {
+    child?.kill?.();
+  } catch {}
+}
+
+class Cdp {
+  ws;
+  id = 0;
+  pending = new Map;
+  constructor(ws) {
+    this.ws = ws;
+  }
+  static async connect(url, timeoutMs) {
+    const ws = new WebSocket(url);
+    const client = new Cdp(ws);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("CDP \u8FDE\u63A5\u8D85\u65F6")), timeoutMs);
+      ws.addEventListener("open", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.addEventListener("error", () => {
+        clearTimeout(timer);
+        reject(new Error("CDP \u8FDE\u63A5\u5931\u8D25"));
+      });
+    });
+    ws.addEventListener("message", (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      if (typeof msg.id !== "number")
+        return;
+      const pending = client.pending.get(msg.id);
+      if (!pending)
+        return;
+      client.pending.delete(msg.id);
+      if (msg.error)
+        pending.reject(new Error(String(msg.error.message ?? "CDP \u9519\u8BEF")));
+      else
+        pending.resolve(msg.result);
+    });
+    return client;
+  }
+  send(method, params) {
+    const id = ++this.id;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP ${method} \u8D85\u65F6`));
+      }, 1e4);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        }
+      });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new Error(String(err?.message ?? err)));
+      }
+    });
+  }
+  async close() {
+    try {
+      this.ws.close();
+    } catch {}
+  }
+}
+
 // src/service/app.ts
 var PAGE_NONCE_TTL_MS = 60000;
 var SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -2008,6 +3962,7 @@ async function createApp(opts = {}) {
   const pageRoot = await findPageDir();
   const logger = new Logger(paths.logs);
   const now = opts.now ?? Date.now;
+  const startupWarnings = [];
   if (opts.hardenAcl !== false) {
     if (!await aclAlreadyHardened(paths.aclMarker)) {
       const warning = await hardenDataDir(dataDir, currentWindowsUser());
@@ -2017,12 +3972,31 @@ async function createApp(opts = {}) {
         await markAclDone(paths.aclMarker).catch(() => {});
     }
   }
-  const vault = new Vault(paths.vault, paths.vaultBak);
+  const vault = new Vault(paths.vault, paths.vaultBak, { v1BackupPath: paths.vaultV1Bak });
   const token = await ensureUiToken(vault, logger);
   const store = new SiteStore({ paths, vault, logger, now });
   const settings = await readSettings(paths.settings);
   const fetchImpl = opts.fetchImpl ?? fetch;
   const ctx = { paths, store, logger, now, fetchImpl, settings };
+  const migration = vault.migrationReport;
+  if (migration?.migrated) {
+    logger.warn("vault.migrate", `\u51ED\u636E\u5E93\u5DF2\u4ECE v${migration.fromVersion} \u8FC1\u79FB\u5230 v2\uFF1A\u7BA1\u7406\u51ED\u636E ${migration.mgmtSites.length} \u4E2A\uFF0CAPI Key ${migration.apiKeySites.length} \u4E2A\uFF1B\u539F\u5BC6\u6587\u5907\u4EFD\u5728 vault.v1.bak`);
+    for (const warning of migration.warnings)
+      logger.warn("vault.migrate", warning);
+  }
+  const startupViews = await store.views();
+  for (const view of startupViews) {
+    if (view.deployTarget !== "local_only" && view.hasMgmt && !view.hasApiKey) {
+      const warning = `\u7AD9\u70B9 ${view.name || view.id} \u53EA\u6709\u7BA1\u7406\u51ED\u636E\u3001\u6CA1\u6709 API Key\uFF1B\u5DF2\u963B\u6B62\u8FDC\u7AEF\u540C\u6B65\uFF0C\u8BF7\u66F4\u65B0 API Key`;
+      logger.warn("remote.pollution", warning, view.id);
+      startupWarnings.push(warning);
+    }
+    if (migration?.migrated && migration.mgmtSites.includes(view.id) && view.deployTarget !== "local_only") {
+      const warning = `\u8FC1\u79FB\u7AD9\u70B9 ${view.name || view.id} \u7684\u65E7\u51ED\u636E\u5DF2\u8FC1\u5165 mgmt \u4E14\u914D\u7F6E\u4E86\u8FDC\u7AEF\uFF1B\u8BF7\u53BB\u8FDC\u7AEF\u6838\u5BF9\u5E76\u6E05\u9664\u53EF\u80FD\u5DF2\u88AB\u65E7\u7248\u63A8\u9001\u7684\u7BA1\u7406\u4EE4\u724C`;
+      logger.warn("vault.migrate.remote", warning, view.id);
+      startupWarnings.push(warning);
+    }
+  }
   const magpie = new MagpieCli({
     logger,
     timeoutMs: settings.cliTimeoutMs,
@@ -2121,11 +4095,11 @@ async function createApp(opts = {}) {
   async function refreshCtxSettings() {
     ctx.settings = await settingsNow();
   }
-  async function decorate(site, hasKeyOverride, cache) {
-    const hasKey = hasKeyOverride ?? await store.hasKey(site.id);
-    const view = await store.view(site, hasKey);
-    const healthMap = cache?.health ?? await readHealth(paths);
-    view.health = healthView(healthMap[site.id], now());
+  async function decorate(site, cache) {
+    const credential = cache?.credentials[site.id] ?? await store.credential(site.id);
+    const view = await store.view(site, credential);
+    const catalogEntry = cache?.catalog.sites[site.id];
+    view.catalog = catalogEntry ? catalogView(catalogEntry) : await getCatalog(ctx, site.id);
     const balances = cache?.balances ?? await readJson(paths.balances, { sites: {} });
     const day = dayKey(now());
     const snap = balances.sites?.[site.id]?.days?.[day];
@@ -2140,20 +4114,70 @@ async function createApp(opts = {}) {
         fetchedAt: snap.at
       };
     }
+    view.remoteEligible = isRemoteEligible(site, {
+      hasApiKey: view.hasApiKey,
+      catalog: view.catalog,
+      balance: view.balance
+    });
     return view;
   }
   async function decorateAll(sites) {
-    const [keyIds, health, balances] = await Promise.all([
-      store.readVault((d) => Object.keys(d.siteKeys)),
-      readHealth(paths),
+    const [credentials, catalog, balances] = await Promise.all([
+      store.readCredentialBatch(),
+      readCatalog(paths),
       readJson(paths.balances, { sites: {} })
     ]);
-    const keySet = new Set(keyIds);
-    const cache = { health, balances };
-    return Promise.all(sites.map((s) => decorate(s, keySet.has(s.id), cache)));
+    const cache = { credentials, catalog, balances };
+    return Promise.all(sites.map((s) => decorate(s, cache)));
   }
-  function isRemoteEligible(view) {
-    return (view.deployTarget === "remote_only" || view.deployTarget === "both") && !!view.health?.healthy && (view.health?.models?.length ?? 0) > 0;
+  async function markAuthFailure(siteId, err) {
+    if (!(err instanceof ApiError))
+      return;
+    const upstream = Number(err.detail?.status ?? 0);
+    if (upstream !== 401 && upstream !== 403)
+      return;
+    const credential = await store.credential(siteId);
+    const flag = credential.mgmt?.accessToken || credential.mgmt?.cookie ? "needs_relogin" : "apikey_invalid";
+    await store.markAuth(siteId, flag).catch(() => {});
+  }
+  async function isRemoteReady(site) {
+    if (site.deployTarget !== "remote_only" && site.deployTarget !== "both") {
+      return { ok: false, code: "remote_not_allowed", message: "\u8BE5\u7AD9\u70B9 deployTarget \u4E0D\u542B\u8FDC\u7AEF\uFF0C\u672A\u63A8\u9001" };
+    }
+    const target = parseHttpUrl(site.baseUrl, { requireHttps: true, allowPrivate: false });
+    if (target.issue || !target.url) {
+      return { ok: false, code: "remote_base_url_invalid", message: `\u8FDC\u7AEF\u63A8\u9001\u8981\u6C42 https \u516C\u7F51\u5730\u5740\uFF1A${target.issue}` };
+    }
+    if (site.authStatus === "apikey_invalid") {
+      return { ok: false, code: "remote_apikey_invalid", message: "API Key \u5DF2\u6807\u8BB0\u5931\u6548\uFF0C\u8BF7\u5148\u91CD\u65B0\u83B7\u53D6" };
+    }
+    const credential = await store.credential(site.id);
+    if (!credential.apiKey) {
+      return { ok: false, code: "api_key_missing", message: `\u7AD9\u70B9 ${site.id} \u6CA1\u6709 API Key\uFF1B\u8BF7\u5148\u767B\u5F55\u6216\u7C98\u8D34 cURL \u83B7\u53D6` };
+    }
+    const catalog = await getCatalog(ctx, site.id);
+    if (!catalog.ok || !catalog.models.length) {
+      return { ok: false, code: "remote_catalog_missing", message: "\u6CA1\u6709\u6210\u529F\u7684\u6A21\u578B\u76EE\u5F55\u8BB0\u5F55\uFF0C\u672A\u63A8\u9001" };
+    }
+    const balances = await readJson(paths.balances, { sites: {} });
+    const today = dayKey(now());
+    const snap = balances.sites?.[site.id]?.days?.[today];
+    if (snap && snap.lastUsd <= 0) {
+      return { ok: false, code: "remote_balance_zero", message: "\u7AD9\u70B9\u4F59\u989D\u4E3A 0\uFF0C\u672A\u63A8\u9001" };
+    }
+    return { ok: true, models: catalog.models };
+  }
+  function remotePollutionWarnings(sites) {
+    return sites.filter((s) => s.deployTarget !== "local_only" && s.hasMgmt && !s.hasApiKey).map((s) => `\u7AD9\u70B9 ${s.name || s.id} \u53EA\u6709\u7BA1\u7406\u51ED\u636E\u3001\u6CA1\u6709 API Key\uFF1B\u8FDC\u7AEF Provider \u53EF\u80FD\u88AB\u7BA1\u7406\u4EE4\u724C\u6C61\u67D3\uFF0C\u8BF7\u66F4\u65B0 API Key`);
+  }
+  async function persistBrowserKind(kind) {
+    if (kind !== "edge" && kind !== "chrome")
+      return;
+    const current = await settingsNow();
+    if (current.browser.kind !== "auto")
+      return;
+    ctx.settings = await saveSettings(paths.settings, { browser: { kind } });
+    logger.info("browser.lock", `\u5DF2\u9501\u5B9A\u9996\u9009\u6D4F\u89C8\u5668\uFF1A${kind}`);
   }
   async function route(request) {
     const url = new URL(request.url);
@@ -2218,13 +4242,23 @@ async function createApp(opts = {}) {
       const today = dayKey(now());
       const counts = {
         sites: sites.length,
-        healthy: sites.filter((s) => s.health?.healthy).length,
-        remoteEligible: sites.filter(isRemoteEligible).length,
-        checkedToday: sites.filter((s) => s.checkin?.status === "ok").length,
+        remoteEligible: sites.filter((s) => s.remoteEligible).length,
+        checkedToday: sites.filter((s) => s.checkin?.status === "ok" || s.checkin?.status === "manual").length,
         failedToday: sites.filter((s) => s.checkin?.status === "fail").length,
-        autoSites: sites.filter((s) => s.checkinMode === "http_auto").length
+        autoSites: sites.filter((s) => s.checkinMode === "http_auto").length,
+        browserAssist: sites.filter((s) => s.checkinMode === "browser_assist").length,
+        manualLink: sites.filter((s) => s.checkinMode === "manual_link").length,
+        none: sites.filter((s) => s.checkinMode === "none").length,
+        needsRelogin: sites.filter((s) => s.authState === "needs_relogin").length,
+        apiKeyInvalid: sites.filter((s) => s.authState === "apikey_invalid").length
       };
-      return jsonResponse({ today, counts, sites, logs: logger.recent(15) }, headers);
+      return jsonResponse({
+        today,
+        counts,
+        sites,
+        warnings: Array.from(new Set([...startupWarnings, ...remotePollutionWarnings(sites)])),
+        logs: logger.recent(15)
+      }, headers);
     }
     if (path === "/api/sites" && method === "GET") {
       const sites = await decorateAll(await store.list());
@@ -2235,6 +4269,90 @@ async function createApp(opts = {}) {
       const view = await store.create(body);
       const decorated = await decorate(view);
       return jsonResponse({ site: decorated }, headers, 201);
+    }
+    if (path === "/api/sites/discover" && method === "POST") {
+      const body = await readBody(request);
+      const url = typeof body.url === "string" ? body.url : "";
+      if (!url.trim())
+        return jsonError(400, "url_required", "\u8BF7\u586B\u5199\u7AD9\u70B9\u7F51\u5740", undefined, headers);
+      await refreshCtxSettings();
+      const discovery = await discoverSite({ fetchImpl, settings: ctx.settings }, url);
+      return jsonResponse({ discovery }, headers);
+    }
+    if (path === "/api/browser/status" && method === "GET") {
+      await refreshCtxSettings();
+      return jsonResponse({ browser: await browserStatus(paths, ctx.settings) }, headers);
+    }
+    if (path === "/api/browser/close" && method === "POST") {
+      await closeLoginBrowser(paths);
+      return jsonResponse({ ok: true }, headers);
+    }
+    if (path === "/api/auth/browser/capture" && method === "POST") {
+      const body = await readBody(request);
+      const siteId = typeof body.siteId === "string" ? body.siteId : "";
+      if (!siteId)
+        return jsonError(400, "site_id_required", "\u8BF7\u63D0\u4F9B siteId", undefined, headers);
+      const site = await store.require(siteId);
+      await refreshCtxSettings();
+      const captured = await captureCredentials(paths, site);
+      await store.update(siteId, { mgmt: captured.mgmt });
+      logger.info("credentials.browser", `\u7AD9\u70B9 ${siteId} \u5DF2\u4ECE\u6D4F\u89C8\u5668\u6355\u83B7\u7BA1\u7406\u51ED\u636E`, siteId);
+      const warnings = [...captured.warnings];
+      let balance = null;
+      let tokens = null;
+      try {
+        balance = await store.withSiteAuth(siteId, (cred) => balanceFor(ctx, site, cred));
+      } catch (err) {
+        warnings.push(`\u4F59\u989D\u8BFB\u53D6\u5931\u8D25\uFF1A${redact(String(err?.message ?? err))}`);
+      }
+      try {
+        tokens = await store.withSiteAuth(siteId, (cred) => getTokens(ctx, site, cred));
+      } catch (err) {
+        warnings.push(`\u4EE4\u724C\u5217\u8868\u8BFB\u53D6\u5931\u8D25\uFF1A${redact(String(err?.message ?? err))}`);
+      }
+      const fresh = await store.require(siteId);
+      return jsonResponse({ warnings, balance, tokens, site: await decorate(fresh) }, headers);
+    }
+    if (path === "/api/auth/parse-curl" && method === "POST") {
+      const body = await readBody(request);
+      const siteId = typeof body.siteId === "string" ? body.siteId : "";
+      if (!siteId)
+        return jsonError(400, "site_id_required", "\u8BF7\u63D0\u4F9B siteId", undefined, headers);
+      const text = typeof body.text === "string" ? body.text : "";
+      if (!text.trim())
+        return jsonError(400, "curl_required", "\u8BF7\u7C98\u8D34 bash / cmd / fetch \u5F62\u5F0F\u7684\u8BF7\u6C42", undefined, headers);
+      const site = await store.require(siteId);
+      const parsed = parseCurlOrFetch(text);
+      const warnings = [...parsed.warnings];
+      if (parsed.origin && parsed.origin !== site.origin) {
+        warnings.push(`cURL \u7684\u7AD9\u70B9 ${parsed.origin} \u4E0E\u5F53\u524D\u7AD9\u70B9 ${site.origin} \u4E0D\u4E00\u81F4\uFF0C\u8BF7\u786E\u8BA4`);
+      }
+      const hasMgmt = !!(parsed.accessToken || parsed.cookie || parsed.userId);
+      if (body.apply !== false && (hasMgmt || parsed.apiKey)) {
+        await store.update(siteId, {
+          ...hasMgmt ? {
+            mgmt: {
+              ...parsed.accessToken ? { accessToken: parsed.accessToken } : {},
+              ...parsed.cookie ? { cookie: parsed.cookie } : {},
+              ...parsed.userId ? { userId: parsed.userId } : {}
+            }
+          } : {},
+          ...parsed.apiKey ? { apiKey: parsed.apiKey } : {}
+        });
+        logger.info("credentials.curl", `\u7AD9\u70B9 ${siteId} \u5DF2\u4ECE cURL \u66F4\u65B0\u51ED\u636E`, siteId);
+      }
+      const fresh = await store.require(siteId);
+      return jsonResponse({
+        parsed: {
+          origin: parsed.origin ?? null,
+          hasAccessToken: !!parsed.accessToken,
+          hasCookie: !!parsed.cookie,
+          userId: parsed.userId ?? null,
+          hasApiKey: !!parsed.apiKey,
+          warnings
+        },
+        site: await decorate(fresh)
+      }, headers);
     }
     if (parts[1] === "sites" && parts[2]) {
       const id = decodeURIComponent(parts[2]);
@@ -2252,14 +4370,44 @@ async function createApp(opts = {}) {
         await store.remove(id);
         return jsonResponse({ ok: true }, headers);
       }
-      if (sub === "checkin" && method === "POST") {
+      if (sub === "checkin" && parts[4] === undefined && method === "POST") {
         if (!site)
           return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
         const dryRun = body.dryRun !== false;
-        if (!dryRun && site.checkinMode === "none") {
-          return jsonError(409, "checkin_disabled", "\u8BE5\u7AD9\u70B9 checkinMode=none\uFF0C\u4E0D\u6267\u884C HTTP \u7B7E\u5230");
+        if (dryRun) {
+          if (site.checkinMode === "none") {
+            return jsonError(409, "checkin_disabled", "\u8BE5\u7AD9\u70B9 checkinMode=none\uFF0C\u4E0D\u6267\u884C\u7B7E\u5230", undefined, headers);
+          }
+          const result = await dryRunSite(ctx, site);
+          return jsonResponse({ result, site: await decorate(site) }, headers);
         }
-        const result = dryRun ? await dryRunSite(ctx, site) : await httpCheckin(ctx, site, "manual", noteOf(body));
+        if (site.checkinMode === "browser_assist") {
+          return jsonError(409, "use_checkin_assist", "\u8BE5\u7AD9\u70B9\u4E3A\u6D4F\u89C8\u5668\u8F85\u52A9\u7B7E\u5230\uFF1B\u8BF7\u6253\u5F00\u7B7E\u5230\u9875\uFF0C\u5B8C\u6210\u540E\u70B9\u786E\u8BA4", undefined, headers);
+        }
+        if (site.checkinMode === "manual_link") {
+          return jsonError(409, "use_manual_checkin", "\u8BE5\u7AD9\u70B9\u4E3A\u624B\u52A8\u7B7E\u5230\uFF1B\u8BF7\u6253\u5F00\u7B7E\u5230\u9875\u540E\u70B9\u4EBA\u5DE5\u6253\u5361", undefined, headers);
+        }
+        if (site.checkinMode === "none") {
+          return jsonError(409, "checkin_disabled", "\u8BE5\u7AD9\u70B9 checkinMode=none\uFF0C\u4E0D\u6267\u884C\u7B7E\u5230", undefined, headers);
+        }
+        const result = await httpCheckin(ctx, site, "manual", noteOf(body));
+        return jsonResponse({ result, site: await decorate(site) }, headers);
+      }
+      if (sub === "checkin" && parts[4] === "assist" && method === "POST") {
+        if (!site)
+          return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
+        if (site.checkinMode !== "browser_assist") {
+          return jsonError(409, "checkin_mode_not_browser", "\u53EA\u6709 browser_assist \u7AD9\u70B9\u9700\u8981\u6D4F\u89C8\u5668\u8F85\u52A9\u7B7E\u5230", undefined, headers);
+        }
+        await refreshCtxSettings();
+        const launch = await launchAssist(paths, ctx.settings, site.origin + (site.checkinPage ?? "/console/personal"));
+        await persistBrowserKind(launch.kind);
+        return jsonResponse({ launch }, headers);
+      }
+      if (sub === "checkin" && parts[4] === "confirm" && method === "POST") {
+        if (!site)
+          return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
+        const result = await confirmBrowserCheckin(ctx, site, noteOf(body));
         return jsonResponse({ result, site: await decorate(site) }, headers);
       }
       if (sub === "manual-checkin" && method === "POST") {
@@ -2271,30 +4419,85 @@ async function createApp(opts = {}) {
       if (sub === "balance" && method === "GET") {
         if (!site)
           return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
-        const balance = await store.withKey(id, (key) => balanceFor(ctx, site, key));
-        return jsonResponse({ balance }, headers);
+        try {
+          const balance = await store.withSiteAuth(id, (cred) => balanceFor(ctx, site, cred));
+          return jsonResponse({ balance, site: await decorate(site) }, headers);
+        } catch (err) {
+          await markAuthFailure(id, err);
+          throw err;
+        }
       }
-      if (sub === "tokens" && method === "GET") {
+      if (sub === "tokens" && parts[4] === undefined && method === "GET") {
         if (!site)
           return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
-        const tokens = await store.withKey(id, (key) => getTokens(ctx, site, key));
-        return jsonResponse({ tokens }, headers);
+        try {
+          const tokens = await store.withSiteAuth(id, (cred) => getTokens(ctx, site, cred));
+          return jsonResponse({ tokens }, headers);
+        } catch (err) {
+          await markAuthFailure(id, err);
+          throw err;
+        }
+      }
+      if (sub === "tokens" && parts[4] && parts[5] === "key" && (method === "GET" || method === "POST")) {
+        if (!site)
+          return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
+        const tokenId = decodeURIComponent(parts[4]);
+        try {
+          const key = await store.withSiteAuth(id, (cred) => getTokenKey(ctx, site, cred, tokenId));
+          let applied = false;
+          if (method === "POST" && body.apply === true) {
+            await store.update(id, { apiKey: key });
+            applied = true;
+            logger.info("tokens.key", `\u7AD9\u70B9 ${id} \u5DF2\u5C06\u9009\u4E2D\u7684\u4EE4\u724C\u5199\u5165 apiKey`, id);
+          }
+          const fresh = applied ? await store.require(id) : null;
+          return jsonResponse({ tokenId, key, applied, ...fresh ? { site: await decorate(fresh) } : {} }, headers);
+        } catch (err) {
+          await markAuthFailure(id, err);
+          throw err;
+        }
       }
       if (sub === "models" && method === "POST") {
         if (!site)
           return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
-        const models = await store.withKey(id, (key) => listModels(ctx, site, key));
-        return jsonResponse({ models, health: await getHealth(ctx, id) }, headers);
+        try {
+          const result = await store.withApiKey(id, (key) => fetchModels(ctx, site, key));
+          if (result.status === 401 || result.status === 403)
+            await store.markAuth(id, "apikey_invalid");
+          else if (result.ok && site.authStatus === "apikey_invalid")
+            await store.markAuth(id, null);
+          const fresh = await store.require(id);
+          return jsonResponse({ result, catalog: await getCatalog(ctx, id), site: await decorate(fresh) }, headers);
+        } catch (err) {
+          await markAuthFailure(id, err);
+          throw err;
+        }
       }
-      if (sub === "probe" && method === "POST") {
+      if (sub === "browser" && parts[4] === "login" && method === "POST") {
         if (!site)
           return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
-        if (body.confirm !== true) {
-          return jsonError(409, "probe_confirm_required", "\u6700\u5C0F Token \u63A2\u6D3B\u4F1A\u6D88\u8017\u5C11\u91CF\u989D\u5EA6\uFF0C\u5FC5\u987B\u663E\u5F0F confirm=true", undefined, headers);
+        await refreshCtxSettings();
+        const launch = await launchLogin(paths, ctx.settings, site.origin);
+        await persistBrowserKind(launch.kind);
+        return jsonResponse({ launch }, headers);
+      }
+      if (sub === "browser" && parts[4] === "close" && method === "POST") {
+        await closeLoginBrowser(paths);
+        return jsonResponse({ ok: true }, headers);
+      }
+      if (sub === "open" && method === "POST") {
+        if (!site)
+          return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
+        const target = body.target === "checkin" ? "checkin" : body.target === "site" ? "site" : "";
+        if (!target)
+          return jsonError(400, "open_target_invalid", "target \u5FC5\u987B\u662F checkin \u6216 site", undefined, headers);
+        const base = target === "checkin" ? site.origin + (site.checkinPage ?? "/console/personal") : site.origin;
+        const checked = parseHttpUrl(base, { requireHttps: true, allowPrivate: false });
+        if (checked.issue || !checked.url) {
+          return jsonError(400, "open_url_invalid", `\u94FE\u63A5\u4E0D\u53EF\u6253\u5F00\uFF1A${checked.issue}`, undefined, headers);
         }
-        const model = typeof body.model === "string" ? body.model : undefined;
-        const result = await store.withKey(id, (key) => probeSite(ctx, site, key, model));
-        return jsonResponse({ result, health: await getHealth(ctx, id) }, headers);
+        await openExternal(checked.url.toString());
+        return jsonResponse({ ok: true, opened: checked.url.toString() }, headers);
       }
     }
     if (path === "/api/import/template" && method === "POST") {
@@ -2305,7 +4508,7 @@ async function createApp(opts = {}) {
         if (!target.startsWith(resolve(dataDir) + sep)) {
           return jsonError(400, "path_not_allowed", "\u53EA\u5141\u8BB8\u8BFB\u53D6\u6570\u636E\u76EE\u5F55\u5185\u7684\u6A21\u677F\u6587\u4EF6", undefined, headers);
         }
-        const raw = await readFile5(target, "utf8").catch(() => null);
+        const raw = await readFile7(target, "utf8").catch(() => null);
         if (raw === null)
           return jsonError(404, "template_missing", "\u6A21\u677F\u6587\u4EF6\u4E0D\u5B58\u5728", undefined, headers);
         try {
@@ -2356,11 +4559,13 @@ async function createApp(opts = {}) {
         if (live.providers.some((p) => p.id === site.id)) {
           return jsonError(409, "magpie_exists", `\u672C\u673A Magpie \u5DF2\u5B58\u5728 Provider ${site.id}`, undefined, headers);
         }
-        const health = await getHealth(ctx, id);
-        let models = health.models?.length ? health.models : [];
-        await store.withKey(id, async (key) => {
-          if (!models.length)
-            models = await listModels(ctx, site, key);
+        const catalog = await getCatalog(ctx, id);
+        let models = catalog.models;
+        await store.withApiKey(id, async (key) => {
+          if (!models.length) {
+            const result = await fetchModels(ctx, site, key);
+            models = result.models;
+          }
           await magpie.add(site, key, models);
         });
         logger.info("magpie.add", `\u7AD9\u70B9 ${id} \u5DF2\u52A0\u5165\u672C\u673A Magpie`, id);
@@ -2380,30 +4585,19 @@ async function createApp(opts = {}) {
       await refreshCtxSettings();
       const id = decodeURIComponent(parts[3]);
       const site = await store.require(id);
-      if (site.deployTarget !== "remote_only" && site.deployTarget !== "both") {
-        return jsonError(409, "remote_not_allowed", "\u8BE5\u7AD9\u70B9 deployTarget \u4E0D\u542B\u8FDC\u7AEF\uFF0C\u672A\u63A8\u9001", undefined, headers);
-      }
-      const target = parseHttpUrl(site.baseUrl, { requireHttps: true });
-      if (target.issue || !target.url) {
-        return jsonError(400, "remote_base_url_invalid", `\u8FDC\u7AEF\u63A8\u9001\u8981\u6C42 https \u516C\u7F51\u5730\u5740\uFF1A${target.issue}`, undefined, headers);
-      }
-      const health = await getHealth(ctx, id);
-      if (!health.healthy) {
-        return jsonError(409, "remote_unhealthy", "\u6700\u8FD1 24 \u5C0F\u65F6\u6CA1\u6709\u6210\u529F\u7684\u6A21\u578B\u5217\u8868/\u63A2\u6D3B\u8BB0\u5F55\uFF0C\u6216\u5DF2\u6807\u8BB0\u5F52\u96F6\uFF0C\u672A\u63A8\u9001", undefined, headers);
-      }
-      const models = health.models ?? [];
-      if (!models.length) {
-        return jsonError(409, "remote_no_models", "\u6CA1\u6709\u6A21\u578B\u5217\u8868\uFF0C\u672A\u63A8\u9001", undefined, headers);
+      const ready = await isRemoteReady(site);
+      if (!ready.ok) {
+        const status = ready.code === "remote_base_url_invalid" ? 400 : 409;
+        return jsonError(status, ready.code ?? "remote_not_ready", ready.message ?? "\u8FDC\u7AEF\u672A\u5C31\u7EEA", undefined, headers);
       }
       const creds = await store.readVault((d) => ({
-        key: d.siteKeys[id] ?? "",
+        key: d.sites[id]?.apiKey ?? "",
         token: d.remoteToken ?? ""
       }));
       if (!creds.token)
         return jsonError(400, "remote_token_missing", "\u672A\u914D\u7F6E X-Welfare-Token", undefined, headers);
-      if (!creds.key)
-        return jsonError(400, "missing_key", `\u7AD9\u70B9 ${id} \u672A\u4FDD\u5B58 API Key`, undefined, headers);
-      const result = await syncSite({ logger, fetchImpl, settings: ctx.settings, openTunnel: opts.openTunnel }, site, creds.key, models, creds.token);
+      assertApiKeyFound(creds.key, id);
+      const result = await syncSite({ logger, fetchImpl, settings: ctx.settings, openTunnel: opts.openTunnel }, site, creds.key, ready.models ?? [], creds.token);
       return jsonResponse({ result }, headers);
     }
     if (parts[1] === "remote" && parts[2] === "sites" && parts[3] && method === "DELETE") {
@@ -2435,9 +4629,9 @@ async function createApp(opts = {}) {
     return jsonError(404, "not_found", `\u672A\u77E5\u63A5\u53E3 ${method} ${path}`, undefined, headers);
   }
   async function asset(name, type, headers) {
-    const file = join3(pageRoot, name);
+    const file = join4(pageRoot, name);
     try {
-      const data = await readFile5(file);
+      const data = await readFile7(file);
       return new Response(data, { status: 200, headers: { ...headers, "Content-Type": type } });
     } catch {
       return jsonError(404, "asset_missing", `${name} \u7F3A\u5931`, undefined, headers);
@@ -2546,8 +4740,8 @@ function cspFor(port, url) {
   ].join("; ");
 }
 async function renderAppHtml(pageRoot, nonce) {
-  const file = join3(pageRoot, "app.html");
-  const raw = await readFile5(file, "utf8");
+  const file = join4(pageRoot, "app.html");
+  const raw = await readFile7(file, "utf8");
   return raw.replaceAll("__PLUGIN_NONCE__", escapeHtml(nonce));
 }
 function escapeHtml(s) {
@@ -2556,13 +4750,13 @@ function escapeHtml(s) {
 }
 async function findPageDir() {
   const candidates = [
-    join3(import.meta.dir, "..", "page"),
-    join3(import.meta.dir, "..", "..", "page"),
-    join3(process.cwd(), "page")
+    join4(import.meta.dir, "..", "page"),
+    join4(import.meta.dir, "..", "..", "page"),
+    join4(process.cwd(), "page")
   ];
   for (const dir of candidates) {
     try {
-      await access3(join3(dir, "app.html"));
+      await access4(join4(dir, "app.html"));
       return dir;
     } catch {}
   }

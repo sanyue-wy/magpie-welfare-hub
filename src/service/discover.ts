@@ -1,0 +1,248 @@
+import type { CheckinMode, Proto, SiteDiscovery, SiteType } from "../shared/types.ts";
+import { isPlainObject, isPrivateHost, parseHttpUrl } from "../shared/validate.ts";
+import { httpRequest, parseJsonBody } from "../shared/http.ts";
+import { ApiError } from "./store.ts";
+
+export interface DiscoverContext {
+  fetchImpl: typeof fetch;
+  settings: { checkinTimeoutMs: number };
+}
+
+const DEFAULT_QUOTA_PER_USD = 500_000;
+const DEFAULT_CHECKIN_PAGE = "/console/personal";
+
+/**
+ * Central table of default check-in endpoints by site type. New-API/one-api
+ * share /api/user/sign_in; other backends are best-effort and can be
+ * overridden per site.
+ */
+const DEFAULT_CHECKIN_PATHS: Record<SiteType, string> = {
+  "new-api": "/api/user/sign_in",
+  "one-api": "/api/user/sign_in",
+  veloera: "/api/user/sign_in",
+  sub2api: "/api/user/checkin",
+  custom: "/api/user/sign_in",
+};
+const MAX_NAME_LENGTH = 80;
+const MAX_PAGE_LENGTH = 200;
+const MAX_BODY_BYTES = 1_048_576;
+
+/** Fields whose presence anywhere in the status payload marks a New-API backend. */
+const NEW_API_MARKERS = ["quota_per_unit", "display_in_currency", "turnstile_check", "checkin_enabled"];
+
+/**
+ * Passively fingerprint a welfare site from its public `/api/status` endpoint.
+ *
+ * Never sends credentials, cookies or any non-GET request. Failures to reach or
+ * parse the endpoint degrade to a `custom` discovery with warnings; only an
+ * unusable/private URL is a hard error.
+ */
+export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Promise<SiteDiscovery> {
+  const origin = validateOrigin(rawOrigin);
+
+  const base = defaultDiscovery(origin);
+  const warnings = base.warnings;
+
+  const outcome = await httpRequest(`${origin}/api/status`, {
+    fetchImpl: ctx.fetchImpl,
+    timeoutMs: ctx.settings?.checkinTimeoutMs ?? 15_000,
+    maxBodyBytes: MAX_BODY_BYTES,
+    headers: { Accept: "application/json" },
+  }).catch((err: any) => ({
+    status: 0,
+    ok: false,
+    body: "",
+    headers: {},
+    redirected: false,
+    timedOut: false,
+    error: String(err?.message ?? err),
+  }));
+
+  if (!outcome.ok) {
+    if (outcome.status === 0) {
+      warnings.push(
+        outcome.timedOut
+          ? `访问 ${origin}/api/status 超时，已按 custom 处理`
+          : `无法访问 ${origin}/api/status，已按 custom 处理`,
+      );
+    } else if (outcome.redirected) {
+      warnings.push(`${origin}/api/status 返回 ${outcome.status} 重定向（未跟随），已按 custom 处理`);
+    } else {
+      warnings.push(`${origin}/api/status 返回 HTTP ${outcome.status}，已按 custom 处理`);
+    }
+    return base;
+  }
+
+  const parsed = parseJsonBody(outcome.body);
+  const data = extractStatusData(parsed);
+  if (!data) {
+    warnings.push(`${origin}/api/status 未返回可识别的 JSON（可能是 HTML 或登录页），已按 custom 处理`);
+    return base;
+  }
+
+  const siteType = detectSiteType(data);
+  if (siteType === "custom") {
+    warnings.push("未能从 /api/status 识别站点类型，已按 custom 处理");
+  }
+
+  const turnstile = data.turnstile_check === true;
+  const checkinMode = detectCheckinMode(data.checkin_enabled, turnstile);
+
+  const discovery: SiteDiscovery = {
+    origin,
+    name: cleanName(data.system_name) || cleanName(data.site_name) || cleanName(data.name) || safeHost(origin),
+    siteType,
+    proto: detectProto(data),
+    quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? DEFAULT_QUOTA_PER_USD,
+    checkinMode,
+    checkinPath: DEFAULT_CHECKIN_PATHS[siteType],
+    checkinPage: sanitizeCheckinPage(data.checkin_page),
+    loginMethods: detectLoginMethods(data),
+    turnstile,
+    warnings,
+  };
+
+  return discovery;
+}
+
+function validateOrigin(rawOrigin: string): string {
+  const raw = String(rawOrigin ?? "").trim();
+  const parsed = parseHttpUrl(raw, { requireHttps: true, allowPrivate: false });
+  if (parsed.url) return parsed.url.origin;
+
+  // Distinguish a private/loopback target (SSRF guard) from a merely invalid URL.
+  const permissive = parseHttpUrl(raw, { requireHttps: true, allowPrivate: true });
+  if (permissive.url && isPrivateHost(permissive.url.hostname)) {
+    throw new ApiError(400, "discover_private_host", "站点主机为回环、私网或链路本地地址，已拒绝");
+  }
+  throw new ApiError(400, "discover_invalid_url", parsed.issue ?? "站点 URL 不合法");
+}
+
+function defaultDiscovery(origin: string): SiteDiscovery {
+  return {
+    origin,
+    name: safeHost(origin),
+    siteType: "custom",
+    proto: "openai",
+    quotaPerUsd: DEFAULT_QUOTA_PER_USD,
+    checkinMode: "manual_link",
+    checkinPath: DEFAULT_CHECKIN_PATHS.custom,
+    checkinPage: DEFAULT_CHECKIN_PAGE,
+    loginMethods: ["password"],
+    turnstile: false,
+    warnings: [],
+  };
+}
+
+/** Accept the payload directly or unwrapped from `{ data: {...} }`. */
+function extractStatusData(parsed: unknown): Record<string, unknown> | null {
+  if (!isPlainObject(parsed)) return null;
+  if (isPlainObject(parsed.data)) return parsed.data;
+  return parsed;
+}
+
+function detectSiteType(data: Record<string, unknown>): SiteType {
+  const explicit = lowerString(
+    data.site_type ?? data.siteType ?? data.system_type ?? data.backend_type,
+  );
+  if (explicit === "veloera") return "veloera";
+  if (explicit === "sub2api") return "sub2api";
+  if (explicit === "one-api" || explicit === "one_api" || explicit === "oneapi") return "one-api";
+  if (explicit === "new-api" || explicit === "new_api" || explicit === "newapi") return "new-api";
+
+  if (data.veloera === true || data.veloera_checkin_enabled !== undefined) return "veloera";
+  if (data.sub2api === true || data.sub2api_oauth !== undefined) return "sub2api";
+
+  if (NEW_API_MARKERS.some((key) => data[key] !== undefined)) return "new-api";
+
+  // Older One-API status payloads expose a small set of generic fields.
+  if (data.version !== undefined || data.start_time !== undefined) return "one-api";
+
+  return "custom";
+}
+
+function detectProto(data: Record<string, unknown>): Proto {
+  const hasMarker = (needles: string[]): boolean =>
+    Object.keys(data).some((key) => {
+      const k = key.toLowerCase();
+      if (!needles.some((n) => k.includes(n))) return false;
+      const v = data[key];
+      return v === true || v === 1 || v === "true" || (typeof v === "string" && v.trim() !== "");
+    });
+
+  if (hasMarker(["anthropic", "claude"])) return "anthropic";
+  if (hasMarker(["gemini"])) return "gemini";
+  return "openai";
+}
+
+function detectCheckinMode(checkinEnabled: unknown, turnstile: boolean): CheckinMode {
+  if (checkinEnabled === false) return "none";
+  if (turnstile) return "browser_assist";
+  return "http_auto";
+}
+
+function detectLoginMethods(data: Record<string, unknown>): string[] {
+  const methods: string[] = [];
+  const push = (method: string) => {
+    if (!methods.includes(method)) methods.push(method);
+  };
+  const on = (v: unknown) => v === true || v === 1 || v === "true" || v === "1";
+
+  const passwordDisabled = data.password_login === false || data.disable_password_login === true;
+  if (!passwordDisabled) push("password");
+
+  if (on(data.github_oauth) || on(data.github_login)) push("github");
+  if (on(data.linuxdo_oauth) || on(data.linuxdo_login)) push("linuxdo");
+  if (on(data.telegram_oauth) || on(data.telegram_login)) push("telegram");
+  if (on(data.wechat_oauth) || on(data.wechat_login)) push("wechat");
+  if (on(data.email_oauth) || on(data.email_login) || on(data.email_verification)) push("email");
+  if (on(data.oidc_oauth) || on(data.oidc_enabled) || on(data.oidc)) push("oidc");
+
+  if (Array.isArray(data.login_methods)) {
+    for (const raw of data.login_methods) {
+      if (typeof raw !== "string") continue;
+      const method = raw.trim().toLowerCase();
+      if (/^[a-z][a-z0-9_-]{0,31}$/.test(method)) push(method);
+    }
+  }
+
+  return methods;
+}
+
+function sanitizeCheckinPage(raw: unknown): string {
+  if (typeof raw !== "string") return DEFAULT_CHECKIN_PAGE;
+  const page = raw.trim();
+  if (!page.startsWith("/") || page.startsWith("//")) return DEFAULT_CHECKIN_PAGE;
+  if (page.length > MAX_PAGE_LENGTH) return DEFAULT_CHECKIN_PAGE;
+  if (/[\u0000-\u001f\u007f\s]/.test(page)) return DEFAULT_CHECKIN_PAGE;
+  if (page.includes("\\")) return DEFAULT_CHECKIN_PAGE;
+  return page;
+}
+
+function cleanName(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200d\ufeff]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_NAME_LENGTH)
+    .trim();
+}
+
+function positiveNumber(raw: unknown): number | null {
+  if (typeof raw !== "number" && typeof raw !== "string") return null;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function lowerString(raw: unknown): string {
+  return typeof raw === "string" ? raw.trim().toLowerCase() : "";
+}
+
+function safeHost(origin: string): string {
+  try {
+    return new URL(origin).hostname;
+  } catch {
+    return origin;
+  }
+}

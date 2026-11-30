@@ -83,9 +83,9 @@ describe("template import", () => {
     expect(r.status).toBe(200);
     expect(r.json.report.added).toEqual(["autoimp"]);
     expect(r.json.report.skipped.some((s: string) => s.includes("remoteId shared"))).toBe(true);
-    expect(r.json.report.ignoredFields.autoimp.join(" ")).toContain("manual_only");
+    expect(r.json.report.ignoredFields.autoimp.join(" ")).toContain("manual_link");
     const sites = (await api(app, "/api/sites")).json.sites as any[];
-    expect(sites[0].checkinMode).toBe("manual_only");
+    expect(sites[0].checkinMode).toBe("manual_link");
   });
 
   test("deployTarget is mandatory and 'both' needs the multi-IP confirmation", async () => {

@@ -89,5 +89,13 @@ export function clampNumber(v: unknown, fallback: number, min: number, max: numb
 
 export const PROTO_SET = new Set(["openai", "anthropic", "gemini"]);
 export const SITE_TYPE_SET = new Set(["new-api", "one-api", "veloera", "sub2api", "custom"]);
-export const CHECKIN_MODE_SET = new Set(["manual_only", "http_auto", "none"]);
+export const CHECKIN_MODE_SET = new Set(["http_auto", "browser_assist", "manual_link", "none"]);
 export const DEPLOY_TARGET_SET = new Set(["local_only", "remote_only", "both"]);
+export const AUTH_FLAG_SET = new Set(["needs_relogin", "apikey_invalid"]);
+
+/** v1 stored manual_only; v2 renamed it to manual_link. */
+export function normalizeCheckinMode(raw: unknown, fallback: "browser_assist" | "manual_link" = "manual_link"): string {
+  const value = String(raw ?? "");
+  if (value === "manual_only") return "manual_link";
+  return CHECKIN_MODE_SET.has(value) ? value : fallback;
+}

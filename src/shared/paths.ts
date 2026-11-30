@@ -6,12 +6,14 @@ export interface Paths {
   sites: string;
   settings: string;
   checkins: string;
-  health: string;
-  probes: string;
+  catalog: string;
+  legacyProbes: string;
   balances: string;
   logs: string;
   vault: string;
   vaultBak: string;
+  vaultV1Bak: string;
+  browserProfile: string;
   lock: string;
   taskLog: string;
   aclMarker: string;
@@ -31,12 +33,14 @@ export function pathsFor(dataDir: string): Paths {
     sites: join(dataDir, "sites.json"),
     settings: join(dataDir, "settings.json"),
     checkins: join(dataDir, "checkins.json"),
-    health: join(dataDir, "health.json"),
-    probes: join(dataDir, "probes.json"),
+    catalog: join(dataDir, "catalog.json"),
+    legacyProbes: join(dataDir, "probes.json"),
     balances: join(dataDir, "balances.json"),
     logs: join(dataDir, "logs.jsonl"),
     vault: join(dataDir, "vault.bin"),
     vaultBak: join(dataDir, "vault.bin.bak"),
+    vaultV1Bak: join(dataDir, "vault.v1.bak"),
+    browserProfile: join(dataDir, "browser-profile"),
     lock: join(dataDir, "checkin.lock"),
     taskLog: join(dataDir, "checkin-task.log"),
     aclMarker: join(dataDir, ".acl-ok"),

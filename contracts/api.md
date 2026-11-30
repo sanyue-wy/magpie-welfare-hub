@@ -1,4 +1,4 @@
-# contracts/api.md — Magpie 插件契约与本机探测结论
+# contracts/api.md — Magpie 插件契约（v2）
 
 本文件是 `magpie-welfare-hub` 的唯一接口契约。所有模块只依赖本文件与
 `contracts/remote.md`，不得自行扩展 manifest 或 API 形态。
@@ -9,27 +9,23 @@
 | --- | --- |
 | Magpie | `magpie 0.1.5085` |
 | Magpie CLI | `C:\Users\wy\AppData\Local\Programs\magpie\magpie.exe` |
-| 用户配置目录 | `C:\Users\wy\.config\magpie\`（不是 `~/.config` 以外的假设路径） |
-| 插件包目录 | `C:\Users\wy\.config\magpie\plugins\`（`package.json` + `node_modules` + `dist/*.tgz`） |
-| 插件数据 | 每个插件自己决定；本插件用 `%APPDATA%\magpie-welfare-hub\` |
+| 用户配置目录 | `C:\Users\wy\.config\magpie\` |
+| 插件包目录 | `C:\Users\wy\.config\magpie\plugins\` |
+| 插件数据 | `%APPDATA%\magpie-welfare-hub\` |
 | Magpie 内置 Bun | `%USERPROFILE%\.cache\magpie\bun\<version>\magpie-bun.exe`；实测 `1.4.5`、`1.4.4` 共存 |
-| PATH 中的 bun | 无（`where bun` 失败） |
-| 真实页面插件样例 | `@magpie-community/page-fingerprint@0.2.3`（已安装） |
+| 真实页面插件样例 | `@magpie-community/page-fingerprint@0.2.3` |
 | 插件安装命令 | `magpie plugin add <name | npm | git | path>` |
 
-### Bun 探测规律（写入 `scripts/run-checkin.ps1`）
+### Bun 探测规律（`scripts/run-checkin.ps1`）
 
 1. `$env:MAGPIE_BUN` 显式指定时优先；
 2. `$env:USERPROFILE\.cache\magpie\bun\*` 下按版本号数值降序取第一个
-   `magpie-bun.exe`（例如 `1.4.5` 先于 `1.4.4`，不能按字符串排序）；
+   `magpie-bun.exe`；
 3. `%LOCALAPPDATA%\Programs\magpie` 下递归找 `bun.exe` / `magpie-bun.exe`；
 4. PATH 中的 `bun.exe`；
-5. 全部失败：把带时间戳的明确错误追加到
-   `%APPDATA%\magpie-welfare-hub\checkin-task.log`，退出码 2，绝不静默。
+5. 全部失败：把带时间戳的错误追加到 `checkin-task.log`，退出码 2。
 
-## 2. 页面插件 manifest（以真实包为准）
-
-`page-fingerprint@0.2.3` 的 `package.json` 实测结构：
+## 2. 页面插件 manifest
 
 ```json
 {
@@ -37,207 +33,189 @@
   "main": "dist/plugin.js",
   "magpie": {
     "page": {
-      "title": "Fingerprint",
-      "titles": { "zh": "模型指纹" },
+      "title": "Welfare Hub",
+      "titles": { "zh": "公益站中心" },
       "file": "page/index.html",
-      "service": { "port": 3488, "option": "port" }
+      "service": { "port": 4391, "option": "port" }
     },
-    "actions": [],
-    "options": { "port": 3488 },
+    "options": { "port": 4391 },
     "permissions": []
   }
 }
 ```
 
-结论：
-
-- `magpie.page.file` 是 Magpie 窗口内加载的启动页；它是沙箱 frame，负责导航到
-  Service。
-- `magpie.page.service` 声明本机 Service；`option` 指向 `magpie.options` 中的
-  端口开关，用户可在插件设置里改端口。
-- `magpie.permissions` 是**页面通过 `magpie.read` 读取宿主数据的白名单**，不是
-  OS 能力声明。本插件页面只访问自己的 Service，不需要任何宿主读取权限，因此
-  固定为 `[]`（与真实页面插件一致）。禁止臆造 `fs` / `net` 等权限名。
-- 页面插件没有 `contributes`、`activationEvents` 等字段。
-
-### Service 入口契约
-
-真实包 `dist/plugin.js` 的导出：
+- `magpie.page.file` 是 Magpie 窗口内的启动页；它是沙箱 frame，负责导航到 Service。
+- `magpie.permissions` 是页面读取宿主数据的白名单，本插件不需要，固定 `[]`。
+- 默认导出：
 
 ```js
 export default {
-  id: "magpie-fingerprint",
-  server: async (input, options = {}) => {
-    // 幂等启动 Bun.serve，返回 {}
-    return {};
-  },
+  id: "magpie-welfare-hub",
+  server: async (_input, options = {}) => ({}),
 };
 ```
 
-本插件遵循同一形态：`src/service/index.ts` 默认导出
-`{ id: "magpie-welfare-hub", server }`。`server()` 必须幂等：Magpie 可能多次
-调用；失败后可重试。Service 使用 `Bun.serve`，只监听 `127.0.0.1`。
+`server()` 必须幂等；Service 使用 `Bun.serve`，只监听 `127.0.0.1`。
 
-### 端口与主题信号（实测 boot.js）
+### 页面启动与主题
 
-`page-fingerprint` 的 `page/boot.js` 在 `magpie web` 中读取
-`window.magpie.service`（Magpie 提供的带 token 反向代理地址）；桌面窗口没有该
-值，于是把 frame 导航到 `http://127.0.0.1:<port>/`。随后：
-
-```js
-const theme = await window.magpie?.ready; // { dark: boolean, lang: string }
-url.searchParams.set("theme", theme.dark ? "dark" : "light");
-if (theme.lang) url.searchParams.set("lang", theme.lang);
-location.replace(url.href);
-```
-
-**主题信号结论**：不是 `postMessage`，也不是只靠 `prefers-color-scheme`。宿主在
-启动页把 `theme=dark|light` 与 `lang` 写进 Service URL；Service 原样服务 HTML，
-页面 JS 读取 `location.search`。`prefers-color-scheme` 仅作为独立浏览器访问时的
-兜底。语言同样来自 `lang`。
-
-`uiOrigin` 参数由启动页写入，Service 把它加入 CSP 的 `connect-src` / 各 fetch
-指令（与 `page-fingerprint` 一致），用于 `magpie web` 的不透明 frame。
+- `page/index.html` 先加载 `_magpie/bridge.js`，再由外部 `page/boot.js` 解析
+  `window.magpie.service` / `window.magpie.ready` 并 `location.replace(serviceUrl)`。
+  **不得使用内联脚本**：Magpie CSP 会拦截，页面会停在“正在连接…”。
+- Service 在 `/` 返回 `page/app.html`，注入一次性页面 nonce；`/assets/app.js`、
+  `/assets/app.css` 由 Service 从 `page/` 读取。
+- 页面资源与 API 全部使用**相对路径**：`magpie web` 会代理到
+  `/_magpie/plugin/<id>/_magpie/service/`，根路径 `/assets`、`/api` 会绕过代理。
+- 主题：宿主把 `theme=dark|light`、`lang`、`uiOrigin` 写入 Service URL；
+  `prefers-color-scheme` 仅作独立浏览器兜底。无外链 CDN、无内联脚本。
 
 ## 3. Service HTTP 契约
 
-### 页面分层
-
-- `page/index.html` 是 Magpie 加载的**启动页**（`magpie.page.file`），先加载
-  `_magpie/bridge.js`，再由外部 `page/boot.js` 做主题/端口解析与
-  `location.replace(serviceUrl)`。**不得使用内联脚本**：Magpie 的 CSP 会拦截，
-  页面会一直停在“正在连接…”。
-- Service 在 `/` 与 `/index.html` 返回 `page/app.html`，把
-  `__PLUGIN_NONCE__` 替换成一次性页面 nonce（60 秒有效，用后即焚）；
-  `/assets/app.js`、`/assets/app.css` 由 Service 从 `page/` 读取。
-- `page/app.html` 的 CSS/JS 与页面内的 API 调用全部使用**相对路径**。`magpie web`
-  会把 Service 代理到 `/_magpie/plugin/<id>/_magpie/service/`，根路径
-  `/assets`、`/api` 会绕过代理；相对路径在桌面根路径与 web 代理前缀下都成立。
-- 页面 JS 读取 nonce 后调用 `POST /api/session` 换取 24 小时会话令牌，只存在
-  内存中；长期 master token 绝不写入 HTML。这样未鉴权的页面壳不会泄露 bearer。
-- `main` 指向 `dist/plugin.js`（由 `bun run build` 生成）；开发时也可直接用
-  `src/service/index.ts`。
-
-### 监听与主机
+### 监听、鉴权与 CORS
 
 - 仅绑定 `127.0.0.1`，端口来自 `options.port` → `MAGPIE_WELFARE_HUB_PORT` → `4391`。
-- 所有请求校验 `Host`（去端口、去方括号后）必须是 `127.0.0.1`、
-  `localhost` 或 `::1`，否则 `403 host_not_allowed`。
-- 不读取、不设置 `Cookie`；不返回 `Set-Cookie`。
-
-### 鉴权
-
-- 每个 Service 启动时从 vault 取/生成 master token（32 字节随机，base64url），
-  只在该次进程闭包内保存；**master token 永不写入页面 HTML**。
-- 页面壳 `/` 由 Service 注入一次性 nonce（60 秒、单次使用）。页面 JS 用
-  `POST /api/session {nonce}` 换取 24 小时会话令牌，令牌只保存在页面内存。
-  会话令牌随进程重启失效。
-- `/api/*` 需要令牌，只接受请求头 `X-Plugin-Token: <token>`。令牌可以是
-  master token（测试/自动化）或有效会话令牌；**不再支持 `?token=`**。
-- 比较 master token 使用恒定时间比较；缺失/错误返回 `401 unauthorized`。
-- `/api/session` 不需要令牌，但要求 nonce 未过期且未被使用；失败返回
-  `401 invalid_nonce`。它只回 session token，不回 master token。
-- `/api/health` 不需要令牌，仅返回 `{ok, app, version, protocol}`。
-- `Origin` 校验：缺省、`null`、与自身 origin 相同，或任意本机回环 origin
-  （`magpie web` 代理，如 `http://127.0.0.1:45200`）放行；其他 `403
-  origin_not_allowed`。Host 校验仍只允许回环，因此不会因放宽 Origin 而接受
-  公网来源。
-- `magpie web` 的 iframe 是 opaque origin（`Origin: null`），带
-  `X-Plugin-Token` 和 JSON 的请求会触发 CORS 预检。`/api/*` 对所有允许的
-  origin 返回 `Access-Control-Allow-Origin`、方法、`Content-Type`、
-  `X-Plugin-Token` 与 `OPTIONS 204`；**HTML 壳与静态资源不返回 CORS**，避免
-  沙箱页面读取 nonce。
-
-### 响应头
-
-所有响应：
-
-```
-Referrer-Policy: no-referrer
-X-Content-Type-Options: nosniff
-Cache-Control: no-store
-```
-
-HTML 额外：
-
-```
-Content-Security-Policy: default-src 'self' http://127.0.0.1:<port> [uiOrigin];
-  script-src 'self' http://127.0.0.1:<port> [uiOrigin];
-  style-src 'self' http://127.0.0.1:<port> [uiOrigin];
-  img-src 'self' data:;
-  connect-src 'self' http://127.0.0.1:<port> [uiOrigin];
-  form-action 'none'; base-uri 'none'; object-src 'none'
-```
-
-`uiOrigin` 必须是 `http:`/`https:` origin，无凭据、路径、查询，否则忽略。
-无外链 CDN、无内联脚本。
+- `Host` 去端口/方括号后必须是 `127.0.0.1`、`localhost` 或 `::1`，否则
+  `403 host_not_allowed`。
+- 页面 nonce（60 秒、单次）→ `POST /api/session` → 24 小时会话 token。
+  master token 绝不写入 HTML，不支持 `?token=`。
+- `/api/*` 需要请求头 `X-Plugin-Token`。`/api/health` 与 `/api/session` 例外。
+- `Origin`：缺省、`null`、同源或任意本机回环 origin 放行；其余
+  `403 origin_not_allowed`。
+- 只对 `/api/*` 返回 CORS（`OPTIONS 204`、允许 `Content-Type` /
+  `X-Plugin-Token`）；HTML 壳与静态资源不加 CORS，防止沙箱页面读取 nonce。
+- 所有响应：`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`、
+  `Cache-Control: no-store`。
 
 ### API 一览
 
-所有请求/响应 `application/json; charset=utf-8`。错误体：
-`{ "error": { "code": string, "message": string, "detail"?: unknown } }`。
+错误体：`{ "error": { "code": string, "message": string, "detail"?: unknown } }`。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 无鉴权健康检查 |
-| POST | `/api/session` | 无鉴权；一次性 nonce 换 24h 会话令牌 |
-| GET | `/api/overview` | 站点数、余额汇总、健康数、最近日志 |
-| GET | `/api/sites` | 台账（不含 key，含 `hasKey`、余额/健康摘要） |
-| POST | `/api/sites` | 新增站点；`apiKey` 只写 vault |
-| PATCH | `/api/sites/:id` | 修改站点；`apiKey` 只写 vault |
-| DELETE | `/api/sites/:id` | 删除站点及本地密钥 |
-| POST | `/api/sites/:id/checkin` | `{dryRun?: boolean, note?: string}`，**默认 dryRun=true** |
-| POST | `/api/sites/:id/manual-checkin` | 人工打卡 `{note?: string}`（UTC+8 幂等） |
-| GET | `/api/sites/:id/balance` | `/api/user/self` 换算 |
-| GET | `/api/sites/:id/tokens` | `/api/token/` 脱敏列表 |
-| POST | `/api/sites/:id/models` | 按协议拉模型列表（不耗额度） |
-| POST | `/api/sites/:id/probe` | 最小 Token 探活；body 必须 `{confirm:true, model?}` |
-| POST | `/api/import/template` | `{template: object}` 或 `{path: string}`；路径仅限数据目录内 |
+| POST | `/api/session` | 无鉴权；一次性 nonce 换会话令牌 |
+| GET | `/api/overview` | 计数、站点视图、迁移/污染警告、最近日志 |
+| GET | `/api/sites` | 站点视图（明文凭据永不返回） |
+| POST | `/api/sites` | 新增站点；`apiKey` / `mgmt` 只写 vault |
+| POST | `/api/sites/discover` | `{url}` 被动识别站点类型/换算率/签到模式（GET `/api/status`） |
+| PATCH | `/api/sites/:id` | 修改站点/凭据；`clearApiKey`、`clearMgmt` 可清除 |
+| DELETE | `/api/sites/:id` | 删除站点、vault 凭据与签到记录 |
+| POST | `/api/sites/:id/checkin` | `{dryRun?: boolean, note?}`，默认 dryRun=true |
+| POST | `/api/sites/:id/checkin/assist` | `browser_assist`：打开签到页（无调试端口） |
+| POST | `/api/sites/:id/checkin/confirm` | `browser_assist`：读 `/api/user/self` 后记 `manual` |
+| POST | `/api/sites/:id/manual-checkin` | 人工打卡 `{note?}`（UTC+8 幂等，离线） |
+| GET | `/api/sites/:id/balance` | 优先 mgmt 凭据；读 `/api/user/self` |
+| GET | `/api/sites/:id/tokens` | 脱敏令牌列表 |
+| GET | `/api/sites/:id/tokens/:tokenId/key` | 按需返回单把完整 Key；POST `{apply:true}` 才写入 apiKey；不落日志 |
+| POST | `/api/sites/:id/models` | 被动模型目录；需要 API Key，绝不发 chat/completion |
+| POST | `/api/auth/parse-curl` | `{siteId,text,apply?}` 解析 bash/cmd/fetch；默认写入 mgmt/apiKey |
+| POST | `/api/sites/:id/browser/login` | 用独立 Profile 打开站点登录窗口 |
+| POST | `/api/auth/browser/capture` | `{siteId}` CDP 捕获 Cookie/userId → vault.mgmt，并拉余额/脱敏令牌 |
+| POST | `/api/sites/:id/browser/close` | 温和关闭浏览器 |
+| POST | `/api/sites/:id/open` | `{target:"site"|"checkin"}`，后端 `explorer.exe` 打开 |
+| GET | `/api/browser/status` | 浏览器路径、独立 Profile、锁状态 |
+| POST | `/api/browser/close` | 关闭登录窗口 |
+| POST | `/api/import/template` | `{template}` 或 `{path}`；路径仅限数据目录 |
 | GET | `/api/settings` | 非敏感设置 + `hasRemoteToken` |
-| PUT | `/api/settings` | 修改设置；`remoteToken` 只写 vault，`clearRemoteToken:true` 清除 |
+| PUT | `/api/settings` | 修改设置；`remoteToken` 只写 vault |
 | GET | `/api/magpie/providers` | 实时 `magpie providers`（脱敏） |
-| POST | `/api/magpie/sites/:id/add` | 只把台账内站点加入本机 Magpie |
+| POST | `/api/magpie/sites/:id/add` | 只把台账内站点加入本机 Magpie（API Key） |
 | DELETE | `/api/magpie/sites/:id` | 只移除台账内站点 |
-| POST | `/api/remote/sync/:id` | 推送单个站点到 transfer-station |
+| POST | `/api/remote/sync/:id` | 推送单个站点到 transfer-station（API Key） |
 | DELETE | `/api/remote/sites/:id` | 从远端移除 |
 | GET | `/api/logs` | 最近日志（已脱敏） |
 | GET | `/api/env` | bun 探测结果、目录、版本（无凭据） |
 
-### 站点字段
+**不存在 `/api/sites/:id/probe`**。模型目录只读 `/models`、`/v1/models` 或
+Gemini `/v1beta/models`；任何聊天/最小 Token 探活请求都已移除。
+
+### 站点与视图
 
 ```ts
+type CheckinMode = "http_auto" | "browser_assist" | "manual_link" | "none";
+type AuthState = "ok" | "unauthenticated" | "needs_relogin" | "apikey_invalid";
+
 interface Site {
   id: string;            // ^[a-z0-9][a-z0-9_-]{1,31}$
-  remoteId: string;      // 同正则，默认 id
+  remoteId: string;      // 默认 id
   name: string;
-  origin: string;        // http(s)，携带 Key 的站点必须 https（仅本机回环可用 http）
-  baseUrl: string;       // 与 origin 相同或显式覆盖；同样 https-only；远端推送须 https 公网
+  origin: string;        // https（仅回环允许 http）
+  baseUrl: string;       // 与 origin 相同或显式覆盖；远端推送须 https 公网
   siteType: "new-api" | "one-api" | "veloera" | "sub2api" | "custom";
   proto: "openai" | "anthropic" | "gemini";
-  checkinMode: "manual_only" | "http_auto" | "none"; // 默认 manual_only
-  deployTarget: "local_only" | "remote_only" | "both"; // 创建时必须显式给出
+  checkinMode: CheckinMode;   // 创建默认 manual_link
+  deployTarget: "local_only" | "remote_only" | "both"; // 创建时必填
   quotaPerUsd: number;   // 默认 500000
   checkinPath?: string;  // 默认 /api/user/sign_in
-  userId?: string;       // 仅用于 New-Api-User 请求头（非密钥）
+  checkinPage?: string;  // browser_assist 页面，默认 /console/personal
+  userId?: string;       // New-Api-User 头
+  authStatus?: "needs_relogin" | "apikey_invalid";
+}
+
+interface SiteView extends Site {
+  hasKey: boolean;       // 兼容旧页面：mgmt 或 apiKey 之一
+  hasMgmt: boolean;
+  hasApiKey: boolean;
+  authState: AuthState;
+  balance?: BalanceSummary;
+  catalog?: CatalogView;
+  checkin?: CheckinView; // status: ok | manual | fail | none
+  remoteEligible: boolean;
 }
 ```
 
-`apiKey` 绝不写入 `sites.json`；vault 内以 `siteKeys[id]` 保存。
+`apiKey` 与 `mgmt` 绝不写入 `sites.json`。v1 的 `manual_only` 会一次性迁移为
+`manual_link`。
+
+鉴权状态：
+
+- `unauthenticated`：没有 mgmt（例如迁移后只有 `sk-`、从未登录的站），
+  需要浏览器/cURL 登录；
+- `needs_relogin`：mgmt 请求返回 401；自动补签跳过；capture 或 parse-curl
+  成功后自动清除；
+- `apikey_invalid`：模型目录返回 401；只影响远端同步，不触发重新登录；
+- `ok`：有可用 mgmt。
+
+### 签到模式与门禁
+
+| 模式 | 行为 |
+| --- | --- |
+| `http_auto` | 允许 HTTP 签到；必须先用 `manual_link` 完成当日 dryRun 后 PATCH 切换 |
+| `browser_assist` | `/checkin/assist` 打开签到页；用户在浏览器完成后 `/confirm` 只读 `/api/user/self`，记 `manual` |
+| `manual_link` | `/checkin` 真实签到返回 `409 use_manual_checkin`；打开签到页后 `/manual-checkin` 人工打卡 |
+| `none` | 不签到 |
+
+dryRun 只请求 `/api/user/self`，不调用签到接口；它允许在切换 `http_auto` 前执行。
+`ok`/`manual` 都计入连续天数；同日重复为幂等。签到与余额、Magpie、远端同步解耦。
+
+### 远端同步资格
+
+`remoteEligible` / `POST /api/remote/sync/:id` 同时要求：
+
+1. `deployTarget` 含远端，且 `baseUrl` 是 https 公网地址；
+2. vault 中存在 **API Key**（只有 mgmt 凭据一律拒绝，避免管理令牌污染 Provider）；
+3. `authStatus !== "apikey_invalid"`；
+4. `catalog.json` 最近一次模型目录成功且模型数 > 0；
+5. 若存在当日余额快照，必须成功且剩余额度 > 0。
 
 ## 4. 数据文件（`%APPDATA%\magpie-welfare-hub\`）
 
 | 文件 | 内容 |
 | --- | --- |
 | `sites.json` | 站点台账（无密钥） |
-| `settings.json` | 探测频率、远端隧道参数 |
+| `settings.json` | 超时、浏览器、远端隧道参数 |
 | `checkins.json` | 每日签到/打卡记录、连续天数 |
-| `health.json` | 模型列表、最近成功时间、归零标记 |
-| `probes.json` | 每小时探活时间戳 |
+| `catalog.json` | 被动模型目录（替代 `health.json`/`probes.json`） |
+| `probes.json` | **仅旧版遗留**；首次读目录时迁移到 `catalog.json` |
 | `balances.json` | 每日余额快照（用于“今日变动”） |
 | `logs.jsonl` | 脱敏日志 |
-| `vault.bin` | DPAPI(CurrentUser) 加密的 JSON 凭据 |
-| `vault.bin.bak` | 上一次 vault |
+| `vault.bin` | DPAPI(CurrentUser) 加密的 v2 凭据 |
+| `vault.bin.bak` | 上一次 vault 密文 |
+| `vault.v1.bak` | v1 → v2 迁移前的一次性原密文备份（只写一次，不覆盖） |
+| `browser-profile/` | Edge/Chrome 独立登录 Profile；禁止提交 |
 | `checkin.lock` | 补签文件锁 |
+| `checkin-task.log` | 计划任务日志 |
+| `.acl-ok` | 数据目录 ACL 加固标记 |
 
 初始化时用数组参数调用：
 
@@ -247,17 +225,30 @@ icacls <dataDir> /inheritance:r /grant:r <domain\user>:F
 
 ## 5. 凭据与 DPAPI
 
-`vault.bin` 是 PowerShell DPAPI 加密后的二进制；明文 JSON 结构：
+`vault.bin` 是 PowerShell DPAPI 加密后的 JSON；明文结构：
 
 ```ts
-{
-  siteKeys: Record<string, string>, // 站点 API Key
-  remoteToken?: string,             // X-Welfare-Token
-  uiToken?: string                  // 页面/Service 令牌
+interface VaultData {
+  version: 2;
+  sites: Record<string, {
+    mgmt?: { accessToken?: string; cookie?: string; userId?: string; updatedAt?: string };
+    apiKey?: string;
+    updatedAt?: string;
+  }>;
+  remoteToken?: string;
+  uiToken?: string;
+  migratedAt?: string;
 }
 ```
 
-PowerShell 固定脚本（不把明文放进命令行参数）：
+- **mgmt**：余额、令牌列表、签到、浏览器捕获使用；可含 Cookie / accessToken / userId。
+- **apiKey**：模型目录、Magpie Provider、远端同步使用。两类凭据互不替代。
+- v1 → v2 迁移只在 Service 内、文件锁中重读执行一次；复制原密文到
+  `vault.v1.bak`（已存在则不覆盖）。`sk-` 前缀归 `apiKey`，其余归
+  `mgmt.accessToken`。迁移报告写入日志，不包含任何凭据。
+- 独立 CLI 以 `migrate: false` 打开 vault；遇到 v1 只读退出，退出码 3，
+  不修改 vault、不创建 `vault.v1.bak`。
+- PowerShell 固定脚本（明文/密文只走 stdin/stdout，不放进命令行参数）：
 
 ```powershell
 $ErrorActionPreference='Stop'
@@ -268,14 +259,31 @@ $cipher=[System.Security.Cryptography.ProtectedData]::Protect($plain,$null,'Curr
 [Console]::Out.Write([Convert]::ToBase64String($cipher))
 ```
 
-解密用 `Unprotect`。明文与密文只走 stdin/stdout；原子写（tmp → rename）并保留
-`vault.bin.bak`。
+解密用 `Unprotect`。原子写（tmp → rename）并保留 `vault.bin.bak`；`with()`
+作用域结束后清空明文副本，包括嵌套 `mgmt` / `apiKey` / `remoteToken` / `uiToken`。
 
-## 6. 共享 Bun 进程约束
+## 6. 浏览器登录与捕获
 
-- 网络 `AbortSignal.timeout(15000)`；CLI `Bun.spawn` 30 秒超时并 `kill()`。
+- 只使用系统 Edge/Chrome 的**独立 Profile**（`browser-profile/`），不碰用户日常 Profile。
+- 启动参数：`--user-data-dir=<profile>`、`--remote-debugging-port=0`（仅登录捕获时）、
+  `--no-first-run`、`--no-default-browser-check`；不添加 `--enable-automation`。
+- 端口从 `<profile>/DevToolsActivePort` 第一行读取，CDP 只连 `127.0.0.1`。
+- 捕获：Browser 级 `Storage.getCookies`；Page 级 `Runtime.evaluate` 读
+  localStorage 的 `user`（只取 id）。**不调用 `Runtime.enable`**。
+- **默认只保存 Cookie**（加 userId），不自动调用 `GET/POST /api/user/token`。
+  用户显式选中某把令牌后，`POST /api/sites/:id/tokens/:tokenId/key {apply:true}`
+  才把该把完整 Key 写入 `apiKey`。
+- 关闭：优先 CDP `Browser.close`，等待 5 秒后才 `kill()`。
+- Profile 锁：尝试重命名 `SingletonLock`/`lockfile` 探测；被占用返回
+  `409 browser_profile_locked`，提示「请先关闭插件浏览器窗口」。
+- 首次选定浏览器后写入 `settings.browser.kind`，后续不再反复探测切换。
+- `BROWSER_LOGIN_STUB=1` 时不启动真实浏览器，仅供测试/E2E 注入 Mock CDP。
+- 外链只允许 https 公网 URL，后端用 `explorer.exe <url>` 数组参数打开；
+  `explorer.exe` 常返回退出码 1，**不得以此判失败**。
+
+## 7. 共享 Bun 进程约束
+
+- 网络 `AbortSignal.timeout`（默认 15 秒）；CLI `Bun.spawn` 30 秒超时并 `kill()`。
 - 所有定时器、请求、后台补签都 `try/catch`，不产生未捕获拒绝。
 - 只用异步 `fs/promises`、`Bun.spawn`；禁止 `readFileSync` 循环、`spawnSync`。
-- `vault.bin` 以操作作用域解密：一次批量操作/请求周期内 `withVault()` 一次，
-  结束即释放，不缓存到模块级。
-- 独立进程方案评估见 `docs/REPORT.md`。
+- `vault.bin` 以操作作用域解密：一次批量操作/请求周期内一次，结束即释放。

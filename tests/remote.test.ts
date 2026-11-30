@@ -108,7 +108,7 @@ describe("remote sync contract", () => {
     expect(gone.json.result.status).toBe(404);
   });
 
-  test("rejects deployTarget without remote, non-https, private hosts and unhealthy sites", async () => {
+  test("rejects deployTarget without remote, non-https, private hosts and missing catalogs", async () => {
     const { app, origin } = await setup();
     await createSite(app, { origin, id: "localonly", deployTarget: "local_only" });
     expect((await api(app, "/api/remote/sync/localonly", { method: "POST", body: {} })).status).toBe(409);
@@ -144,7 +144,23 @@ describe("remote sync contract", () => {
     });
     const unhealthy = await api(app, "/api/remote/sync/unhealthy", { method: "POST", body: {} });
     expect(unhealthy.status).toBe(409);
-    expect(unhealthy.json.error.code).toBe("remote_unhealthy");
+    expect(unhealthy.json.error.code).toBe("remote_catalog_missing");
+  });
+
+  test("never pushes a management token when only mgmt exists", async () => {
+    const { app, origin } = await setup();
+    await createSite(app, {
+      origin,
+      id: "mgmt-only",
+      apiKey: undefined,
+      accessToken: "management-token-only",
+      deployTarget: "remote_only",
+      baseUrl: "https://relay3.example.com",
+    });
+    const r = await api(app, "/api/remote/sync/mgmt-only", { method: "POST", body: {} });
+    expect(r.status).toBe(409);
+    expect(r.json.error.code).toBe("api_key_missing");
+    expect(remote!.requests.filter((x) => x.path === "/api/channels/sync").length).toBe(0);
   });
 });
 

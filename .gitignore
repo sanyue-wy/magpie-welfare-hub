@@ -1,6 +1,8 @@
 # credentials and local data — never commit
 vault.bin
 vault.bin.*
+vault.v1.bak
+browser-profile/
 *.lock
 *.log
 data/

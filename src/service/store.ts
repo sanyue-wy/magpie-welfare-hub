@@ -1,29 +1,35 @@
 import type { Paths } from "../shared/paths.ts";
 import type {
+  AuthFlag,
+  AuthState,
   CheckinMode,
   DeployTarget,
   ImportReport,
+  MgmtCredential,
   Proto,
   Site,
   SiteCheckinState,
+  SiteCredential,
   SiteType,
   SiteView,
   VaultData,
 } from "../shared/types.ts";
-import { readJson, updateJson } from "../shared/json.ts";
+import { readJson, updateJson, writeJsonAtomic } from "../shared/json.ts";
 import { Vault } from "../shared/vault.ts";
 import { dayKey } from "../shared/time.ts";
 import {
-  CHECKIN_MODE_SET,
+  AUTH_FLAG_SET,
   DEPLOY_TARGET_SET,
   ID_RE,
   PROTO_SET,
   SITE_TYPE_SET,
   isPlainObject,
+  normalizeCheckinMode,
   normalizeOrigin,
   validateSiteId,
 } from "../shared/validate.ts";
 import { Logger } from "../shared/log.ts";
+import type { AuthCredential } from "./checkin.ts";
 
 export class ApiError extends Error {
   constructor(
@@ -60,7 +66,24 @@ export class SiteStore {
 
   async list(): Promise<Site[]> {
     const file = await readJson<SitesFile>(this.deps.paths.sites, { sites: [] });
-    return Array.isArray(file.sites) ? file.sites : [];
+    const raw = Array.isArray(file.sites) ? file.sites : [];
+    let changed = false;
+    const sites = raw
+      .filter((s) => s && typeof s === "object")
+      .map((s) => {
+        const mode = normalizeCheckinMode(s.checkinMode);
+        const authStatus = AUTH_FLAG_SET.has(String(s.authStatus)) ? s.authStatus : undefined;
+        if (mode !== s.checkinMode || authStatus !== s.authStatus) {
+          changed = true;
+          const next: Site = { ...s, checkinMode: mode as CheckinMode };
+          if (authStatus) next.authStatus = authStatus as AuthFlag;
+          else delete next.authStatus;
+          return next;
+        }
+        return s;
+      });
+    if (changed) await writeJsonAtomic(this.deps.paths.sites, { sites });
+    return sites;
   }
 
   async get(id: string): Promise<Site | null> {
@@ -86,14 +109,14 @@ export class SiteStore {
       throw new ApiError(
         409,
         "multi_ip_confirm_required",
-        "本地 IP 与美国远端 IP 同时使用同一公益站 Key，可能触发多 IP 滥用封号。请确认后再创建。",
+        "本地 IP 与美国远端 IP 同时使用同一站点 Key，可能触发多 IP 滥用封号。请确认后再创建。",
       );
     }
     if (site.checkinMode === "http_auto") {
       throw new ApiError(
         409,
         "dry_run_required",
-        "启用 http_auto 前必须先保存站点并完成一次当日 dryRun 成功；请先用 manual_only 创建并测试。",
+        "启用 http_auto 前必须先保存站点并完成一次当日 dryRun 成功；请先用 manual_link 创建并测试。",
       );
     }
 
@@ -105,11 +128,16 @@ export class SiteStore {
       throw new ApiError(409, "remote_id_exists", `remoteId ${site.remoteId} 已被占用`);
     }
 
-    const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-    if (apiKey) {
-      await this.deps.vault.with(async (data) => {
-        data.siteKeys[site.id] = apiKey;
-        await this.deps.vault.write(data);
+    const apiKey = stringValue(body.apiKey);
+    const mgmt = mgmtFromBody(body);
+    if (apiKey || mgmt) {
+      await this.deps.vault.update((data) => {
+        const cred = data.sites[site.id] ?? {};
+        if (apiKey) cred.apiKey = apiKey;
+        if (mgmt) cred.mgmt = { ...mgmt, updatedAt: new Date(this.deps.now()).toISOString() };
+        cred.updatedAt = new Date(this.deps.now()).toISOString();
+        data.sites[site.id] = cred;
+        return data;
       });
     }
 
@@ -117,7 +145,7 @@ export class SiteStore {
       sites: [...file.sites, site],
     }));
     this.deps.logger.info("site.create", `新增站点 ${site.id}`, site.id);
-    return this.view(site, apiKey.length > 0);
+    return this.view(site, { apiKey, mgmt });
   }
 
   async update(id: string, input: unknown): Promise<SiteView> {
@@ -128,7 +156,8 @@ export class SiteStore {
 
     if (next.checkinMode === "http_auto" && existing.checkinMode !== "http_auto") {
       const state = await this.checkinState(id);
-      if (state.days?.[dayKey(this.deps.now())]?.status !== "dry") {
+      const rec = state.days?.[dayKey(this.deps.now())];
+      if (rec?.status !== "dry" && rec?.status !== "ok" && rec?.status !== "manual") {
         throw new ApiError(409, "dry_run_required", "切换到 http_auto 前必须先完成一次当日 dryRun 成功");
       }
     }
@@ -136,7 +165,7 @@ export class SiteStore {
       throw new ApiError(
         409,
         "multi_ip_confirm_required",
-        "本地 IP 与美国远端 IP 同时使用同一公益站 Key，可能触发多 IP 滥用封号。请确认后再切换。",
+        "本地 IP 与美国远端 IP 同时使用同一站点 Key，可能触发多 IP 滥用封号。请确认后再切换。",
       );
     }
 
@@ -144,22 +173,43 @@ export class SiteStore {
     if (sites.some((s) => s.id !== id && s.remoteId === next.remoteId)) {
       throw new ApiError(409, "remote_id_exists", `remoteId ${next.remoteId} 已被占用`);
     }
+
+    const credentialPatch = hasCredentialPatch(body);
+    let cred = await this.credential(id);
+    if (credentialPatch) {
+      await this.deps.vault.update((data) => {
+        cred = data.sites[id] ?? {};
+        if (typeof body.apiKey === "string") {
+          const key = body.apiKey.trim();
+          if (key) cred.apiKey = key;
+          else delete cred.apiKey;
+        }
+        if (body.clearApiKey === true) delete cred.apiKey;
+        const mgmt = mgmtFromBody(body);
+        if (mgmt) {
+          const merged: MgmtCredential = { ...(cred.mgmt ?? {}) };
+          if (mgmt.accessToken !== undefined) merged.accessToken = mgmt.accessToken || undefined;
+          if (mgmt.cookie !== undefined) merged.cookie = mgmt.cookie || undefined;
+          if (mgmt.userId !== undefined) merged.userId = mgmt.userId || undefined;
+          merged.updatedAt = new Date(this.deps.now()).toISOString();
+          if (merged.accessToken || merged.cookie || merged.userId) cred.mgmt = merged;
+          else delete cred.mgmt;
+        }
+        if (body.clearMgmt === true) delete cred.mgmt;
+        cred.updatedAt = new Date(this.deps.now()).toISOString();
+        if (cred.apiKey || cred.mgmt) data.sites[id] = cred;
+        else delete data.sites[id];
+        return data;
+      });
+      delete next.authStatus;
+    }
+
     await updateJson<SitesFile>(this.deps.paths.sites, { sites: [] }, (file) => ({
       sites: file.sites.map((s) => (s.id === id ? next : s)),
     }));
 
-    let hasKey = false;
-    await this.deps.vault.with(async (data) => {
-      if (typeof body.apiKey === "string") {
-        if (body.apiKey.trim()) data.siteKeys[id] = body.apiKey.trim();
-        else delete data.siteKeys[id];
-        await this.deps.vault.write(data);
-      }
-      hasKey = !!data.siteKeys[id];
-    });
-
     this.deps.logger.info("site.update", `更新站点 ${id}`, id);
-    return this.view(next, hasKey);
+    return this.view(next, cred);
   }
 
   async remove(id: string): Promise<void> {
@@ -167,11 +217,9 @@ export class SiteStore {
     await updateJson<SitesFile>(this.deps.paths.sites, { sites: [] }, (file) => ({
       sites: file.sites.filter((s) => s.id !== id),
     }));
-    await this.deps.vault.with(async (data) => {
-      if (data.siteKeys[id]) {
-        delete data.siteKeys[id];
-        await this.deps.vault.write(data);
-      }
+    await this.deps.vault.update((data) => {
+      delete data.sites[id];
+      return data;
     });
     await updateJson<CheckinsFile>(this.deps.paths.checkins, { sites: {} }, (file) => {
       const sites = { ...file.sites };
@@ -181,59 +229,117 @@ export class SiteStore {
     this.deps.logger.info("site.remove", `删除站点 ${id}`, id);
   }
 
-  async view(site: Site, hasKey: boolean): Promise<SiteView> {
+  async markAuth(id: string, flag: AuthFlag | null): Promise<void> {
+    await this.require(id);
+    await updateJson<SitesFile>(this.deps.paths.sites, { sites: [] }, (file) => ({
+      sites: file.sites.map((s) => {
+        if (s.id !== id) return s;
+        const next: Site = { ...s };
+        if (flag) next.authStatus = flag;
+        else delete next.authStatus;
+        return next;
+      }),
+    }));
+  }
+
+  async view(site: Site, cred?: SiteCredential): Promise<SiteView> {
+    const credentials = cred ?? (await this.credential(site.id));
     const state = await this.checkinState(site.id);
     const today = dayKey(this.deps.now());
     const record = state.days?.[today];
+    const status =
+      record?.status === "ok"
+        ? "ok"
+        : record?.status === "manual"
+          ? "manual"
+          : record?.status === "fail"
+            ? "fail"
+            : "none";
+    const hasMgmt = !!(credentials.mgmt?.accessToken || credentials.mgmt?.cookie);
+    const hasApiKey = !!credentials.apiKey;
     return {
       ...site,
-      hasKey,
+      hasKey: hasMgmt || hasApiKey,
+      hasMgmt,
+      hasApiKey,
+      authState: authStateOf(site, hasMgmt, hasApiKey),
       checkin: {
         today,
-        status: record?.status === "ok" ? "ok" : record?.status === "fail" ? "fail" : "none",
+        status,
         streak: state.streak ?? 0,
         lastOkDay: state.lastDay ?? null,
         lastFailDay: lastFailDay(state),
         dryRunOkToday: record?.status === "dry",
       },
+      remoteEligible: false,
     };
   }
 
   async views(): Promise<SiteView[]> {
     const sites = await this.list();
-    return Promise.all(
-      sites.map(async (site) => {
-        const hasKey = await this.hasKey(site.id);
-        return this.view(site, hasKey);
-      }),
-    );
+    const batch = await this.readCredentialBatch();
+    return Promise.all(sites.map((site) => this.view(site, batch[site.id])));
   }
 
-  async withKey<T>(id: string, fn: (key: string) => T | Promise<T>): Promise<T> {
-    await this.require(id);
-    // Scope: one decryption for this operation; released after fn returns.
-    return this.deps.vault.with(async (data) => {
-      const key = data.siteKeys[id] ?? "";
-      if (!key) throw new ApiError(400, "missing_key", `站点 ${id} 未保存 API Key`);
-      return fn(key);
-    });
+  async credential(id: string): Promise<SiteCredential> {
+    return this.deps.vault.with((data) => cloneCredential(data.sites[id]));
   }
 
-  async hasKey(id: string): Promise<boolean> {
-    return this.deps.vault.with((data) => !!data.siteKeys[id]);
+  async readCredentialBatch(): Promise<Record<string, SiteCredential>> {
+    return this.deps.vault.with((data) => JSON.parse(JSON.stringify(data.sites ?? {})));
   }
 
+  /** Read-only vault access; never exposes the vault itself to routes. */
   async readVault<T>(fn: (data: VaultData) => T | Promise<T>): Promise<T> {
     return this.deps.vault.with(fn);
   }
 
-  /** One decrypt, mutate in memory, one encrypt. Never retains the data. */
-  async updateVault<T>(fn: (data: VaultData) => T | Promise<T>): Promise<T> {
-    return this.deps.vault.with(async (data) => {
-      const result = await fn(data);
-      await this.deps.vault.write(data);
-      return result;
+  async withMgmt<T>(id: string, fn: (mgmt: MgmtCredential) => T | Promise<T>): Promise<T> {
+    await this.require(id);
+    return this.deps.vault.with((data) => {
+      const mgmt = data.sites[id]?.mgmt;
+      if (!mgmt?.accessToken && !mgmt?.cookie) {
+        throw new ApiError(409, "mgmt_missing", `站点 ${id} 没有管理凭据；请先登录或粘贴 cURL`);
+      }
+      return fn(mgmt);
     });
+  }
+
+  async withApiKey<T>(id: string, fn: (key: string) => T | Promise<T>): Promise<T> {
+    await this.require(id);
+    return this.deps.vault.with((data) => {
+      const key = data.sites[id]?.apiKey;
+      if (!key) throw new ApiError(409, "api_key_missing", `站点 ${id} 没有 API Key；请先获取`);
+      return fn(key);
+    });
+  }
+
+  /** Mgmt first, then API key; used by dryRun/check-in/balance. */
+  async withSiteAuth<T>(id: string, fn: (cred: AuthCredential) => T | Promise<T>): Promise<T> {
+    await this.require(id);
+    return this.deps.vault.with((data) => {
+      const cred = credentialOf(data.sites[id]);
+      if (!cred) throw new ApiError(409, "credential_missing", `站点 ${id} 没有可用凭据；请先登录或粘贴 cURL`);
+      return fn(cred);
+    });
+  }
+
+  async withKey<T>(id: string, fn: (key: string) => T | Promise<T>): Promise<T> {
+    return this.withApiKey(id, fn);
+  }
+
+  async hasKey(id: string): Promise<boolean> {
+    const cred = await this.credential(id);
+    return !!cred.apiKey || !!cred.mgmt?.accessToken || !!cred.mgmt?.cookie;
+  }
+
+  async updateVault<T>(fn: (data: VaultData) => T | Promise<T>): Promise<T> {
+    let result!: T;
+    await this.deps.vault.update(async (data) => {
+      result = await fn(data);
+      return data;
+    });
+    return result;
   }
 
   async checkinState(id: string): Promise<SiteCheckinState> {
@@ -279,19 +385,16 @@ export class SiteStore {
       SITE_TYPE_SET,
       "siteType",
     );
-    const checkinMode = pick<CheckinMode>(
-      body.checkinMode ?? existing?.checkinMode ?? "manual_only",
-      CHECKIN_MODE_SET,
-      "checkinMode",
-    );
+    const checkinMode = normalizeCheckinMode(
+      body.checkinMode ?? existing?.checkinMode ?? "manual_link",
+    ) as CheckinMode;
     const deployTarget = pick<DeployTarget>(
       body.deployTarget ?? existing?.deployTarget ?? "local_only",
       DEPLOY_TARGET_SET,
       "deployTarget",
     );
 
-    const remoteIdRaw =
-      body.remoteId ?? existing?.remoteId ?? REMOTE_ID_MAP[id] ?? id;
+    const remoteIdRaw = body.remoteId ?? existing?.remoteId ?? REMOTE_ID_MAP[id] ?? id;
     const remoteId = String(remoteIdRaw);
     if (!ID_RE.test(remoteId)) {
       throw new ApiError(400, "invalid_remote_id", `remoteId 需匹配 ${ID_RE}`);
@@ -301,6 +404,7 @@ export class SiteStore {
     if (!(quotaPerUsd > 0)) throw new ApiError(400, "invalid_quota", "quotaPerUsd 必须为正数");
 
     const checkinPath = sanitizePath(body.checkinPath ?? existing?.checkinPath ?? "/api/user/sign_in");
+    const checkinPage = sanitizePath(body.checkinPage ?? existing?.checkinPage ?? "/console/personal");
     const userIdRaw = body.userId ?? existing?.userId;
     const userId =
       userIdRaw === undefined || userIdRaw === null || String(userIdRaw).trim() === ""
@@ -320,7 +424,9 @@ export class SiteStore {
       deployTarget,
       quotaPerUsd,
       checkinPath,
+      checkinPage,
       ...(userId ? { userId } : {}),
+      ...(existing?.authStatus ? { authStatus: existing.authStatus } : {}),
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
     };
@@ -343,35 +449,30 @@ export class SiteStore {
         report.expandedPseudo.push(String((entry as any)?.id ?? entry));
       }
     } else if (isPlainObject(pseudo)) {
-      for (const [key, entry] of Object.entries(pseudo)) {
-        const value = isPlainObject(entry) ? { id: key, ...entry } : { id: key };
-        candidates.push({ raw: value, pseudo: true });
-        report.expandedPseudo.push(key);
+      for (const [id, entry] of Object.entries(pseudo)) {
+        candidates.push({ raw: { id, ...(isPlainObject(entry) ? entry : {}) }, pseudo: true });
+        report.expandedPseudo.push(id);
       }
-    } else if (pseudo !== undefined) {
-      report.ignoredFields["no_daily_checkin"] = ["应为数组或对象"];
     }
 
-    const allowed = new Set([
+    const known = new Set([
       "id", "remoteId", "name", "origin", "url", "baseUrl", "siteType", "proto",
-      "checkinMode", "deployTarget", "quotaPerUsd", "checkinPath", "userId", "apiKey", "confirmMultiIp",
+      "checkinMode", "checkinPath", "checkinPage", "deployTarget", "quotaPerUsd",
+      "userId", "apiKey", "accessToken", "cookie", "mgmt",
     ]);
 
-    for (const { raw, pseudo: isPseudo } of candidates) {
-      if (!isPlainObject(raw)) {
-        report.skipped.push(String(raw));
-        continue;
-      }
+    for (const { raw: rawValue, pseudo: isPseudo } of candidates) {
+      const raw = isPlainObject(rawValue) ? rawValue : {};
       const id = String(raw.id ?? "").trim();
       if (!ID_RE.test(id)) {
-        report.skipped.push(`${id || "(no id)"}: id 非法`);
+        report.skipped.push(`${id || "(空 id)"}: id 非法`);
         continue;
       }
       if (taken.has(id)) {
         report.skipped.push(`${id}: 已存在，不覆盖`);
         continue;
       }
-      const unknown = Object.keys(raw).filter((k) => !allowed.has(k));
+      const unknown = Object.keys(raw).filter((k) => !known.has(k));
       if (unknown.length) report.ignoredFields[id] = unknown;
 
       const originRaw = raw.origin ?? raw.url ?? raw.baseUrl;
@@ -392,7 +493,7 @@ export class SiteStore {
         ? (String(raw.deployTarget) as DeployTarget)
         : "local_only";
       if (deployTarget === "both") {
-        report.skipped.push(`${id}: deployTarget=both 需人格化确认，导入不自动采用`);
+        report.skipped.push(`${id}: deployTarget=both 须人工确认，导入不自动采用`);
         continue;
       }
       const remoteIdRaw = String(raw.remoteId ?? REMOTE_ID_MAP[id] ?? id);
@@ -404,15 +505,13 @@ export class SiteStore {
         report.skipped.push(`${id}: remoteId ${remoteIdRaw} 已存在，不覆盖`);
         continue;
       }
-      let importedMode: CheckinMode = isPseudo
+      let importedMode = isPseudo
         ? "none"
-        : CHECKIN_MODE_SET.has(String(raw.checkinMode))
-          ? (String(raw.checkinMode) as CheckinMode)
-          : "manual_only";
+        : (normalizeCheckinMode(raw.checkinMode) as CheckinMode);
       if (importedMode === "http_auto") {
         // The dryRun gate is a safety rule; an import must not silently bypass it.
-        importedMode = "manual_only";
-        (report.ignoredFields[id] ??= []).push("checkinMode: http_auto 需先当日 dryRun，已导入为 manual_only");
+        importedMode = "manual_link";
+        (report.ignoredFields[id] ??= []).push("checkinMode: http_auto 需先当日 dryRun，已导入为 manual_link");
       }
       const nowIso = new Date(this.deps.now()).toISOString();
       const site: Site = {
@@ -427,16 +526,22 @@ export class SiteStore {
         deployTarget,
         quotaPerUsd: numberOr(raw.quotaPerUsd, 500_000),
         checkinPath: sanitizePath(raw.checkinPath ?? "/api/user/sign_in"),
+        checkinPage: sanitizePath(raw.checkinPage ?? "/console/personal"),
         createdAt: nowIso,
         updatedAt: nowIso,
       };
       if (typeof raw.userId === "string" && raw.userId.trim()) site.userId = raw.userId.trim();
 
-      const apiKey = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
-      if (apiKey) {
-        await this.deps.vault.with(async (data) => {
-          data.siteKeys[id] = apiKey;
-          await this.deps.vault.write(data);
+      const apiKey = stringValue(raw.apiKey);
+      const mgmt = mgmtFromBody(raw);
+      if (apiKey || mgmt) {
+        await this.deps.vault.update((data) => {
+          const cred: SiteCredential = {};
+          if (apiKey) cred.apiKey = apiKey;
+          if (mgmt) cred.mgmt = { ...mgmt, updatedAt: nowIso };
+          cred.updatedAt = nowIso;
+          data.sites[id] = cred;
+          return data;
         });
       }
 
@@ -456,6 +561,51 @@ export class SiteStore {
   }
 }
 
+function authStateOf(site: Site, hasMgmt: boolean, hasApiKey: boolean): AuthState {
+  if (site.authStatus === "needs_relogin") return "needs_relogin";
+  if (site.authStatus === "apikey_invalid") return "apikey_invalid";
+  // unauthenticated means "no management login"; an sk- only site is still
+  // unauthenticated for balance/token/check-in purposes.
+  if (hasMgmt) return "ok";
+  void hasApiKey;
+  return "unauthenticated";
+}
+
+function mgmtFromBody(body: Record<string, unknown>): MgmtCredential | null {
+  const source = isPlainObject(body.mgmt) ? body.mgmt : body;
+  const accessToken = stringValue(source.accessToken);
+  const cookie = stringValue(source.cookie);
+  const userId = stringValue(source.userId) || stringValue(body.userId);
+  if (!accessToken && !cookie && !userId) return null;
+  return {
+    ...(accessToken ? { accessToken } : {}),
+    ...(cookie ? { cookie } : {}),
+    ...(userId ? { userId } : {}),
+  };
+}
+
+function hasCredentialPatch(body: Record<string, unknown>): boolean {
+  return (
+    typeof body.apiKey === "string" ||
+    body.clearApiKey === true ||
+    body.clearMgmt === true ||
+    isPlainObject(body.mgmt) ||
+    body.accessToken !== undefined ||
+    body.cookie !== undefined
+  );
+}
+
+function cloneCredential(cred: SiteCredential | undefined): SiteCredential {
+  return JSON.parse(JSON.stringify(cred ?? {}));
+}
+
+function credentialOf(entry: SiteCredential | undefined): AuthCredential | null {
+  if (!entry) return null;
+  if (entry.mgmt?.accessToken || entry.mgmt?.cookie) return { kind: "mgmt", mgmt: entry.mgmt };
+  if (entry.apiKey) return { kind: "apiKey", key: entry.apiKey };
+  return null;
+}
+
 function lastFailDay(state: SiteCheckinState): string | null {
   const days = Object.entries(state.days ?? {})
     .filter(([, rec]) => rec.status === "fail")
@@ -470,18 +620,23 @@ function pick<T extends string>(value: unknown, allowed: Set<string>, field: str
   return v as T;
 }
 
-function cleanName(value: unknown): string {
-  return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80);
-}
-
 function numberOr(value: unknown, fallback: number): number {
   const n = typeof value === "number" ? value : Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+function cleanName(value: unknown): string {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80);
+}
+
 function sanitizePath(value: unknown): string {
   const raw = String(value ?? "").trim();
-  if (!raw) return "/api/user/sign_in";
-  if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("://")) return "/api/user/sign_in";
+  if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\") || raw.includes("..")) {
+    return "/";
+  }
   return raw.slice(0, 200);
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
 }

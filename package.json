@@ -2,7 +2,7 @@
   "name": "magpie-welfare-hub",
   "version": "0.1.0",
   "private": true,
-  "description": "Magpie page plugin for welfare-site check-in, balance, model probing and local/remote channel sync",
+  "description": "Magpie page plugin for welfare-site check-in, balance, passive model catalog and local/remote channel sync",
   "type": "module",
   "license": "MIT",
   "main": "dist/plugin.js",

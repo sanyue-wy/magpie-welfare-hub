@@ -23,7 +23,7 @@
     el("title").textContent = lang.startsWith("zh") ? "公益站中心" : "Welfare Hub";
     status.textContent = text.connecting;
     if (theme && typeof theme.dark === "boolean") {
-      document.documentElement.style.colorScheme = theme.dark ? "dark" : "light";
+      document.documentElement.dataset.theme = theme.dark ? "dark" : "light";
     }
   }
   (async () => {
@@ -53,7 +53,7 @@
         status.textContent = text.fallback;
         const field = el("service-url");
         field.value = localFallback;
-        field.onclick = () => field.select();
+        field.addEventListener("click", () => field.select());
         el("fallback").hidden = false;
       }, 4000);
     }

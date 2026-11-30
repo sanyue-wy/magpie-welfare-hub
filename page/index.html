@@ -1,39 +1,12 @@
 <!doctype html>
-<html lang="zh-Hans">
+<html lang="zh-Hans" data-theme="auto">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>公益站中心</title>
-  <style>
-    :root { color-scheme: light dark; }
-    html, body { height: 100%; margin: 0; }
-    body {
-      display: grid; place-items: center;
-      font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-      background: #eef8f7; color: #123c3a;
-    }
-    @media (prefers-color-scheme: dark) {
-      body { background: #05171a; color: #d7fbf5; }
-      .card { background: #0a2428 !important; box-shadow: none !important; border-color: #15494c !important; }
-      #service-url { background: #05171a; color: #d7fbf5; border-color: #1b5b5e; }
-    }
-    .card {
-      max-width: 460px; width: calc(100% - 48px); padding: 28px 30px;
-      background: #ffffff; border: 1px solid #d6eeeb; border-radius: 14px;
-      box-shadow: 0 12px 40px rgba(15, 158, 153, 0.12);
-    }
-    h1 { margin: 0 0 10px; font-size: 20px; color: #0f9e99; }
-    p { margin: 8px 0; }
-    #status { color: #4d7c79; }
-    #fallback { margin-top: 16px; }
-    #service-url {
-      width: 100%; box-sizing: border-box; padding: 8px 10px; margin-top: 6px;
-      border: 1px solid #cfe8e5; border-radius: 8px; background: #f6fcfb; color: #123c3a;
-      font: 12px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
-    }
-  </style>
+  <link rel="stylesheet" href="app.css" />
 </head>
-<body>
+<body class="boot">
   <main class="card">
     <h1 id="title">公益站中心</h1>
     <p id="status">正在连接公益站中心服务…</p>
