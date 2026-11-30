@@ -42,13 +42,33 @@ export function isPrivateHost(hostname: string): boolean {
   if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;
   if (PRIVATE_V4.some((re) => re.test(host))) return true;
   if (host.includes(":")) {
-    // IPv6: ::1, fc00::/7, fe80::/10, IPv4-mapped 127/10/192.168
-    if (host === "::" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) {
+    // IPv6: ::, ::1, fc00::/7, fe00::/8 (link-local + site-local),
+    // IPv4-mapped / IPv4-compatible forms in dotted or hex notation.
+    if (host === "::" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe")) {
       return true;
     }
+    const mapped = mappedV4(host);
+    if (mapped) return isPrivateHost(mapped);
     if (host.startsWith("::ffff:")) return isPrivateHost(host.slice(7));
   }
   return false;
+}
+
+/** Convert `::ffff:7f00:1` / `::7f00:1` to dotted IPv4; anything else -> null. */
+function mappedV4(host: string): string | null {
+  const m = /^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (!m) return null;
+  const hi = Number.parseInt(m[1], 16);
+  const lo = Number.parseInt(m[2], 16);
+  return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+}
+
+/**
+ * True for a private/loopback/link-local address as returned by DNS
+ * (`lookup`), including IPv4-mapped IPv6 notation.
+ */
+export function isPrivateAddress(address: string): boolean {
+  return isPrivateHost(address);
 }
 
 /** True only for the loopback interface; used to permit plain HTTP for local debugging. */

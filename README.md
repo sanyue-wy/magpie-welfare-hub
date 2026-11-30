@@ -44,7 +44,7 @@ $bun = Join-Path $bun 'magpie-bun.exe'
 ```
 
 测试只访问本机随机端口 Mock 上游与 Mock 远端，**不访问任何真实公益站**；
-DPAPI 使用真实 PowerShell 往返。当前结果：**117 pass / 0 fail**。
+DPAPI 使用真实 PowerShell 往返。当前结果：**121 pass / 0 fail**。
 
 ### 构建发布入口
 
@@ -131,6 +131,8 @@ magpie plugin rm magpie-welfare-hub
   `Browser.close`，5 秒后才 kill。
 - 日志、错误、命令行参数中不出现明文 Key / Cookie / Token。
 - 远端推送要求 https 公网地址；私网/回环/链路本地一律拒绝。
+- 站点识别先做 DNS 解析，任一答案落在回环/私网/链路本地即拒绝，并拒绝
+  IPv4-mapped/compatible IPv6 字面量；识别请求不跟随重定向。
 
 ## 数据目录
 

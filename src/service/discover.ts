@@ -1,11 +1,19 @@
+import { lookup as dnsLookup } from "node:dns/promises";
 import type { CheckinMode, Proto, SiteDiscovery, SiteType } from "../shared/types.ts";
-import { isPlainObject, isPrivateHost, parseHttpUrl } from "../shared/validate.ts";
+import { isPlainObject, isPrivateAddress, isPrivateHost, parseHttpUrl } from "../shared/validate.ts";
 import { httpRequest, parseJsonBody } from "../shared/http.ts";
 import { ApiError } from "./store.ts";
+
+export interface ResolvedAddress {
+  address: string;
+  family: number;
+}
 
 export interface DiscoverContext {
   fetchImpl: typeof fetch;
   settings: { checkinTimeoutMs: number };
+  /** Test seam; production uses the system resolver. */
+  resolveHost?: (hostname: string) => Promise<ResolvedAddress[]>;
 }
 
 const DEFAULT_QUOTA_PER_USD = 500_000;
@@ -39,6 +47,11 @@ const NEW_API_MARKERS = ["quota_per_unit", "display_in_currency", "turnstile_che
  */
 export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Promise<SiteDiscovery> {
   const origin = validateOrigin(rawOrigin);
+  // A literal public host can still point at an internal IP through DNS.
+  // Resolve first and refuse if *any* address is private. Bun's fetch cannot
+  // pin the connection to the checked address, so this narrows (not removes)
+  // the rebinding window; redirects are never followed.
+  await assertPublicResolution(origin, ctx.resolveHost ?? defaultResolve);
 
   const base = defaultDiscovery(origin);
   const warnings = base.warnings;
@@ -116,6 +129,34 @@ function validateOrigin(rawOrigin: string): string {
     throw new ApiError(400, "discover_private_host", "站点主机为回环、私网或链路本地地址，已拒绝");
   }
   throw new ApiError(400, "discover_invalid_url", parsed.issue ?? "站点 URL 不合法");
+}
+
+async function defaultResolve(hostname: string): Promise<ResolvedAddress[]> {
+  const rows = await dnsLookup(hostname, { all: true });
+  return rows.map((row) => ({ address: row.address, family: row.family }));
+}
+
+/**
+ * Reject a public-looking hostname that resolves to loopback/RFC1918/link-local.
+ * Every returned address is checked; a single private answer is enough to stop.
+ */
+async function assertPublicResolution(
+  origin: string,
+  resolveHost: (hostname: string) => Promise<ResolvedAddress[]>,
+): Promise<void> {
+  const host = new URL(origin).hostname.replace(/^\[|\]$/g, "");
+  let rows: ResolvedAddress[];
+  try {
+    rows = await resolveHost(host);
+  } catch {
+    throw new ApiError(400, "discover_invalid_url", "无法解析站点主机，已拒绝");
+  }
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new ApiError(400, "discover_invalid_url", "站点主机没有可用地址，已拒绝");
+  }
+  if (rows.some((row) => isPrivateAddress(String(row.address)))) {
+    throw new ApiError(400, "discover_private_host", "站点主机解析到回环、私网或链路本地地址，已拒绝");
+  }
 }
 
 function defaultDiscovery(origin: string): SiteDiscovery {

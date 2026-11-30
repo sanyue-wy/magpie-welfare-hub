@@ -108,10 +108,10 @@ chat/completion 请求。目录只读 `/models`、`/v1/models`、Gemini `/v1beta
 真实输出（2026-11-30，阶段二完成后）：
 
 ```
-117 pass
+121 pass
 0 fail
-558 expect() calls
-Ran 117 tests across 12 files. [89.29s]
+577 expect() calls
+Ran 121 tests across 12 files. [89.84s]
 $ bun scripts/build.ts
 built dist/plugin.js (1 output)
 ```
@@ -132,6 +132,7 @@ built dist/plugin.js (1 output)
 | 按需单 Key、列表脱敏、日志无明文 | `tests/balance-tokens.test.ts` |
 | cURL 三种格式解析、警告不含输入 | `tests/curl.test.ts` |
 | 被动站点识别、私网/纯 http 拒绝、零凭据 | `tests/discover.test.ts` |
+| 发现前 DNS 解析、任一私网答案拒绝、IPv4-mapped IPv6 拒绝 | `tests/discover.test.ts` |
 | 浏览器路径探测、Profile 锁探测、`BROWSER_LOGIN_STUB` | `tests/browser-login.test.ts` |
 | 真实占用 `lockfile` 返回 409「请先关闭插件浏览器窗口」 | `tests/browser-login.test.ts` |
 | Mock CDP：Cookie 域名过滤、userId、无 `Runtime.enable`、`Browser.close` | `tests/browser-login.test.ts` |
@@ -218,7 +219,10 @@ I/O 异步且有超时；签到脱离 host 的场景由 `src/cli/checkin.ts` + �
    只记录脱敏命令。
 3. **远程 CDP 仅用于本机**：调试端口只绑 `127.0.0.1`，Profile 独立；不读取
    用户日常浏览器数据。
-4. **DNS rebinding**：远端/发现只做字面私网/回环校验，未做 DNS 解析后再校验。
+4. **DNS rebinding 残余窗口**：发现流程现在会先解析主机，任一答案命中
+   回环/私网/链路本地即拒绝，并拒绝 IPv4-mapped/compatible IPv6 字面量；
+   重定向不跟随。但 Bun `fetch` 无法把连接固定到已校验的 IP，校验与请求之间
+   仍存在极小的 rebinding 窗口；远端同步仍只做字面校验。
 5. **未引入 `tsc`**：零第三方依赖，`bun test` + `bun run build` 作为门禁；
    Bun 转译不做类型检查。
 6. **真实站点签到未验证**：默认路径 `/api/user/sign_in`，可按站点覆盖；

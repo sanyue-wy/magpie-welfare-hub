@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { discoverSite, type DiscoverContext } from "../src/service/discover.ts";
+import { discoverSite, type DiscoverContext, type ResolvedAddress } from "../src/service/discover.ts";
 import { ApiError } from "../src/service/store.ts";
 
 interface RecordedCall {
@@ -23,8 +23,13 @@ function makeFetch(
   }) as unknown as typeof fetch;
 }
 
-function ctxFor(fetchImpl: typeof fetch): DiscoverContext {
-  return { fetchImpl, settings: { checkinTimeoutMs: 2_000 } };
+const PUBLIC_DNS: ResolvedAddress[] = [{ address: "93.184.216.34", family: 4 }];
+
+function ctxFor(
+  fetchImpl: typeof fetch,
+  resolveHost: (hostname: string) => Promise<ResolvedAddress[]> = async () => PUBLIC_DNS,
+): DiscoverContext {
+  return { fetchImpl, settings: { checkinTimeoutMs: 2_000 }, resolveHost };
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -234,6 +239,63 @@ describe("discoverSite URL and SSRF guards", () => {
     expect(err).toBeInstanceOf(ApiError);
     expect(err.status).toBe(400);
     expect(err.code).toBe("discover_private_host");
+    expect(calls.length).toBe(0);
+  });
+
+  test("rejects IPv4-mapped and IPv4-compatible IPv6 literals", async () => {
+    const calls: RecordedCall[] = [];
+    const fetchImpl = makeFetch(() => jsonResponse({}), calls);
+
+    for (const target of ["https://[::ffff:7f00:1]", "https://[::7f00:1]", "https://[::ffff:127.0.0.1]"]) {
+      const err = await rejection(discoverSite(ctxFor(fetchImpl), target));
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(400);
+      expect(err.code).toBe("discover_private_host");
+    }
+    expect(calls.length).toBe(0);
+  });
+
+  test("rejects a public hostname that resolves to a private address", async () => {
+    const calls: RecordedCall[] = [];
+    const fetchImpl = makeFetch(() => jsonResponse({}), calls);
+    const resolveHost = async () => [{ address: "127.0.0.1", family: 4 }];
+
+    const err = await rejection(discoverSite(ctxFor(fetchImpl, resolveHost), "https://welfare.example.com"));
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(400);
+    expect(err.code).toBe("discover_private_host");
+    expect(calls.length).toBe(0);
+  });
+
+  test("rejects when any DNS answer is private (mixed answers)", async () => {
+    const calls: RecordedCall[] = [];
+    const fetchImpl = makeFetch(() => jsonResponse({}), calls);
+    const resolveHost = async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "10.1.2.3", family: 4 },
+    ];
+
+    const err = await rejection(discoverSite(ctxFor(fetchImpl, resolveHost), "https://welfare.example.com"));
+    expect(err.code).toBe("discover_private_host");
+    expect(calls.length).toBe(0);
+  });
+
+  test("unresolvable or empty DNS answers are rejected before fetching", async () => {
+    const calls: RecordedCall[] = [];
+    const fetchImpl = makeFetch(() => jsonResponse({}), calls);
+
+    const failing = await rejection(
+      discoverSite(
+        ctxFor(fetchImpl, async () => {
+          throw new Error("ENOTFOUND");
+        }),
+        "https://welfare.example.com",
+      ),
+    );
+    expect(failing.code).toBe("discover_invalid_url");
+
+    const empty = await rejection(discoverSite(ctxFor(fetchImpl, async () => []), "https://welfare.example.com"));
+    expect(empty.code).toBe("discover_invalid_url");
     expect(calls.length).toBe(0);
   });
 });

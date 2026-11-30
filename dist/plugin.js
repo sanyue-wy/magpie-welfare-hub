@@ -578,13 +578,27 @@ function isPrivateHost(hostname) {
   if (PRIVATE_V4.some((re) => re.test(host)))
     return true;
   if (host.includes(":")) {
-    if (host === "::" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) {
+    if (host === "::" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe")) {
       return true;
     }
+    const mapped = mappedV4(host);
+    if (mapped)
+      return isPrivateHost(mapped);
     if (host.startsWith("::ffff:"))
       return isPrivateHost(host.slice(7));
   }
   return false;
+}
+function mappedV4(host) {
+  const m = /^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (!m)
+    return null;
+  const hi = Number.parseInt(m[1], 16);
+  const lo = Number.parseInt(m[2], 16);
+  return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+}
+function isPrivateAddress(address) {
+  return isPrivateHost(address);
 }
 function isLoopbackHost(hostname) {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -3340,6 +3354,7 @@ function parseCurlOrFetch(text) {
 }
 
 // src/service/discover.ts
+import { lookup as dnsLookup } from "dns/promises";
 var DEFAULT_QUOTA_PER_USD = 500000;
 var DEFAULT_CHECKIN_PAGE = "/console/personal";
 var DEFAULT_CHECKIN_PATHS = {
@@ -3355,6 +3370,7 @@ var MAX_BODY_BYTES = 1048576;
 var NEW_API_MARKERS = ["quota_per_unit", "display_in_currency", "turnstile_check", "checkin_enabled"];
 async function discoverSite(ctx, rawOrigin) {
   const origin = validateOrigin(rawOrigin);
+  await assertPublicResolution(origin, ctx.resolveHost ?? defaultResolve);
   const base = defaultDiscovery(origin);
   const warnings = base.warnings;
   const outcome = await httpRequest(`${origin}/api/status`, {
@@ -3418,6 +3434,25 @@ function validateOrigin(rawOrigin) {
     throw new ApiError(400, "discover_private_host", "\u7AD9\u70B9\u4E3B\u673A\u4E3A\u56DE\u73AF\u3001\u79C1\u7F51\u6216\u94FE\u8DEF\u672C\u5730\u5730\u5740\uFF0C\u5DF2\u62D2\u7EDD");
   }
   throw new ApiError(400, "discover_invalid_url", parsed.issue ?? "\u7AD9\u70B9 URL \u4E0D\u5408\u6CD5");
+}
+async function defaultResolve(hostname) {
+  const rows = await dnsLookup(hostname, { all: true });
+  return rows.map((row) => ({ address: row.address, family: row.family }));
+}
+async function assertPublicResolution(origin, resolveHost) {
+  const host = new URL(origin).hostname.replace(/^\[|\]$/g, "");
+  let rows;
+  try {
+    rows = await resolveHost(host);
+  } catch {
+    throw new ApiError(400, "discover_invalid_url", "\u65E0\u6CD5\u89E3\u6790\u7AD9\u70B9\u4E3B\u673A\uFF0C\u5DF2\u62D2\u7EDD");
+  }
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new ApiError(400, "discover_invalid_url", "\u7AD9\u70B9\u4E3B\u673A\u6CA1\u6709\u53EF\u7528\u5730\u5740\uFF0C\u5DF2\u62D2\u7EDD");
+  }
+  if (rows.some((row) => isPrivateAddress(String(row.address)))) {
+    throw new ApiError(400, "discover_private_host", "\u7AD9\u70B9\u4E3B\u673A\u89E3\u6790\u5230\u56DE\u73AF\u3001\u79C1\u7F51\u6216\u94FE\u8DEF\u672C\u5730\u5730\u5740\uFF0C\u5DF2\u62D2\u7EDD");
+  }
 }
 function defaultDiscovery(origin) {
   return {
