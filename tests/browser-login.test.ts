@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -107,21 +108,7 @@ describe("browser resolution and profile lock probing", () => {
     }
   });
 
-  test("capture reports the not-logged-in state when no cookie store exists", async () => {
-    dir = await tempDir("wh-still-open-");
-    const paths = pathsFor(dir);
-    await mkdir(paths.browserProfile, { recursive: true });
-    let failure: any = null;
-    try {
-      await captureCredentials(paths, site("cat-open"), { timeoutMs: 1_000 });
-    } catch (err) {
-      failure = err;
-    }
-    expect(failure?.status).toBe(409);
-    expect(failure?.code).toBe("browser_not_logged_in");
-  });
-
-  test("capture reports a missing profile cookie store instead of inventing one", async () => {
+  test("a missing cookie store is reported as cookie_db_unreadable", async () => {
     dir = await tempDir("wh-no-cookies-");
     const paths = pathsFor(dir);
     await mkdir(paths.browserProfile, { recursive: true });
@@ -131,34 +118,150 @@ describe("browser resolution and profile lock probing", () => {
     } catch (err) {
       failure = err;
     }
-    expect(failure?.status).toBe(409);
-    expect(failure?.code).toBe("browser_not_logged_in");
+    expect(failure?.status).toBe(422);
+    expect(failure?.code).toBe("cookie_db_unreadable");
+  });
+
+  test("a locked profile returns 409 browser_still_open after the short grace", async () => {
+    dir = await tempDir("wh-lock-capture-");
+    const paths = pathsFor(dir);
+    const lock = join(paths.browserProfile, "lockfile");
+    await mkdir(lock, { recursive: true });
+    await writeFile(join(lock, "held"), "x");
+    const holder = Bun.spawn(["powershell", "-NoProfile", "-Command", "Start-Sleep -Seconds 20"], {
+      cwd: lock,
+      stdout: "ignore",
+      stderr: "ignore",
+      windowsHide: true,
+    });
+    try {
+      await Bun.sleep(900);
+      const started = Date.now();
+      let failure: any = null;
+      try {
+        await captureCredentials(paths, site("cat-locked"), { timeoutMs: 900 });
+      } catch (err) {
+        failure = err;
+      }
+      expect(failure?.status).toBe(409);
+      expect(failure?.code).toBe("browser_still_open");
+      // It must stop after the grace, not wait blindly for 20 seconds.
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      holder.kill();
+      await Bun.sleep(200);
+    }
+  }, 30_000);
+
+  test("a host with no rows is no_matching_host", async () => {
+    dir = await tempDir("wh-no-host-");
+    const paths = pathsFor(dir);
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    makeCookieDb(paths.browserProfile, [["other.example", "session", Buffer.from("v10deadbeef", "hex")]]);
+    let failure: any = null;
+    try {
+      await captureFromProfile(paths.browserProfile, site("cat-other"), { aesKey: key, timeoutMs: 1_000 });
+    } catch (err) {
+      failure = err;
+    }
+    expect(failure?.status).toBe(422);
+    expect(failure?.code).toBe("no_matching_host");
+  });
+
+  test("only cf_clearance present is session_cookie_not_persisted", async () => {
+    dir = await tempDir("wh-cf-only-");
+    const paths = pathsFor(dir);
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    makeCookieDb(paths.browserProfile, [["cat.example", "cf_clearance", Buffer.from("v10deadbeef", "hex")]]);
+    let failure: any = null;
+    try {
+      await captureFromProfile(paths.browserProfile, site("cat-cf"), { aesKey: key, timeoutMs: 1_000 });
+    } catch (err) {
+      failure = err;
+    }
+    expect(failure?.status).toBe(422);
+    expect(failure?.code).toBe("session_cookie_not_persisted");
+  });
+
+  test("a v20 auth cookie is v20_app_bound_encryption, even next to a v10 cf_clearance", async () => {
+    dir = await tempDir("wh-v20-");
+    const paths = pathsFor(dir);
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    makeCookieDb(paths.browserProfile, [
+      ["cat.example", "cf_clearance", "v10deadbeef"],
+      ["cat.example", "session", Buffer.concat([Buffer.from("v20"), Buffer.alloc(40)])],
+    ]);
+    let failure: any = null;
+    try {
+      await captureFromProfile(paths.browserProfile, site("cat-v20"), { aesKey: key, timeoutMs: 1_000 });
+    } catch (err) {
+      failure = err;
+    }
+    expect(failure?.status).toBe(422);
+    expect(failure?.code).toBe("v20_app_bound_encryption");
+  });
+
+  test("a v20 cf_clearance with a v10 session is not an error", async () => {
+    dir = await tempDir("wh-cf-v20-");
+    const paths = pathsFor(dir);
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    const blob = await encryptV10(key, "cat.example", "ok-value");
+    makeCookieDb(paths.browserProfile, [
+      ["cat.example", "cf_clearance", Buffer.concat([Buffer.from("v20"), Buffer.alloc(40)])],
+      ["cat.example", "session", blob],
+    ]);
+    const result = await captureFromProfile(paths.browserProfile, site("cat-mixed"), {
+      aesKey: key,
+      timeoutMs: 1_000,
+    });
+    expect(result.mgmt.cookie).toBe("session=ok-value");
   });
 
   test("decrypts a v10 Chromium cookie (SHA-256 host prefix + AES-256-GCM)", async () => {
     dir = await tempDir("wh-cookie-db-");
     const paths = pathsFor(dir);
-    await mkdir(join(paths.browserProfile, "Default", "Network"), { recursive: true });
     const key = crypto.getRandomValues(new Uint8Array(32));
-    const host = "cat.example";
-    const value = "cookie-secret-value";
-    const digest = Buffer.from(await crypto.subtle.digest("SHA-256", Buffer.from(host)));
-    const plain = Buffer.concat([digest, Buffer.from(value)]);
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const subtle = crypto.subtle;
-    const imported = await subtle.importKey("raw", key, "AES-GCM", false, ["encrypt"]);
-    const cipher = Buffer.from(await subtle.encrypt({ name: "AES-GCM", iv }, imported, plain));
-    const blob = Buffer.concat([Buffer.from("v10"), Buffer.from(iv), cipher]);
-
-    const db = new Database(join(paths.browserProfile, "Default", "Network", "Cookies"));
-    db.run("create table cookies (host_key text, name text, encrypted_value blob)");
-    db.run("insert into cookies values (?, ?, ?)", [host, "session", blob]);
-    db.close();
+    const blob = await encryptV10(key, "cat.example", "cookie-secret-value");
+    makeCookieDb(paths.browserProfile, [["cat.example", "session", blob]]);
 
     const result = await captureFromProfile(paths.browserProfile, site("cat-db"), { aesKey: key });
-    expect(result.mgmt.cookie).toBe(`session=${value}`);
+    expect(result.mgmt.cookie).toBe("session=cookie-secret-value");
+  });
+
+  test("capture leaves no wh-cookie-* scratch directories behind", async () => {
+    dir = await tempDir("wh-scratch-");
+    const paths = pathsFor(dir);
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    const blob = await encryptV10(key, "cat.example", "v");
+    makeCookieDb(paths.browserProfile, [["cat.example", "session", blob]]);
+    const { readdir } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const before = (await readdir(tmpdir())).filter((n) => n.startsWith("wh-cookie"));
+    await captureFromProfile(paths.browserProfile, site("cat-scratch"), { aesKey: key });
+    const after = (await readdir(tmpdir())).filter((n) => n.startsWith("wh-cookie"));
+    expect(after).toEqual(before);
   });
 });
+
+async function encryptV10(key: Uint8Array, host: string, value: string): Promise<Buffer> {
+  const digest = Buffer.from(await crypto.subtle.digest("SHA-256", Buffer.from(host)));
+  const plain = Buffer.concat([digest, Buffer.from(value)]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const imported = await crypto.subtle.importKey("raw", key, "AES-GCM", false, ["encrypt"]);
+  const cipher = Buffer.from(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, imported, plain));
+  return Buffer.concat([Buffer.from("v10"), Buffer.from(iv), cipher]);
+}
+
+function makeCookieDb(profileDir: string, rows: Array<[string, string, Buffer]>): void {
+  const dir = join(profileDir, "Default", "Network");
+  mkdirSync(dir, { recursive: true });
+  const db = new Database(join(dir, "Cookies"));
+  db.run("create table cookies (host_key text, name text, encrypted_value blob)");
+  for (const [host, name, hex] of rows) {
+    db.run("insert into cookies values (?, ?, ?)", [host, name, hex]);
+  }
+  db.close();
+}
 
 function site(id: string) {
   return {

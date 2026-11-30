@@ -11,6 +11,8 @@ Provider 管理，以及把**有 API Key 的**健康站点同步到远端常驻�
 - **没有模型探活**：只读 `/models`，不发送任何 chat/completion 请求
 - 签到可独立于 Magpie host 运行（CLI + 动态寻址 PowerShell 包装器）
 
+当前版本 **v3.3.1**；各版本做了什么见 [docs/VERSION.md](docs/VERSION.md)。
+
 ---
 
 ## 快速开始
@@ -44,7 +46,7 @@ $bun = Join-Path $bun 'magpie-bun.exe'
 ```
 
 测试只访问本机随机端口 Mock 上游与 Mock 远端，**不访问任何真实公益站**；
-DPAPI 使用真实 PowerShell 往返。当前结果：**127 pass / 0 fail**。
+DPAPI 使用真实 PowerShell 往返。当前结果：**146 pass / 0 fail**。
 
 ### 构建发布入口
 

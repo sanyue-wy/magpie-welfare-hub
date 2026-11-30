@@ -201,6 +201,10 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
   const server = (globalThis as any).Bun.serve({
     hostname,
     port,
+    // Bun's default is 10s. A capture that waits on the profile lock plus a
+    // DPAPI round-trip can exceed it, and a dropped connection surfaces in the
+    // page as `Failed to fetch` instead of the real error code.
+    idleTimeout: 60,
     fetch: handler,
     error: (err: unknown) => {
       logger.error("http.fatal", redact(String((err as any)?.message ?? err)));
@@ -374,6 +378,9 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     if (request.method === "GET" && path === "/assets/app.css") {
       return await asset("app.css", "text/css; charset=utf-8", headers);
     }
+    if (request.method === "GET" && path === "/assets/capture-errors.js") {
+      return await asset("capture-errors.js", "text/javascript; charset=utf-8", headers);
+    }
     if (request.method === "GET" && path === "/favicon.ico") {
       return new Response(null, { status: 204, headers });
     }
@@ -391,7 +398,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     }
 
     if (path === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "0.1.0", protocol: 1 }, headers);
+      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.3.1", protocol: 1 }, headers);
     }
 
     // One-time nonce -> short-lived session token. The HTML shell only ever
@@ -483,25 +490,25 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       if (!siteId) return jsonError(400, "site_id_required", "请提供 siteId", undefined, headers);
       const site = await store.require(siteId);
       await refreshCtxSettings();
+      // Capture only reads + persists the credential and returns quickly: one
+      // DPAPI round-trip. Balance and tokens are refreshed by the page with
+      // their own requests afterwards, so a slow upstream cannot time out the
+      // capture and leave the page stuck.
       const captured = await captureCredentials(paths, site);
+      if (!captured.mgmt.cookie && !captured.mgmt.accessToken && !captured.mgmt.userId) {
+        // Never overwrite an existing working credential with an empty one.
+        return jsonError(
+          422,
+          "no_credential_captured",
+          "未从浏览器捕获到可用的登录凭据；已保留原有凭据",
+          { warnings: captured.warnings },
+          headers,
+        );
+      }
       await store.update(siteId, { mgmt: captured.mgmt });
       logger.info("credentials.browser", `站点 ${siteId} 已从浏览器捕获管理凭据`, siteId);
-
-      const warnings = [...captured.warnings];
-      let balance: unknown = null;
-      let tokens: unknown = null;
-      try {
-        balance = await store.withSiteAuth(siteId, (cred) => balanceFor(ctx, site, cred));
-      } catch (err: any) {
-        warnings.push(`余额读取失败：${redact(String(err?.message ?? err))}`);
-      }
-      try {
-        tokens = await store.withSiteAuth(siteId, (cred) => getTokens(ctx, site, cred));
-      } catch (err: any) {
-        warnings.push(`令牌列表读取失败：${redact(String(err?.message ?? err))}`);
-      }
       const fresh = await store.require(siteId);
-      return jsonResponse({ warnings, balance, tokens, site: await decorate(fresh) }, headers);
+      return jsonResponse({ warnings: captured.warnings, site: await decorate(fresh) }, headers);
     }
 
     if (path === "/api/auth/parse-curl" && method === "POST") {
@@ -570,8 +577,11 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
         return jsonResponse({ site: await decorate(view) }, headers);
       }
       if (sub === undefined && method === "DELETE") {
+        // Be explicit when the site is already gone: a silent 200 hid stale
+        // pages and made "delete does nothing" hard to diagnose.
+        if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
         await store.remove(id);
-        return jsonResponse({ ok: true }, headers);
+        return jsonResponse({ ok: true, id }, headers);
       }
       if (sub === "checkin" && parts[4] === undefined && method === "POST") {
         if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
@@ -838,7 +848,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
           node: process.versions.node ?? null,
           detectedBun: await detectBun(),
           magpieVersion: "0.1.5085",
-          plugin: { name: "magpie-welfare-hub", version: "0.1.0" },
+          plugin: { name: "magpie-welfare-hub", version: "3.3.1" },
         },
         headers,
       );

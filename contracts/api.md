@@ -78,6 +78,10 @@ export default {
   `403 host_not_allowed`。
 - 页面 nonce（60 秒、单次）→ `POST /api/session` → 24 小时会话 token。
   master token 绝不写入 HTML，不支持 `?token=`。
+- 宿主重启插件时，新宿主若发现 4391 已被旧 Service 占用会先 attach；旧宿主退出
+  后由新宿主的看门狗重新绑定该端口（每 2 秒探 `/api/health`，连续两次失败才接管，
+  端口仍被占用则持续重试）。页面侧轮询 `/api/health`，Service 恢复后自动重载外壳
+  换取新 nonce（15 秒内至多重载一次）。
 - `/api/*` 需要请求头 `X-Plugin-Token`。`/api/health` 与 `/api/session` 例外。
 - `Origin`：缺省、`null`、同源或任意本机回环 origin 放行；其余
   `403 origin_not_allowed`。
@@ -92,14 +96,14 @@ export default {
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | 无鉴权健康检查 |
+| GET | `/api/health` | 无鉴权健康检查；返回插件 `version`（当前 `3.3.1`） |
 | POST | `/api/session` | 无鉴权；一次性 nonce 换会话令牌 |
 | GET | `/api/overview` | 计数、站点视图、迁移/污染警告、最近日志 |
 | GET | `/api/sites` | 站点视图（明文凭据永不返回） |
 | POST | `/api/sites` | 新增站点；`apiKey` / `mgmt` 只写 vault |
 | POST | `/api/sites/discover` | `{url}` 被动识别站点类型/换算率/签到模式（GET `/api/status`） |
 | PATCH | `/api/sites/:id` | 修改站点/凭据；`clearApiKey`、`clearMgmt` 可清除 |
-| DELETE | `/api/sites/:id` | 删除站点、vault 凭据与签到记录 |
+| DELETE | `/api/sites/:id` | 删除站点、vault 凭据与签到记录；不存在返回 `404 site_not_found` |
 | POST | `/api/sites/:id/checkin` | `{dryRun?: boolean, note?}`，默认 dryRun=true |
 | POST | `/api/sites/:id/checkin/assist` | `browser_assist`：打开签到页（无调试端口） |
 | POST | `/api/sites/:id/checkin/confirm` | `browser_assist`：读 `/api/user/self` 后记 `manual` |
@@ -110,7 +114,7 @@ export default {
 | POST | `/api/sites/:id/models` | 被动模型目录；需要 API Key，绝不发 chat/completion |
 | POST | `/api/auth/parse-curl` | `{siteId,text,apply?}` 解析 bash/cmd/fetch；默认写入 mgmt/apiKey；URL 与站点 origin 不一致时 400 `curl_origin_mismatch`，不写入 |
 | POST | `/api/sites/:id/browser/login` | 用独立 Profile 打开**无调试端口**的普通登录窗口 |
-| POST | `/api/auth/browser/capture` | `{siteId}` 从已关闭的 Profile 读取 Cookie → vault.mgmt，并拉余额/脱敏令牌；窗口未关返回 `409 browser_still_open` |
+| POST | `/api/auth/browser/capture` | `{siteId}` 从已关闭的 Profile 读取 Cookie → vault.mgmt 后**立即返回**（不再同步拉余额/令牌）；失败分类见下 |
 | POST | `/api/sites/:id/browser/close` | 温和关闭浏览器 |
 | POST | `/api/sites/:id/open` | `{target:"site"|"checkin"}`，后端 `explorer.exe` 打开 |
 | GET | `/api/browser/status` | 浏览器路径、独立 Profile、锁状态 |
@@ -272,9 +276,21 @@ $cipher=[System.Security.Cryptography.ProtectedData]::Protect($plain,$null,'Curr
   `-pipe`）。Chromium 一旦带调试端点，页面 `navigator.webdriver` 即为 `true`，
   Cloudflare Turnstile 会直接判「验证失败」，因此登录窗口必须是普通窗口。
 - 捕获：**在登录窗口关闭后**读取 `<profile>/Default/Network/Cookies`：
-  - 运行中的 Chromium 会锁住该 SQLite（`EBUSY`，`esentutl` 也无法复制），
-    所以 `captureCredentials` 遇到仍在运行的会话返回 `409 browser_still_open`；
-  - 复制 `Cookies` / `-wal` / `-shm` 到临时目录后用 `Bun.sqlite` 只读打开；
+  - Profile 仍被占锁时给最多 **3 秒宽限（每 300ms 重试）**；仍被占用则返回
+    `409 browser_still_open`（页面显示「结束登录浏览器」，调 `POST /api/browser/close`，
+    只结束插件自己拉起的进程树），不再盲等 20 秒；
+  - 错误码**无重叠**，且任何失败都**不覆盖已有 `mgmt`**：
+    `422 cookie_db_unreadable`（读不到 `Cookies` / `Local State`）、
+    `422 dpapi_failed`（DPAPI 解包失败）、
+    `422 no_matching_host`（目标 host 一行都没有）、
+    `422 v20_app_bound_encryption`（鉴权 Cookie 密文前缀为 `v20`；仅 `cf_clearance` 为
+    `v20` 而鉴权 Cookie 为 `v10` 不算失败）、
+    `422 session_cookie_not_persisted`（有行但缺少鉴权 Cookie，如只有 `cf_clearance`）、
+    `422 no_credential_captured`（捕获结果为空，保留原凭据）；
+  - 鉴权 Cookie 名单按站点类型：new-api / one-api / veloera / sub2api / custom 均以
+    `session` 为登录 Cookie（sub2api 另含 `sub2api_session`）；
+  - 复制 `Cookies` / `-wal` / `-shm` 到临时目录后用 `Bun.sqlite` 只读打开；临时目录
+    无论成败都 `rm(..., {recursive:true, force:true})`，不留 `wh-cookie-*` 残留；
   - `v10` 值用 AES-256-GCM 解密，密钥来自 `Local State` 的
     `os_crypt.encrypted_key`（去掉 `DPAPI` 前缀后由 PowerShell DPAPI 解包）；
   - 明文为 `SHA-256(host_key) || value`，剥离前 32 字节；
@@ -283,8 +299,11 @@ $cipher=[System.Security.Cryptography.ProtectedData]::Protect($plain,$null,'Curr
 - **已知限制**：Chromium 只在关闭时落盘长期 Cookie；登录会话 Cookie
   （无过期时间）从不写盘，无法从 Profile 读取。此类站点请改用 cURL 粘贴，
   或让站点把登录态写成带过期时间的 Cookie。
+- 启动参数另含 `--disable-background-mode`，避免关窗后进程驻留继续占锁。
 - 关闭：`taskkill /PID`（不带 `/F`）发送正常退出信号，等待最多 5 秒让浏览器
   落盘 Cookie，再 `kill()`。
+- `Bun.serve` 显式 `idleTimeout: 60`；capture 只做一次 DPAPI 读写后快速返回，
+  余额与令牌由页面在成功后并发刷新，避免超时被掐断成前端 `Failed to fetch`。
 - Profile 锁：尝试重命名 `SingletonLock`/`lockfile` 探测；被占用返回
   `409 browser_profile_locked`，提示「请先关闭插件浏览器窗口」。
 - 首次选定浏览器后写入 `settings.browser.kind`，后续不再反复探测切换。

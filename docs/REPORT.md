@@ -92,7 +92,12 @@ chat/completion 请求。目录只读 `/models`、`/v1/models`、Gemini `/v1beta
 - 捕获在窗口关闭后读取 `<profile>/Default/Network/Cookies`：复制 SQLite →
   `Local State` 的 DPAPI 密钥 → AES-256-GCM 解密 `v10` → 去掉
   `SHA-256(host_key)` 前缀 → 按站点 host 过滤；
-- 窗口仍在运行时返回 `409 browser_still_open`（Chromium 锁住 Cookie 库）；
+- Profile 仍被占锁时给 3 秒宽限（每 300ms 重试），仍占用返回
+  `409 browser_still_open`；页面显示「结束登录浏览器」（只结束插件进程树）；
+- 失败分类无重叠且绝不覆盖已有 `mgmt`：`cookie_db_unreadable` /
+  `dpapi_failed` / `no_matching_host` / `v20_app_bound_encryption` /
+  `session_cookie_not_persisted` / `no_credential_captured`；
+- 登录参数含 `--disable-background-mode`；临时目录始终整体删除；
 - 关闭用 `taskkill /PID`（不带 `/F`），等待 5 秒落盘再 kill；
 - Profile 被占用返回 409，提示关闭专用窗口；
 - 外链只允许 https 公网，后端 `explorer.exe` 打开；
@@ -111,13 +116,13 @@ Turnstile 据此判定自动化并显示「验证失败」，所以登录窗口�
 & "$env:USERPROFILE\.cache\magpie\bun\1.4.5\magpie-bun.exe" test
 ```
 
-真实输出（2026-11-30，阶段二完成后）：
+真实输出（2026-11-30，v3.3.1）：
 
 ```
-127 pass
+146 pass
 0 fail
-599 expect() calls
-Ran 127 tests across 12 files. [95.78s]
+660 expect() calls
+Ran 146 tests across 15 files.
 $ bun scripts/build.ts
 built dist/plugin.js (1 output)
 ```

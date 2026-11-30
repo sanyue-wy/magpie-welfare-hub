@@ -3706,6 +3706,7 @@ async function launchLogin(paths, settings, url) {
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-networking",
+    "--disable-background-mode",
     url || "about:blank"
   ];
   const child = spawnDetached(browser.path, args);
@@ -3717,28 +3718,68 @@ async function launchLogin(paths, settings, url) {
 async function launchAssist(paths, settings, url) {
   return launchLogin(paths, settings, url);
 }
+var AUTH_COOKIE_NAMES = {
+  "new-api": ["session"],
+  "one-api": ["session"],
+  veloera: ["session"],
+  sub2api: ["session", "sub2api_session"],
+  custom: ["session"]
+};
+function authCookieNames(siteType) {
+  return AUTH_COOKIE_NAMES[siteType ?? "custom"] ?? AUTH_COOKIE_NAMES.custom;
+}
+var LOCK_GRACE_MS = 3000;
+var LOCK_RETRY_MS = 300;
 async function captureCredentials(paths, site, opts = {}) {
   if (process.env.BROWSER_LOGIN_STUB === "1" && process.env.BROWSER_LOGIN_STUB_COOKIES) {
-    const cookies = parseStubCookies(process.env.BROWSER_LOGIN_STUB_COOKIES);
+    const cookies = parseStubCookies(process.env.BROWSER_LOGIN_STUB_COOKIES, hostOf(site.origin));
     return buildCapture(site, cookies, []);
   }
   const session = sessions.get("login");
   if (session && await pidAlive(session.pid)) {
-    throw new ApiError(409, "browser_still_open", "\u8BF7\u5148\u5173\u95ED\u63D2\u4EF6\u767B\u5F55\u7A97\u53E3\uFF0C\u518D\u70B9\u300C\u6211\u5DF2\u767B\u5F55\uFF0C\u8BFB\u53D6 Cookie\u300D\u2014\u2014\u6D4F\u89C8\u5668\u8FD0\u884C\u65F6\u4F1A\u9501\u4F4F Cookie \u6570\u636E\u5E93");
+    throw new ApiError(409, "browser_still_open", "\u767B\u5F55\u7A97\u53E3\u4ECD\u5728\u8FD0\u884C\uFF1B\u8BF7\u5148\u5173\u95ED\u7A97\u53E3\uFF0C\u6216\u70B9\u300C\u7ED3\u675F\u767B\u5F55\u6D4F\u89C8\u5668\u300D\u540E\u518D\u8BFB\u53D6");
   }
   return captureFromProfile(paths.browserProfile, site, { timeoutMs: opts.timeoutMs });
 }
 async function captureFromProfile(profileDir, site, opts = {}) {
-  const dbPath = await waitForCookieDb(profileDir, opts.timeoutMs ?? 8000);
-  if (!dbPath) {
-    throw new ApiError(409, "browser_not_logged_in", "\u6CA1\u6709\u627E\u5230\u767B\u5F55\u7A97\u53E3\u7559\u4E0B\u7684 Cookie\uFF1B\u8BF7\u5148\u6253\u5F00\u767B\u5F55\u7A97\u53E3\u5E76\u5B8C\u6210\u767B\u5F55");
+  if (await waitForUnlock(profileDir, opts.timeoutMs ?? LOCK_GRACE_MS)) {
+    throw new ApiError(409, "browser_still_open", "\u4E13\u7528 Profile \u4ECD\u88AB\u5360\u7528\uFF08\u6D4F\u89C8\u5668\u8FD8\u6CA1\u5B8C\u5168\u9000\u51FA\uFF09\uFF1B\u8BF7\u5173\u95ED\u7A97\u53E3\uFF0C\u6216\u70B9\u300C\u7ED3\u675F\u767B\u5F55\u6D4F\u89C8\u5668\u300D\u540E\u518D\u8BFB\u53D6");
   }
+  const dbPath = await waitForCookieDb(profileDir, opts.timeoutMs ?? LOCK_GRACE_MS);
+  if (!dbPath) {
+    throw new ApiError(422, "cookie_db_unreadable", "\u627E\u4E0D\u5230\u6216\u65E0\u6CD5\u8BFB\u53D6\u4E13\u7528 Profile \u7684 Cookies \u6570\u636E\u5E93\uFF1B\u8BF7\u5148\u6253\u5F00\u767B\u5F55\u7A97\u53E3\u5E76\u5B8C\u6210\u767B\u5F55");
+  }
+  const rows = await readProfileCookies(profileDir, dbPath);
+  const host = hostOf(site.origin);
+  const hostRows = rows.filter((r) => hostMatches(r.hostKey, host));
+  if (!hostRows.length) {
+    throw new ApiError(422, "no_matching_host", `Cookie \u4E2D\u6CA1\u6709 ${host || "\u5F53\u524D\u7AD9\u70B9"} \u7684\u6761\u76EE\uFF1B\u53EF\u80FD\u672A\u767B\u5F55\u6210\u529F\uFF0C\u6216\u767B\u5F55\u843D\u5728\u4E86\u5176\u4ED6\u57DF\u540D`);
+  }
+  const authNames = new Set(authCookieNames(site.siteType));
+  const authRows = hostRows.filter((r) => authNames.has(r.name));
+  if (!authRows.length) {
+    throw new ApiError(422, "session_cookie_not_persisted", `\u7AD9\u70B9\u53EA\u6709\u975E\u767B\u5F55 Cookie\uFF08\u5982 cf_clearance\uFF09\uFF0C\u7F3A\u5C11 ${[...authNames].join(" / ")}\uFF1B\u8BE5\u7AD9\u767B\u5F55\u6001\u53EF\u80FD\u662F\u7EAF\u4F1A\u8BDD Cookie\uFF0C\u5173\u7A97\u672A\u843D\u76D8\uFF0C\u8BF7\u6539\u7528 cURL \u7C98\u8D34`);
+  }
+  const key = opts.aesKey ?? await profileAesKeyOrThrow(profileDir);
   const warnings = [];
-  const cookies = await readProfileCookies(profileDir, dbPath, opts.aesKey);
-  if (!cookies.length)
-    warnings.push("\u672A\u5728\u4E13\u7528 Profile \u4E2D\u627E\u5230\u53EF\u8BFB Cookie\uFF1B\u8BF7\u786E\u8BA4\u5DF2\u5728\u767B\u5F55\u7A97\u53E3\u5B8C\u6210\u767B\u5F55");
-  if (!cookies.some((c) => c.hostKey.toLowerCase().replace(/^\./, "").endsWith(hostOf(site.origin)))) {
-    warnings.push("Cookie \u4E2D\u6CA1\u6709\u5F53\u524D\u7AD9\u70B9\u7684\u6761\u76EE\uFF1B\u8BF7\u786E\u8BA4\u6253\u5F00\u7684\u662F\u8BE5\u7AD9\u70B9\u7684\u767B\u5F55\u7A97\u53E3");
+  const cookies = [];
+  const unreadableAuth = [];
+  for (const row of hostRows) {
+    const value = await decryptCookieValue(key, row.hostKey, row.encrypted);
+    if (value !== null)
+      cookies.push({ hostKey: row.hostKey, name: row.name, value });
+    else if (authNames.has(row.name))
+      unreadableAuth.push(row.name);
+  }
+  if (unreadableAuth.length === authRows.length) {
+    const allV20 = authRows.every((r) => prefixOf(r.encrypted) === "v20");
+    if (allV20) {
+      throw new ApiError(422, "v20_app_bound_encryption", "\u7AD9\u70B9\u767B\u5F55 Cookie \u4F7F\u7528 v20\uFF08App-Bound Encryption\uFF09\uFF0C\u65E0\u6CD5\u4ECE Profile \u79BB\u7EBF\u89E3\u5BC6\uFF1B\u8BF7\u6539\u7528 cURL \u7C98\u8D34\u6216\u6D4F\u89C8\u5668\u4F34\u4FA3\u6269\u5C55");
+    }
+    throw new ApiError(422, "cookie_db_unreadable", "\u767B\u5F55 Cookie \u5B58\u5728\u4F46\u65E0\u6CD5\u89E3\u5BC6\uFF08v10 \u6570\u636E\u635F\u574F\u6216\u5BC6\u94A5\u4E0D\u5339\u914D\uFF09\uFF1B\u8BF7\u91CD\u65B0\u767B\u5F55\u540E\u518D\u8BD5");
+  }
+  if (unreadableAuth.length) {
+    warnings.push(`\u90E8\u5206 Cookie \u65E0\u6CD5\u89E3\u5BC6\uFF08${unreadableAuth.join(", ")}\uFF09\uFF0C\u5DF2\u8DF3\u8FC7`);
   }
   return buildCapture(site, cookies, warnings);
 }
@@ -3755,7 +3796,7 @@ function buildCapture(site, cookies, warnings) {
     warnings
   };
 }
-function parseStubCookies(raw) {
+function parseStubCookies(raw, host) {
   const out = [];
   for (const part of raw.split(";")) {
     const idx = part.indexOf("=");
@@ -3764,9 +3805,25 @@ function parseStubCookies(raw) {
     const name = part.slice(0, idx).trim();
     const value = part.slice(idx + 1).trim();
     if (name && value)
-      out.push({ hostKey: "stub.example", name, value });
+      out.push({ hostKey: host || "stub.example", name, value });
   }
   return out;
+}
+function hostMatches(hostKey, host) {
+  if (!host)
+    return false;
+  const domain = hostKey.toLowerCase().replace(/^\./, "");
+  return domain === host || host.endsWith(`.${domain}`);
+}
+async function waitForUnlock(profileDir, graceMs) {
+  const limit = Date.now() + Math.max(0, graceMs);
+  while (true) {
+    if (!await isProfileLocked(profileDir))
+      return false;
+    if (Date.now() >= limit)
+      return true;
+    await Bun.sleep(LOCK_RETRY_MS);
+  }
 }
 function hostOf(origin) {
   try {
@@ -3803,52 +3860,73 @@ async function tryCopy(dbPath, profileDir) {
     await copyFile2(dbPath, dest);
     return dest;
   } catch {
-    await rm(scratch, { recursive: true, force: true }).catch(() => {});
     return null;
-  }
-}
-async function readProfileCookies(profileDir, dbPath, injectedKey) {
-  const scratch = await mkdtemp(join3(tmpdir(), "wh-cookie-"));
-  try {
-    for (const name of ["Cookies", "Cookies-wal", "Cookies-shm"]) {
-      await copyFile2(join3(profileDir, "Default", "Network", name), join3(scratch, name)).catch(() => {});
-    }
-    const db = new Database(join3(scratch, "Cookies"), { readonly: true });
-    let rows;
-    try {
-      rows = db.query("select host_key, name, hex(encrypted_value) as encrypted_value from cookies").all();
-    } finally {
-      db.close();
-    }
-    const key = injectedKey ?? await profileAesKey(profileDir);
-    const out = [];
-    for (const row of rows) {
-      const value = await decryptCookieValue(key, row.host_key, row.encrypted_value);
-      if (value !== null)
-        out.push({ hostKey: String(row.host_key ?? ""), name: String(row.name ?? ""), value });
-    }
-    return out;
-  } catch {
-    return [];
   } finally {
     await rm(scratch, { recursive: true, force: true }).catch(() => {});
   }
 }
-async function profileAesKey(profileDir) {
+async function readProfileCookies(profileDir, dbPath) {
+  const scratch = await mkdtemp(join3(tmpdir(), "wh-cookie-"));
+  try {
+    let copied = false;
+    for (const name of ["Cookies", "Cookies-wal", "Cookies-shm"]) {
+      try {
+        await copyFile2(join3(profileDir, "Default", "Network", name), join3(scratch, name));
+        if (name === "Cookies")
+          copied = true;
+      } catch {}
+    }
+    if (!copied) {
+      throw new ApiError(422, "cookie_db_unreadable", "\u65E0\u6CD5\u590D\u5236 Cookies \u6570\u636E\u5E93\uFF1B\u8BF7\u786E\u8BA4\u767B\u5F55\u7A97\u53E3\u5DF2\u5B8C\u5168\u9000\u51FA");
+    }
+    let rows;
+    try {
+      const db = new Database(join3(scratch, "Cookies"), { readonly: true });
+      try {
+        rows = db.query("select host_key, name, hex(encrypted_value) as encrypted_value from cookies").all();
+      } finally {
+        db.close();
+      }
+    } catch {
+      throw new ApiError(422, "cookie_db_unreadable", "Cookies \u6570\u636E\u5E93\u65E0\u6CD5\u8BFB\u53D6\uFF08\u53EF\u80FD\u5DF2\u635F\u574F\u6216\u6B63\u88AB\u5360\u7528\uFF09");
+    }
+    return rows.map((row) => ({
+      hostKey: String(row.host_key ?? ""),
+      name: String(row.name ?? ""),
+      encrypted: String(row.encrypted_value ?? "")
+    }));
+  } finally {
+    await rm(scratch, { recursive: true, force: true }).catch(() => {});
+  }
+}
+function prefixOf(hexValue) {
+  try {
+    return Buffer.from(hexValue, "hex").subarray(0, 3).toString();
+  } catch {
+    return "";
+  }
+}
+async function profileAesKeyOrThrow(profileDir) {
+  let encoded = "";
   try {
     const raw = await readFile6(join3(profileDir, "Local State"), "utf8");
     const local = JSON.parse(raw);
-    const encoded = local?.os_crypt?.encrypted_key;
-    if (typeof encoded !== "string" || !encoded)
-      return null;
-    const wrapped = Buffer.from(encoded, "base64");
-    if (wrapped.subarray(0, 5).toString() !== "DPAPI")
-      return null;
-    const plain = await dpapiUnprotect(wrapped.subarray(5));
-    return plain && plain.length ? plain : null;
+    encoded = typeof local?.os_crypt?.encrypted_key === "string" ? local.os_crypt.encrypted_key : "";
   } catch {
-    return null;
+    throw new ApiError(422, "cookie_db_unreadable", "\u627E\u4E0D\u5230\u6216\u65E0\u6CD5\u8BFB\u53D6 Local State\uFF1B\u8BF7\u5148\u6253\u5F00\u767B\u5F55\u7A97\u53E3\u5E76\u5B8C\u6210\u767B\u5F55");
   }
+  if (!encoded) {
+    throw new ApiError(422, "cookie_db_unreadable", "Local State \u4E2D\u6CA1\u6709 os_crypt.encrypted_key");
+  }
+  const wrapped = Buffer.from(encoded, "base64");
+  if (wrapped.subarray(0, 5).toString() !== "DPAPI") {
+    throw new ApiError(422, "dpapi_failed", "Local State \u7684\u5BC6\u94A5\u4E0D\u662F DPAPI \u683C\u5F0F\uFF0C\u65E0\u6CD5\u89E3\u5BC6");
+  }
+  const plain = await dpapiUnprotect(wrapped.subarray(5));
+  if (!plain || !plain.length) {
+    throw new ApiError(422, "dpapi_failed", "Windows DPAPI \u89E3\u5305 Local State \u5BC6\u94A5\u5931\u8D25\uFF1B\u8BF7\u786E\u8BA4\u4E0E\u767B\u5F55\u65F6\u662F\u540C\u4E00 Windows \u7528\u6237");
+  }
+  return plain;
 }
 async function dpapiUnprotect(cipher) {
   if (process.platform !== "win32")
@@ -4079,6 +4157,7 @@ async function createApp(opts = {}) {
   const server = globalThis.Bun.serve({
     hostname,
     port,
+    idleTimeout: 60,
     fetch: handler,
     error: (err) => {
       logger.error("http.fatal", redact(String(err?.message ?? err)));
@@ -4225,6 +4304,9 @@ async function createApp(opts = {}) {
     if (request.method === "GET" && path === "/assets/app.css") {
       return await asset("app.css", "text/css; charset=utf-8", headers);
     }
+    if (request.method === "GET" && path === "/assets/capture-errors.js") {
+      return await asset("capture-errors.js", "text/javascript; charset=utf-8", headers);
+    }
     if (request.method === "GET" && path === "/favicon.ico") {
       return new Response(null, { status: 204, headers });
     }
@@ -4236,7 +4318,7 @@ async function createApp(opts = {}) {
       return new Response(null, { status: 204, headers });
     }
     if (path === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "0.1.0", protocol: 1 }, headers);
+      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.3.1", protocol: 1 }, headers);
     }
     if (path === "/api/session" && request.method === "POST") {
       const body = await readBody(request);
@@ -4314,23 +4396,13 @@ async function createApp(opts = {}) {
       const site = await store.require(siteId);
       await refreshCtxSettings();
       const captured = await captureCredentials(paths, site);
+      if (!captured.mgmt.cookie && !captured.mgmt.accessToken && !captured.mgmt.userId) {
+        return jsonError(422, "no_credential_captured", "\u672A\u4ECE\u6D4F\u89C8\u5668\u6355\u83B7\u5230\u53EF\u7528\u7684\u767B\u5F55\u51ED\u636E\uFF1B\u5DF2\u4FDD\u7559\u539F\u6709\u51ED\u636E", { warnings: captured.warnings }, headers);
+      }
       await store.update(siteId, { mgmt: captured.mgmt });
       logger.info("credentials.browser", `\u7AD9\u70B9 ${siteId} \u5DF2\u4ECE\u6D4F\u89C8\u5668\u6355\u83B7\u7BA1\u7406\u51ED\u636E`, siteId);
-      const warnings = [...captured.warnings];
-      let balance = null;
-      let tokens = null;
-      try {
-        balance = await store.withSiteAuth(siteId, (cred) => balanceFor(ctx, site, cred));
-      } catch (err) {
-        warnings.push(`\u4F59\u989D\u8BFB\u53D6\u5931\u8D25\uFF1A${redact(String(err?.message ?? err))}`);
-      }
-      try {
-        tokens = await store.withSiteAuth(siteId, (cred) => getTokens(ctx, site, cred));
-      } catch (err) {
-        warnings.push(`\u4EE4\u724C\u5217\u8868\u8BFB\u53D6\u5931\u8D25\uFF1A${redact(String(err?.message ?? err))}`);
-      }
       const fresh = await store.require(siteId);
-      return jsonResponse({ warnings, balance, tokens, site: await decorate(fresh) }, headers);
+      return jsonResponse({ warnings: captured.warnings, site: await decorate(fresh) }, headers);
     }
     if (path === "/api/auth/parse-curl" && method === "POST") {
       const body = await readBody(request);
@@ -4386,8 +4458,10 @@ async function createApp(opts = {}) {
         return jsonResponse({ site: await decorate(view) }, headers);
       }
       if (sub === undefined && method === "DELETE") {
+        if (!site)
+          return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
         await store.remove(id);
-        return jsonResponse({ ok: true }, headers);
+        return jsonResponse({ ok: true, id }, headers);
       }
       if (sub === "checkin" && parts[4] === undefined && method === "POST") {
         if (!site)
@@ -4642,7 +4716,7 @@ async function createApp(opts = {}) {
         node: process.versions.node ?? null,
         detectedBun: await detectBun(),
         magpieVersion: "0.1.5085",
-        plugin: { name: "magpie-welfare-hub", version: "0.1.0" }
+        plugin: { name: "magpie-welfare-hub", version: "3.3.1" }
       }, headers);
     }
     return jsonError(404, "not_found", `\u672A\u77E5\u63A5\u53E3 ${method} ${path}`, undefined, headers);
@@ -4813,29 +4887,12 @@ function configuredPort(options = {}) {
   const raw = Number(options.port ?? process.env.MAGPIE_WELFARE_HUB_PORT ?? 4391);
   return Number.isInteger(raw) && raw > 0 && raw <= 65535 ? raw : 4391;
 }
-var plugin = {
-  id: "magpie-welfare-hub",
-  async server(_input, options) {
-    try {
-      await startService(options ?? {});
-      return {};
-    } catch (err) {
-      const port = configuredPort(options ?? {});
-      if (await attachIfRunning(port)) {
-        console.warn(`[welfare-hub] attaching to the existing Service on 127.0.0.1:${port}`);
-        return {};
-      }
-      console.error(`[welfare-hub] service start failed: ${redact(String(err?.stack ?? err))}`);
-      throw err;
-    }
-  }
-};
-async function attachIfRunning(port) {
+async function healthyService(port, fetchImpl = fetch, timeoutMs = 1500) {
   if (!Number.isInteger(port) || port < 1)
     return false;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/health`, {
-      signal: AbortSignal.timeout(1500),
+    const res = await fetchImpl(`http://127.0.0.1:${port}/api/health`, {
+      signal: AbortSignal.timeout(timeoutMs),
       redirect: "error"
     });
     if (!res.ok)
@@ -4846,9 +4903,82 @@ async function attachIfRunning(port) {
     return false;
   }
 }
+var activeWatchdog = null;
+function watchAttachedService(port, opts = {}) {
+  const intervalMs = Math.max(50, opts.intervalMs ?? 2000);
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const create = opts.create ?? ((p) => createApp({ port: p }));
+  let misses = 0;
+  let stopped = false;
+  const timer = setInterval(async () => {
+    if (stopped || starting)
+      return;
+    if (await healthyService(port, fetchImpl)) {
+      misses = 0;
+      return;
+    }
+    misses += 1;
+    if (misses < 2)
+      return;
+    misses = 0;
+    try {
+      const app = await create(port);
+      if (stopped) {
+        await app.close().catch(() => {});
+        return;
+      }
+      starting = Promise.resolve(app);
+      stop();
+      console.warn(`[welfare-hub] took over 127.0.0.1:${port} after the previous Service exited`);
+      opts.onTakeover?.(app);
+    } catch {
+      starting = null;
+    }
+  }, intervalMs);
+  try {
+    timer.unref?.();
+  } catch {}
+  function stop() {
+    if (stopped)
+      return;
+    stopped = true;
+    clearInterval(timer);
+    if (activeWatchdog === stop)
+      activeWatchdog = null;
+  }
+  activeWatchdog = stop;
+  return stop;
+}
+function stopActiveWatchdog() {
+  activeWatchdog?.();
+  activeWatchdog = null;
+  starting = null;
+}
+var plugin = {
+  id: "magpie-welfare-hub",
+  async server(_input, options) {
+    try {
+      await startService(options ?? {});
+      return {};
+    } catch (err) {
+      const port = configuredPort(options ?? {});
+      if (await healthyService(port)) {
+        console.warn(`[welfare-hub] attaching to the existing Service on 127.0.0.1:${port}`);
+        if (!activeWatchdog)
+          watchAttachedService(port);
+        return {};
+      }
+      console.error(`[welfare-hub] service start failed: ${redact(String(err?.stack ?? err))}`);
+      throw err;
+    }
+  }
+};
 var service_default = plugin;
 export {
   configuredPort,
   service_default as default,
-  startService
+  healthyService,
+  startService,
+  stopActiveWatchdog,
+  watchAttachedService
 };

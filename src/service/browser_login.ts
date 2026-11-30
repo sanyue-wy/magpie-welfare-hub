@@ -1,8 +1,8 @@
-import { access, copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, readFile, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import type { MgmtCredential, Settings, Site } from "../shared/types.ts";
+import type { MgmtCredential, Settings, Site, SiteType } from "../shared/types.ts";
 import type { Paths } from "../shared/paths.ts";
 import { runProcess } from "../shared/process.ts";
 import { ApiError } from "./store.ts";
@@ -184,6 +184,9 @@ export async function launchLogin(
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-networking",
+    // Keep the window from lingering in the background after it is closed:
+    // a background process keeps the cookie database locked and blocks capture.
+    "--disable-background-mode",
     url || "about:blank",
   ];
   const child = spawnDetached(browser.path, args);
@@ -209,6 +212,33 @@ interface ProfileCookie {
   value: string;
 }
 
+/** Raw row as stored in the profile: values stay encrypted until checked. */
+interface CookieRow {
+  hostKey: string;
+  name: string;
+  /** Lower-case hex of `encrypted_value`. */
+  encrypted: string;
+}
+
+/**
+ * Login cookies per backend. A host that only has `cf_clearance` (or similar
+ * anti-bot cookies) is *not* logged in, even though it has rows in the store.
+ */
+const AUTH_COOKIE_NAMES: Record<SiteType, string[]> = {
+  "new-api": ["session"],
+  "one-api": ["session"],
+  veloera: ["session"],
+  sub2api: ["session", "sub2api_session"],
+  custom: ["session"],
+};
+
+export function authCookieNames(siteType: SiteType | undefined): string[] {
+  return AUTH_COOKIE_NAMES[siteType ?? "custom"] ?? AUTH_COOKIE_NAMES.custom;
+}
+
+const LOCK_GRACE_MS = 3_000;
+const LOCK_RETRY_MS = 300;
+
 /**
  * Read the dedicated profile's cookies. The window must already be closed:
  * Chromium keeps the cookie database locked while running, and session
@@ -221,7 +251,7 @@ export async function captureCredentials(
   opts: { timeoutMs?: number } = {},
 ): Promise<CaptureResult> {
   if (process.env.BROWSER_LOGIN_STUB === "1" && process.env.BROWSER_LOGIN_STUB_COOKIES) {
-    const cookies = parseStubCookies(process.env.BROWSER_LOGIN_STUB_COOKIES);
+    const cookies = parseStubCookies(process.env.BROWSER_LOGIN_STUB_COOKIES, hostOf(site.origin));
     return buildCapture(site, cookies, []);
   }
 
@@ -230,7 +260,7 @@ export async function captureCredentials(
     throw new ApiError(
       409,
       "browser_still_open",
-      "请先关闭插件登录窗口，再点「我已登录，读取 Cookie」——浏览器运行时会锁住 Cookie 数据库",
+      "登录窗口仍在运行；请先关闭窗口，或点「结束登录浏览器」后再读取",
     );
   }
 
@@ -240,26 +270,82 @@ export async function captureCredentials(
 /**
  * Read cookies out of a closed profile and build the credential. Exported so
  * tests can inject the AES key and skip the DPAPI unwrap.
+ *
+ * Failures are classified, never swallowed: each branch maps to exactly one
+ * `ApiError` code so the page can tell the user what actually went wrong.
  */
 export async function captureFromProfile(
   profileDir: string,
   site: Site,
   opts: { timeoutMs?: number; aesKey?: Buffer } = {},
 ): Promise<CaptureResult> {
-  const dbPath = await waitForCookieDb(profileDir, opts.timeoutMs ?? 8_000);
-  if (!dbPath) {
+  // A just-closed browser may still be flushing its database. Give it a short
+  // grace period instead of waiting blindly, then report precisely.
+  if (await waitForUnlock(profileDir, opts.timeoutMs ?? LOCK_GRACE_MS)) {
     throw new ApiError(
       409,
-      "browser_not_logged_in",
-      "没有找到登录窗口留下的 Cookie；请先打开登录窗口并完成登录",
+      "browser_still_open",
+      "专用 Profile 仍被占用（浏览器还没完全退出）；请关闭窗口，或点「结束登录浏览器」后再读取",
     );
   }
 
+  const dbPath = await waitForCookieDb(profileDir, opts.timeoutMs ?? LOCK_GRACE_MS);
+  if (!dbPath) {
+    throw new ApiError(
+      422,
+      "cookie_db_unreadable",
+      "找不到或无法读取专用 Profile 的 Cookies 数据库；请先打开登录窗口并完成登录",
+    );
+  }
+
+  const rows = await readProfileCookies(profileDir, dbPath);
+  const host = hostOf(site.origin);
+  const hostRows = rows.filter((r) => hostMatches(r.hostKey, host));
+  if (!hostRows.length) {
+    throw new ApiError(
+      422,
+      "no_matching_host",
+      `Cookie 中没有 ${host || "当前站点"} 的条目；可能未登录成功，或登录落在了其他域名`,
+    );
+  }
+
+  const authNames = new Set(authCookieNames(site.siteType));
+  const authRows = hostRows.filter((r) => authNames.has(r.name));
+  if (!authRows.length) {
+    throw new ApiError(
+      422,
+      "session_cookie_not_persisted",
+      `站点只有非登录 Cookie（如 cf_clearance），缺少 ${[...authNames].join(" / ")}；该站登录态可能是纯会话 Cookie，关窗未落盘，请改用 cURL 粘贴`,
+    );
+  }
+
+  const key = opts.aesKey ?? (await profileAesKeyOrThrow(profileDir));
   const warnings: string[] = [];
-  const cookies = await readProfileCookies(profileDir, dbPath, opts.aesKey);
-  if (!cookies.length) warnings.push("未在专用 Profile 中找到可读 Cookie；请确认已在登录窗口完成登录");
-  if (!cookies.some((c) => c.hostKey.toLowerCase().replace(/^\./, "").endsWith(hostOf(site.origin)))) {
-    warnings.push("Cookie 中没有当前站点的条目；请确认打开的是该站点的登录窗口");
+  const cookies: ProfileCookie[] = [];
+  const unreadableAuth: string[] = [];
+  for (const row of hostRows) {
+    const value = await decryptCookieValue(key, row.hostKey, row.encrypted);
+    if (value !== null) cookies.push({ hostKey: row.hostKey, name: row.name, value });
+    else if (authNames.has(row.name)) unreadableAuth.push(row.name);
+  }
+
+  if (unreadableAuth.length === authRows.length) {
+    const allV20 = authRows.every((r) => prefixOf(r.encrypted) === "v20");
+    if (allV20) {
+      throw new ApiError(
+        422,
+        "v20_app_bound_encryption",
+        "站点登录 Cookie 使用 v20（App-Bound Encryption），无法从 Profile 离线解密；请改用 cURL 粘贴或浏览器伴侣扩展",
+      );
+    }
+    throw new ApiError(
+      422,
+      "cookie_db_unreadable",
+      "登录 Cookie 存在但无法解密（v10 数据损坏或密钥不匹配）；请重新登录后再试",
+    );
+  }
+  if (unreadableAuth.length) {
+    warnings.push(`部分 Cookie 无法解密（${unreadableAuth.join(", ")}），已跳过`);
   }
   return buildCapture(site, cookies, warnings);
 }
@@ -278,16 +364,32 @@ function buildCapture(site: Site, cookies: ProfileCookie[], warnings: string[]):
   };
 }
 
-function parseStubCookies(raw: string): ProfileCookie[] {
+function parseStubCookies(raw: string, host: string): ProfileCookie[] {
   const out: ProfileCookie[] = [];
   for (const part of raw.split(";")) {
     const idx = part.indexOf("=");
     if (idx <= 0) continue;
     const name = part.slice(0, idx).trim();
     const value = part.slice(idx + 1).trim();
-    if (name && value) out.push({ hostKey: "stub.example", name, value });
+    if (name && value) out.push({ hostKey: host || "stub.example", name, value });
   }
   return out;
+}
+
+function hostMatches(hostKey: string, host: string): boolean {
+  if (!host) return false;
+  const domain = hostKey.toLowerCase().replace(/^\./, "");
+  return domain === host || host.endsWith(`.${domain}`);
+}
+
+/** Poll the profile lock for a short grace period; true means still locked. */
+async function waitForUnlock(profileDir: string, graceMs: number): Promise<boolean> {
+  const limit = Date.now() + Math.max(0, graceMs);
+  while (true) {
+    if (!(await isProfileLocked(profileDir))) return false;
+    if (Date.now() >= limit) return true;
+    await Bun.sleep(LOCK_RETRY_MS);
+  }
 }
 
 function hostOf(origin: string): string {
@@ -329,60 +431,86 @@ async function tryCopy(dbPath: string, profileDir: string): Promise<string | nul
     await copyFile(dbPath, dest);
     return dest;
   } catch {
-    await rm(scratch, { recursive: true, force: true }).catch(() => {});
     return null;
+  } finally {
+    // Always remove the whole scratch directory, not just the copied file.
+    await rm(scratch, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-async function readProfileCookies(
-  profileDir: string,
-  dbPath: string,
-  injectedKey?: Buffer,
-): Promise<ProfileCookie[]> {
+/**
+ * Read every cookie row (still encrypted). Classified failures only: a broken
+ * database is reported, never silently turned into an empty list.
+ */
+async function readProfileCookies(profileDir: string, dbPath: string): Promise<CookieRow[]> {
   const scratch = await mkdtemp(join(tmpdir(), "wh-cookie-"));
   try {
     // Copy the database (and any journal) so we never touch the live file.
+    let copied = false;
     for (const name of ["Cookies", "Cookies-wal", "Cookies-shm"]) {
-      await copyFile(join(profileDir, "Default", "Network", name), join(scratch, name)).catch(() => {});
+      try {
+        await copyFile(join(profileDir, "Default", "Network", name), join(scratch, name));
+        if (name === "Cookies") copied = true;
+      } catch {}
     }
-    const db = new Database(join(scratch, "Cookies"), { readonly: true });
+    if (!copied) {
+      throw new ApiError(422, "cookie_db_unreadable", "无法复制 Cookies 数据库；请确认登录窗口已完全退出");
+    }
     let rows: Array<{ host_key: string; name: string; encrypted_value: string }>;
     try {
-      rows = db
-        .query("select host_key, name, hex(encrypted_value) as encrypted_value from cookies")
-        .all() as any;
-    } finally {
-      db.close();
+      const db = new Database(join(scratch, "Cookies"), { readonly: true });
+      try {
+        rows = db
+          .query("select host_key, name, hex(encrypted_value) as encrypted_value from cookies")
+          .all() as any;
+      } finally {
+        db.close();
+      }
+    } catch {
+      throw new ApiError(422, "cookie_db_unreadable", "Cookies 数据库无法读取（可能已损坏或正被占用）");
     }
-    const key = injectedKey ?? (await profileAesKey(profileDir));
-    const out: ProfileCookie[] = [];
-    for (const row of rows) {
-      const value = await decryptCookieValue(key, row.host_key, row.encrypted_value);
-      if (value !== null) out.push({ hostKey: String(row.host_key ?? ""), name: String(row.name ?? ""), value });
-    }
-    return out;
-  } catch {
-    return [];
+    return rows.map((row) => ({
+      hostKey: String(row.host_key ?? ""),
+      name: String(row.name ?? ""),
+      encrypted: String(row.encrypted_value ?? ""),
+    }));
   } finally {
     await rm(scratch, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-/** Chromium v10 cookie values: AES-256-GCM with a key wrapped by DPAPI. */
-async function profileAesKey(profileDir: string): Promise<Buffer | null> {
+/** Lower-case ciphertext prefix ("v10", "v20", ...), empty when not readable. */
+function prefixOf(hexValue: string): string {
+  try {
+    return Buffer.from(hexValue, "hex").subarray(0, 3).toString();
+  } catch {
+    return "";
+  }
+}
+
+/** DPAPI-unwrapped AES key, with the two failure modes kept distinct. */
+async function profileAesKeyOrThrow(profileDir: string): Promise<Buffer> {
+  let encoded = "";
   try {
     const raw = await readFile(join(profileDir, "Local State"), "utf8");
     const local = JSON.parse(raw);
-    const encoded = local?.os_crypt?.encrypted_key;
-    if (typeof encoded !== "string" || !encoded) return null;
-    const wrapped = Buffer.from(encoded, "base64");
-    // "DPAPI" prefix, then the DPAPI blob.
-    if (wrapped.subarray(0, 5).toString() !== "DPAPI") return null;
-    const plain = await dpapiUnprotect(wrapped.subarray(5));
-    return plain && plain.length ? plain : null;
+    encoded = typeof local?.os_crypt?.encrypted_key === "string" ? local.os_crypt.encrypted_key : "";
   } catch {
-    return null;
+    throw new ApiError(422, "cookie_db_unreadable", "找不到或无法读取 Local State；请先打开登录窗口并完成登录");
   }
+  if (!encoded) {
+    throw new ApiError(422, "cookie_db_unreadable", "Local State 中没有 os_crypt.encrypted_key");
+  }
+  const wrapped = Buffer.from(encoded, "base64");
+  // "DPAPI" prefix, then the DPAPI blob.
+  if (wrapped.subarray(0, 5).toString() !== "DPAPI") {
+    throw new ApiError(422, "dpapi_failed", "Local State 的密钥不是 DPAPI 格式，无法解密");
+  }
+  const plain = await dpapiUnprotect(wrapped.subarray(5));
+  if (!plain || !plain.length) {
+    throw new ApiError(422, "dpapi_failed", "Windows DPAPI 解包 Local State 密钥失败；请确认与登录时是同一 Windows 用户");
+  }
+  return plain;
 }
 
 async function dpapiUnprotect(cipher: Buffer): Promise<Buffer | null> {

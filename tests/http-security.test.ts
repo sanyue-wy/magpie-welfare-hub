@@ -191,6 +191,7 @@ describe("page shell", () => {
     expect(html).not.toContain("__PLUGIN_NONCE__");
     expect(/name="welfare-nonce" content="[^"]{20,}"/.test(html)).toBe(true);
     expect(html).toContain('rel="stylesheet" href="assets/app.css"');
+    expect(html).toContain('<script src="assets/capture-errors.js" defer></script>');
     expect(html).toContain('<script src="assets/app.js" defer></script>');
   });
 
@@ -220,6 +221,15 @@ describe("page shell", () => {
     expect(js).toContain("/open");
     expect(js).not.toContain("innerHTML");
     expect(js).not.toContain("https://cdn");
+    // The Magpie desktop webview makes window.confirm a no-op that returns
+    // false, which silently cancelled every destructive action.
+    expect(js).not.toContain("window.confirm");
+    expect(js).toContain("askConfirm");
+    // A Magpie host restart kills the Service and spends the page nonce, so the
+    // page must heal itself instead of telling the user to press 刷新.
+    expect(js).toContain("scheduleRecovery");
+    expect(js).toContain("api/health");
+    expect(js).not.toContain("请点「刷新」或重新打开页面");
   });
 
   test("launcher uses Magpie's bridge and an external boot script (no inline JS)", async () => {

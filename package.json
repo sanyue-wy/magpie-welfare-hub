@@ -1,6 +1,6 @@
 {
   "name": "magpie-welfare-hub",
-  "version": "0.1.0",
+  "version": "3.3.1",
   "private": true,
   "description": "Magpie page plugin for welfare-site check-in, balance, passive model catalog and local/remote channel sync",
   "type": "module",

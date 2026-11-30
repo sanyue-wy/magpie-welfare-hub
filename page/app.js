@@ -33,25 +33,103 @@
 
   async function openSession() {
     if (!PAGE_NONCE) throw new Error("页面 nonce 缺失，请刷新页面");
-    const res = await fetch(apiUrl("api/session"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nonce: PAGE_NONCE }),
-      credentials: "omit",
-      redirect: "error",
-    });
+    let res;
+    try {
+      res = await fetch(apiUrl("api/session"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nonce: PAGE_NONCE }),
+        credentials: "omit",
+        redirect: "error",
+      });
+    } catch {
+      throw serviceDown();
+    }
     let data = {};
     try {
       data = await res.json();
     } catch {}
     if (!res.ok || !data.token) {
-      throw new Error((data && data.error && data.error.message) || `会话握手失败 HTTP ${res.status}`);
+      const err = new Error((data && data.error && data.error.message) || `会话握手失败 HTTP ${res.status}`);
+      err.status = res.status;
+      err.code = data && data.error && data.error.code;
+      throw err;
     }
     API_TOKEN = String(data.token);
   }
 
-  async function api(path, opts = {}) {
-    if (!API_TOKEN) throw new Error("尚未连接本地 Service");
+  function serviceDown(message) {
+    const err = new Error(message || "本地 Service 暂时不可达，请稍后重试或刷新页面");
+    err.code = "service_unreachable";
+    err.status = 0;
+    return err;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Self-healing after a Magpie host restart
+  // ---------------------------------------------------------------------------
+  // The host restarts the plugin process now and then. A restarted Service
+  // invalidates both the single-use page nonce and the session token, and it
+  // may be unreachable for a few seconds while the new process binds. Rather
+  // than dead-ending on "请点刷新", poll the public health route and reload the
+  // shell once the Service answers — that is the only way to get a new nonce.
+  const RECOVERY_STAMP_KEY = "welfare-recover-at";
+  const RECOVERY_RELOAD_GUARD_MS = 15_000;
+  let recoveryTimer = 0;
+  let recovering = false;
+
+  function recentlyReloaded() {
+    try {
+      const at = Number(sessionStorage.getItem(RECOVERY_STAMP_KEY) || 0);
+      return Number.isFinite(at) && at > 0 && Date.now() - at < RECOVERY_RELOAD_GUARD_MS;
+    } catch {
+      return false;
+    }
+  }
+
+  function scheduleRecovery() {
+    if (recovering) return;
+    recovering = true;
+    if (recentlyReloaded()) {
+      // A reload just happened and the handshake still fails; do not loop.
+      recovering = false;
+      setConn("鉴权失败", "bad");
+      return;
+    }
+    setConn("等待本地 Service 重启…", "pending");
+    let tries = 0;
+    const tick = async () => {
+      tries += 1;
+      let up = false;
+      try {
+        const res = await fetch(apiUrl("api/health"), {
+          credentials: "omit",
+          redirect: "error",
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          up = !!(data && data.ok);
+        }
+      } catch {}
+      if (up) {
+        try {
+          sessionStorage.setItem(RECOVERY_STAMP_KEY, String(Date.now()));
+        } catch {}
+        location.reload();
+        return;
+      }
+      if (tries >= 40) {
+        recovering = false;
+        setConn("连接失败", "bad");
+        return;
+      }
+      recoveryTimer = setTimeout(tick, 750);
+    };
+    tick();
+  }
+
+  async function requestOnce(path, opts) {
     const url = apiUrl(path);
     if (opts.query) {
       for (const [k, v] of Object.entries(opts.query)) {
@@ -64,13 +142,20 @@
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.body);
     }
-    const res = await fetch(url, {
-      method: opts.method || "GET",
-      headers,
-      body,
-      credentials: "omit",
-      redirect: "error",
-    });
+    let res;
+    try {
+      res = await fetch(url, {
+        method: opts.method || "GET",
+        headers,
+        body,
+        credentials: "omit",
+        redirect: "error",
+      });
+    } catch {
+      // A restarting Service refuses the connection; the browser only reports
+      // `Failed to fetch`, which says nothing actionable to the user.
+      throw serviceDown();
+    }
     let data = {};
     try {
       data = await res.json();
@@ -80,9 +165,51 @@
       const err = new Error(message);
       err.status = res.status;
       err.code = data && data.error && data.error.code;
+      err.detail = data && data.error && data.error.detail;
       throw err;
     }
     return data;
+  }
+
+  async function api(path, opts = {}) {
+    if (!API_TOKEN) {
+      try {
+        await openSession();
+      } catch {
+        // A spent nonce (Service restarted) or a refused connection both need a
+        // fresh shell; heal in the background instead of dead-ending.
+        scheduleRecovery();
+        throw serviceDown("本地 Service 正在重启，页面会自动重新连接");
+      }
+    }
+    const method = (opts.method || "GET").toUpperCase();
+    // A host-driven Service restart usually lasts a second or two. Retry only
+    // idempotent GETs, so a capture or a check-in is never run twice.
+    const attempts = method === "GET" ? 3 : 1;
+    let lastErr;
+    for (let i = 0; i < attempts; i += 1) {
+      try {
+        return await requestOnce(path, opts);
+      } catch (err) {
+        lastErr = err;
+        if (err && err.code === "service_unreachable" && i < attempts - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 700));
+          continue;
+        }
+        break;
+      }
+    }
+    if (lastErr && lastErr.status === 401) {
+      // The page nonce is single-use, so a fresh session needs a page reload.
+      // Reload automatically once the Service is back up.
+      scheduleRecovery();
+      const err = new Error("本地 Service 已重启，正在自动重新连接…");
+      err.code = "session_expired";
+      err.status = 401;
+      throw err;
+    }
+    if (lastErr && lastErr.code === "service_unreachable") scheduleRecovery();
+    throw lastErr;
   }
 
   // ---------------------------------------------------------------------------
@@ -303,7 +430,7 @@
     toastTimer = setTimeout(() => box.classList.remove("is-visible"), bad ? 6500 : 3800);
   }
 
-  async function runAction(btn, fn) {
+  async function runAction(btn, fn, onError) {
     if (btn && btn.dataset && btn.dataset.busy === "1") return;
     const wasDisabled = btn ? btn.disabled : false;
     if (btn) {
@@ -315,7 +442,17 @@
     try {
       await fn();
     } catch (err) {
-      toast((err && err.message) || "操作失败", true);
+      // Let the caller restore its own status line first; otherwise a failed
+      // action leaves the panel stuck on "正在读取…" forever.
+      let handled = false;
+      if (typeof onError === "function") {
+        try {
+          handled = onError(err) !== false;
+        } catch {
+          handled = false;
+        }
+      }
+      if (!handled) toast((err && err.message) || "操作失败", true);
     } finally {
       if (btn) {
         delete btn.dataset.busy;
@@ -353,6 +490,38 @@
       } catch {}
     }
     TOKEN_CLEARS.length = 0;
+  }
+
+  /**
+   * Promise-based confirmation using the page's own <dialog>. Inside the
+   * Magpie desktop webview turns the native confirm() into a no-op that
+   * returns false, so every destructive action used to be silently cancelled.
+   */
+  function askConfirm(message, okText) {
+    return new Promise((resolve) => {
+      const dlg = el("confirm-dialog");
+      const ok = el("confirm-ok");
+      if (!dlg || !ok) {
+        resolve(false);
+        return;
+      }
+      setText("confirm-message", message || "");
+      ok.textContent = okText || "确认";
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        ok.removeEventListener("click", onOk);
+        dlg.removeEventListener("close", onClose);
+        closeDialog("confirm-dialog");
+        resolve(value);
+      };
+      const onOk = () => finish(true);
+      const onClose = () => finish(false);
+      ok.addEventListener("click", onOk);
+      dlg.addEventListener("close", onClose);
+      openDialog("confirm-dialog");
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -493,10 +662,16 @@
   }
 
   async function doDelete(id) {
-    if (!window.confirm(`删除站点 ${id}？将同时删除本地凭据与签到记录。`)) return;
+    const ok = await askConfirm(
+      `删除站点 ${id}？将同时删除本地凭据与签到记录，且无法撤销。`,
+      "删除站点",
+    );
+    if (!ok) return false;
     await api(`api/sites/${siteEnc(id)}`, { method: "DELETE" });
     toast("站点已删除");
+    closeDialog("edit-dialog");
     await refreshAll(true);
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -506,8 +681,8 @@
     const b = h("button", { class: "btn btn-sm " + (variant || "ghost"), type: "button", text: label });
     if (opts.title) b.title = opts.title;
     if (opts.disabled) b.disabled = true;
-    b.addEventListener("click", () => {
-      if (opts.confirm && !window.confirm(opts.confirm)) return;
+    b.addEventListener("click", async () => {
+      if (opts.confirm && !(await askConfirm(opts.confirm))) return;
       runAction(b, fn);
     });
     return b;
@@ -723,10 +898,12 @@
     const refreshBtn = h("button", { class: "btn ghost btn-sm", type: "button", text: "刷新令牌" });
     refreshBtn.addEventListener("click", () => runAction(refreshBtn, () => loadTokens()));
 
-    function setTokens(tokens) {
+    function setTokens(tokens, emptyText) {
       list.replaceChildren();
       if (!Array.isArray(tokens) || !tokens.length) {
-        list.append(h("li", { class: "token-empty muted", text: "没有可显示的令牌。" }));
+        list.append(
+          h("li", { class: "token-empty muted", text: emptyText || "没有可显示的令牌。" }),
+        );
         return;
       }
       for (const t of tokens) {
@@ -778,7 +955,32 @@
         setTokens(Array.isArray(data && data.tokens) ? data.tokens : []);
         status.textContent = "";
       } catch (err) {
-        setTokens([]);
+        const code = err && err.code;
+        if (code === "credential_missing") {
+          // Not a Service problem: this site has no management credential yet,
+          // so there is nothing to list. Say so instead of showing an empty
+          // list next to a scary error.
+          setTokens([], "尚未保存该站点的管理凭据，无法列出令牌。");
+          status.textContent = "请先用「浏览器登录」或粘贴 cURL 导入凭据。";
+          return;
+        }
+        if (code === "service_unreachable" || code === "session_expired") {
+          // The list is unknown, not empty; do not claim there are no tokens.
+          setTokens([], "本地 Service 正在重启，令牌列表稍后自动刷新。");
+          status.textContent = "";
+          return;
+        }
+        // Any other failure means the list could not be read at all — saying
+        // "没有可显示的令牌" would wrongly claim the site has none.
+        const upstream = Number(err && err.detail && err.detail.status);
+        if (upstream === 404) {
+          // The endpoint does not exist, so retrying can never help: this site
+          // is not new-api/one-api shaped (e.g. a custom gateway).
+          setTokens([], "该站点没有兼容的令牌接口，无法列出令牌。");
+          status.textContent = "余额与令牌依赖 new-api / one-api 接口；请到站点后台复制 API Key 后手动保存。";
+          return;
+        }
+        setTokens([], "令牌列表读取失败，请稍后重试。");
         status.textContent = (err && err.message) || "读取令牌失败";
       }
     }
@@ -809,51 +1011,131 @@
     const btnLogin = h("button", { class: "btn primary", type: "button", text: "打开浏览器登录" });
     const btnCapture = h("button", { class: "btn ghost", type: "button", text: "我已登录并关闭窗口，读取 Cookie" });
     const btnOpen = h("button", { class: "btn ghost", type: "button", text: "打开站点" });
+    // Shown only when the profile is still locked: ends the plugin's own login
+    // process tree, never the user's everyday browser.
+    const btnKill = h("button", { class: "btn ghost", type: "button", text: "结束登录浏览器", hidden: true });
+
+    function showKill(show) {
+      btnKill.hidden = !show;
+    }
 
     btnLogin.addEventListener("click", () =>
-      runAction(btnLogin, async () => {
-        status.textContent = "正在打开登录窗口…";
-        const data = await api(`api/sites/${siteEnc(siteId)}/browser/login`, { method: "POST" });
-        const launch = (data && data.launch) || {};
-        status.textContent = launch.attached
-          ? "登录窗口已在运行，请完成登录后关闭该窗口。"
-          : "登录窗口已打开（普通窗口，未启用自动化，可正常通过人机验证）。完成登录后请关闭窗口，再点下面的读取按钮。";
-      }),
+      runAction(
+        btnLogin,
+        async () => {
+          status.textContent = "正在打开登录窗口…";
+          showKill(false);
+          const data = await api(`api/sites/${siteEnc(siteId)}/browser/login`, { method: "POST" });
+          const launch = (data && data.launch) || {};
+          status.textContent = launch.attached
+            ? "登录窗口已在运行，请完成登录后关闭该窗口。"
+            : "登录窗口已打开（普通窗口，未启用自动化，可正常通过人机验证）。完成登录后请关闭窗口，再点下面的读取按钮。";
+        },
+        (err) => {
+          status.textContent = (err && err.message) || "打开登录窗口失败。";
+          return true;
+        },
+      ),
+    );
+
+    btnKill.addEventListener("click", () =>
+      runAction(
+        btnKill,
+        async () => {
+          status.textContent = "正在结束登录浏览器…";
+          await api("api/browser/close", { method: "POST" });
+          showKill(false);
+          status.textContent = "登录浏览器已结束。请再点「读取 Cookie」。";
+        },
+        (err) => {
+          status.textContent = (err && err.message) || "结束登录浏览器失败。";
+          return true;
+        },
+      ),
     );
 
     btnCapture.addEventListener("click", () =>
-      runAction(btnCapture, async () => {
-        status.textContent = "正在读取专用 Profile 的 Cookie…";
-        const data = await api("api/auth/browser/capture", { method: "POST", body: { siteId } });
-        status.textContent = "已读取浏览器 Cookie。";
-        renderCapture(data);
-        if (Array.isArray(data && data.tokens)) tokenSection.setTokens(data.tokens);
-        else await tokenSection.load();
-        if (opts.onCredentials) opts.onCredentials();
-      }),
+      runAction(
+        btnCapture,
+        async () => {
+          status.textContent = "正在读取专用 Profile 的 Cookie…";
+          showKill(false);
+          let data;
+          try {
+            data = await api("api/auth/browser/capture", { method: "POST", body: { siteId } });
+          } catch (err) {
+            // Map the precise backend code to an actionable status line.
+            const map = globalThis.welfareCaptureHint;
+            const info = typeof map === "function" ? map(err && err.code, err && err.message) : null;
+            status.textContent = info ? info.status + (info.hint ? " " + info.hint : "") : (err && err.message) || "读取 Cookie 失败。";
+            showKill(!!err && err.code === "browser_still_open");
+            if (opts.onCredentials) opts.onCredentials();
+            throw err;
+          }
+          showKill(false);
+          status.textContent = "已读取浏览器 Cookie；正在刷新余额与令牌…";
+          renderCapture(data);
+          // Capture no longer blocks on the upstream: refresh balance and
+          // tokens here, concurrently, and report each failure separately.
+          const [balanceRes, tokensRes] = await Promise.allSettled([
+            api(`api/sites/${siteEnc(siteId)}/balance`),
+            api(`api/sites/${siteEnc(siteId)}/tokens`),
+          ]);
+          const extra = [];
+          if (balanceRes.status === "fulfilled") renderBalance((balanceRes.value && balanceRes.value.balance) || null);
+          else extra.push("余额读取失败：" + ((balanceRes.reason && balanceRes.reason.message) || "未知错误"));
+          if (tokensRes.status === "fulfilled") tokenSection.setTokens((tokensRes.value && tokensRes.value.tokens) || []);
+          else extra.push("令牌列表读取失败：" + ((tokensRes.reason && tokensRes.reason.message) || "未知错误"));
+          renderExtra(extra);
+          status.textContent = extra.length ? "已读取浏览器 Cookie，但部分数据未取到。" : "已读取浏览器 Cookie，余额与令牌已刷新。";
+          if (opts.onCredentials) opts.onCredentials();
+        },
+        () => true,
+      ),
     );
 
     btnOpen.addEventListener("click", () =>
-      runAction(btnOpen, async () => {
-        await api(`api/sites/${siteEnc(siteId)}/open`, { method: "POST", body: { target: "site" } });
-        toast("已在本机浏览器打开站点");
-      }),
+      runAction(
+        btnOpen,
+        async () => {
+          await api(`api/sites/${siteEnc(siteId)}/open`, { method: "POST", body: { target: "site" } });
+          toast("已在本机浏览器打开站点");
+        },
+        () => true,
+      ),
     );
 
+    let balanceLine = null;
+    let extraBox = null;
     function renderCapture(data) {
       const warnings = Array.isArray(data && data.warnings) ? data.warnings : [];
-      const bal = (data && data.balance) || null;
       result.hidden = false;
       result.replaceChildren();
-      if (bal && Number.isFinite(bal.remainingUsd)) {
-        result.append(
-          h("p", {
-            class: "cred-balance",
-            text: `余额 ${formatUsd(bal.remainingUsd)} · 今日 ${formatSignedUsd(bal.todayChangeUsd)}`,
-          }),
-        );
-      }
+      balanceLine = h("p", { class: "cred-balance", hidden: true });
+      extraBox = h("div", { class: "cred-extra", hidden: true });
+      result.append(balanceLine, extraBox);
       if (warnings.length) result.append(warningList(warnings));
+    }
+
+    function renderBalance(bal) {
+      if (!balanceLine) return;
+      if (bal && Number.isFinite(bal.remainingUsd)) {
+        balanceLine.textContent = `余额 ${formatUsd(bal.remainingUsd)} · 今日 ${formatSignedUsd(bal.todayChangeUsd)}`;
+        balanceLine.hidden = false;
+      } else {
+        balanceLine.hidden = true;
+      }
+    }
+
+    function renderExtra(list) {
+      if (!extraBox) return;
+      extraBox.replaceChildren();
+      if (!Array.isArray(list) || !list.length) {
+        extraBox.hidden = true;
+        return;
+      }
+      extraBox.hidden = false;
+      extraBox.append(warningList(list));
     }
 
     const textarea = h("textarea", {
@@ -912,9 +1194,9 @@
         }),
         h("p", {
           class: "hint muted",
-          text: "注意：浏览器只在关闭后落盘长期 Cookie；登录会话 Cookie（无过期时间）无法读取，此时请改用下面的 cURL 粘贴。",
+          text: "注意：浏览器只在关闭后落盘长期 Cookie；登录会话 Cookie（无过期时间）无法读取，此时请改用下面的 cURL 粘贴。若读取时提示浏览器仍在运行，点「结束登录浏览器」只会结束插件自己打开的窗口。",
         }),
-        h("div", { class: "row" }, btnLogin, btnCapture, btnOpen),
+        h("div", { class: "row" }, btnLogin, btnCapture, btnKill, btnOpen),
       ),
       result,
       h(
@@ -1067,9 +1349,10 @@
     if (input) input.focus();
   }
 
-  function requestCloseAdd() {
+  async function requestCloseAdd() {
     if (wizard.draft && !wizard.finalSaved) {
-      if (!window.confirm(`草稿站点 ${wizard.draft.id} 已创建但尚未完成保存，确定关闭？`)) return;
+      const ok = await askConfirm(`草稿站点 ${wizard.draft.id} 已创建但尚未完成保存，确定关闭？`, "关闭");
+      if (!ok) return;
     }
     closeDialog("add-dialog");
   }
@@ -1285,8 +1568,9 @@
     const mode = val("final-mode");
     let confirmMultiIp = false;
     if (deploy === "both") {
-      const ok = window.confirm(
+      const ok = await askConfirm(
         "本地 IP 与美国远端 IP 同时使用同一站点 Key，可能触发多 IP 滥用封号。确认使用 both？",
+        "继续使用 both",
       );
       if (!ok) return;
       confirmMultiIp = true;
@@ -1386,8 +1670,9 @@
         userId: val("edit-userid").trim(),
       };
       if (nextDeploy === "both" && site.deployTarget !== "both") {
-        const ok = window.confirm(
+        const ok = await askConfirm(
           "本地 IP 与美国远端 IP 同时使用同一站点 Key，可能触发多 IP 滥用封号。确认使用 both？",
+          "继续使用 both",
         );
         if (!ok) {
           setText("edit-status", "");
@@ -1653,6 +1938,12 @@
       }
       return true;
     } catch (err) {
+      const code = err && err.code;
+      if (code === "service_unreachable" || code === "session_expired") {
+        // api() already started the recovery poll; keep the dashboard calm.
+        setConn("等待本地 Service 重启…", "pending");
+        return false;
+      }
       setConn("连接失败", "bad");
       if (!quiet) toast((err && err.message) || "无法连接本地 Service", true);
       return false;
@@ -1663,12 +1954,20 @@
     if (!API_TOKEN) {
       try {
         await openSession();
-      } catch (err) {
-        toast((err && err.message) || "会话握手失败", true);
+      } catch {
+        // The Service restarted and the single-use page nonce is spent; the
+        // recovery poll reloads the shell as soon as the Service is back.
+        scheduleRecovery();
+        toast("本地 Service 正在重启，页面会自动重新连接", true);
         return;
       }
     }
-    await refreshAll();
+    const ok = await refreshAll();
+    if (!ok) {
+      // api() has already started (or kept) the recovery poll; if it gave up
+      // because a reload just happened, a manual reload is the last resort.
+      if (!recovering) location.reload();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1744,6 +2043,19 @@
       });
     }
 
+    const deleteEdit = el("delete-edit");
+    if (deleteEdit) {
+      deleteEdit.addEventListener("click", () => {
+        if (!state.editId) return;
+        runAction(deleteEdit, () => doDelete(state.editId), (err) => {
+          setText("edit-status", (err && err.message) || "删除失败");
+          // Ask the confirmation dialog's own toast path to report the reason.
+          toast((err && err.message) || "删除失败", true);
+          return true;
+        });
+      });
+    }
+
     const settingsForm = el("settings-form");
     if (settingsForm) {
       settingsForm.addEventListener("submit", (ev) => {
@@ -1802,6 +2114,16 @@
       const d = el(id);
       if (d) d.addEventListener("close", clearTransientKeys);
     }
+
+    // Escape inside the confirm dialog must resolve as "cancel", not leave the
+    // promise pending.
+    const confirmDialog = el("confirm-dialog");
+    if (confirmDialog) {
+      confirmDialog.addEventListener("cancel", (ev) => {
+        ev.preventDefault();
+        closeDialog("confirm-dialog");
+      });
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1815,8 +2137,13 @@
     try {
       await openSession();
     } catch (err) {
-      setConn("鉴权失败", "bad");
-      toast((err && err.message) || "会话握手失败", true);
+      // A host restart commonly lands between page load and this handshake.
+      // Wait for the Service to come back and reload for a fresh nonce.
+      scheduleRecovery();
+      if (!recovering) {
+        setConn("鉴权失败", "bad");
+        toast((err && err.message) || "会话握手失败", true);
+      }
       return;
     }
     await refreshAll();
