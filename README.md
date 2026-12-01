@@ -13,7 +13,7 @@ Provider 管理，以及把**有 API Key 的**健康站点同步到远端常驻�
 - 签到可独立于 Magpie host 运行（CLI + 动态寻址 PowerShell 包装器）
 - 可选 MV3 伴侣扩展 `extension/`：一键把当前站点登录态交给本机 Service
 
-当前版本 **v3.6.0**；各版本做了什么见 [docs/VERSION.md](docs/VERSION.md)。
+当前版本 **v3.6.1**；各版本做了什么见 [docs/VERSION.md](docs/VERSION.md)。
 
 ---
 
@@ -134,8 +134,10 @@ Service；建站、部署目标、签到模式仍由插件页决定，未知站�
    `manifest.json` 内置公开 `key`，加载后 ID 固定为
    `edihnbmjiejijiaggocockknmgnkhmoo`，与 Service 的放行白名单一致。
 2. 回到插件页「设置 → 伴侣扩展」，点「生成配对码」得到 6 位数字（5 分钟内
-   有效），点扩展图标，确认 Service 地址为 `http://127.0.0.1:4391`，填入配对码
-   后点「配对」。
+   有效），点扩展图标，确认 Service 地址为 `http://127.0.0.1:4391`，先点
+   「测试连接」（应显示 `已连接 Service v3.6.1`），填入配对码后点「配对」。
+   若提示连不上：确认 Service 正在运行、端口不是 4391 时在地址栏改对；开着
+   系统代理时把 `127.0.0.1` 加入直连。
 3. 打开要采集的公益站并登录，点扩展图标 →「授权并采集登录态」→ 浏览器弹出该
    站点授权时点允许。已知站点直接更新凭据；未知站点会生成草稿，回到插件页补充
    部署目标并保存即可。
@@ -145,10 +147,12 @@ Service；建站、部署目标、签到模式仍由插件页决定，未知站�
 `chrome.storage`，配对令牌以 SHA-256 哈希存入 `vault.bin`，可在插件页随时吊销。
 `extension/*.pem`、`id.txt`、`key.b64.txt` 不入库，请勿提交。
 
-v3.6.0 变更文件：新增 `extension/`（manifest、background、popup、icons）、
+v3.6 变更文件：新增 `extension/`（manifest、background、popup、icons）、
 `src/service/extension.ts`、`tests/extension.test.ts`；修改
 `src/service/app.ts`、`src/service/store.ts`、`src/shared/{vault,settings,types}.ts`、
 `page/app.{js,html,css}`、`contracts/api.md`、`README.md`、`docs/*`。
+v3.6.1 仅改 `extension/{background,popup}.{js,html,css}`（「测试连接」、回环
+地址回退、权限模式修正）与版本号，Service 行为与测试用例未变。
 
 ## 签到模式对照
 

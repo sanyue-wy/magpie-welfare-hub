@@ -4994,7 +4994,7 @@ async function createApp(opts = {}) {
       return new Response(null, { status: 204, headers });
     }
     if (path === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.6.0", protocol: 1 }, headers);
+      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.6.1", protocol: 1 }, headers);
     }
     if (path === "/api/session" && request.method === "POST") {
       const body = await readBody(request);
@@ -5435,7 +5435,7 @@ async function createApp(opts = {}) {
         node: process.versions.node ?? null,
         detectedBun: await detectBun(),
         magpieVersion: "0.1.5085",
-        plugin: { name: "magpie-welfare-hub", version: "3.6.0" }
+        plugin: { name: "magpie-welfare-hub", version: "3.6.1" }
       }, headers);
     }
     return jsonError(404, "not_found", `\u672A\u77E5\u63A5\u53E3 ${method} ${path}`, undefined, headers);

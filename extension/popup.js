@@ -21,7 +21,7 @@ function setMsg(text, bad) {
   msg.classList.toggle("is-bad", !!bad);
 }
 
-function send(type, payload = {}) {
+function sendOnce(type, payload) {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage({ type, ...payload }, (reply) => {
       if (chrome.runtime.lastError) {
@@ -33,6 +33,16 @@ function send(type, payload = {}) {
   });
 }
 
+async function send(type, payload = {}) {
+  let reply = await sendOnce(type, payload);
+  // The service worker may still be starting on the very first click.
+  if (!reply.ok && /Receiving end does not exist|message port closed/i.test(reply.error || "")) {
+    await new Promise((r) => setTimeout(r, 250));
+    reply = await sendOnce(type, payload);
+  }
+  return reply;
+}
+
 async function activeTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   return tab || null;
@@ -42,6 +52,16 @@ function siteOrigin(url) {
   try {
     const u = new URL(url);
     return u.protocol === "http:" || u.protocol === "https:" ? u.origin : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Host permission patterns ignore ports; including one makes the pattern invalid. */
+function originPattern(origin) {
+  try {
+    const u = new URL(origin);
+    return `${u.protocol}//${u.hostname}/*`;
   } catch {
     return "";
   }
@@ -69,6 +89,18 @@ async function refresh() {
   $("site").textContent = currentOrigin || "当前标签页不是可采集的网页";
   $("capture").disabled = !currentOrigin;
 }
+
+$("ping").addEventListener("click", async () => {
+  const base = $("base").value.trim();
+  setMsg("正在测试连接…");
+  const reply = await send("PING", { baseUrl: base });
+  if (!reply.ok) {
+    setMsg(reply.error || "连接失败", true);
+    return;
+  }
+  const note = reply.granted ? "" : "（该地址未在 host_permissions 内，采集时仍需逐站点授权）";
+  setMsg(`已连接 Service v${reply.version || "?"}（${reply.base}，${reply.ms} ms）${note}`);
+});
 
 $("pair").addEventListener("click", async () => {
   const base = $("base").value.trim();
@@ -98,11 +130,12 @@ $("capture").addEventListener("click", () => {
   // optional-permission prompt while the user gesture is still live.
   const origin = currentOrigin;
   const tab = currentTab;
-  if (!tab || !origin) {
+  const pattern = originPattern(origin);
+  if (!tab || !origin || !pattern) {
     setMsg("当前标签页不是可采集的网页", true);
     return;
   }
-  chrome.permissions.request({ origins: [`${origin}/*`] }, (granted) => {
+  chrome.permissions.request({ origins: [pattern] }, (granted) => {
     if (!granted || chrome.runtime.lastError) {
       setMsg("未授权该站点，无法采集", true);
       return;

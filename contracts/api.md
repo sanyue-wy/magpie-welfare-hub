@@ -101,7 +101,7 @@ export default {
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | 无鉴权健康检查；返回插件 `version`（当前 `3.6.0`） |
+| GET | `/api/health` | 无鉴权健康检查；返回插件 `version`（当前 `3.6.1`） |
 | POST | `/api/session` | 无鉴权；一次性 nonce 换会话令牌 |
 | GET | `/api/overview` | 计数、站点视图、迁移/污染警告、最近日志 |
 | GET | `/api/sites` | 站点视图（明文凭据永不返回） |

@@ -288,7 +288,15 @@ cURL / localStorage 片段里的 `refresh_token` / `refreshToken` / `auth_token`
 用户配对码；错误猜测上限 8 次；`/api/extension/*` 拆成两组鉴权，页面辅助路由
 （pair-code/status/revoke/pin）继续要求 `X-Plugin-Token`。
 
-**未覆盖**：真实 Edge 加载解压扩展后的点击链路（需用户手工执行）；扩展未上架
+**真机复验（2026-12-01，Edge `158.0.4370.45`，临时配置）**：用
+`--load-extension` 拉起一个独立 Edge 配置，确认扩展加载为固定 ID、Service Worker
+就绪；在 `chrome-extension://<id>/popup.html` 中 `fetch('/api/health')` 返回 200，
+弹窗 → Service Worker → Service 的配对路径返回真实的 `pair_code_expired`（401），
+说明扩展代码路径可到达本机 Service。干净配置下未能复现「连不上本地 Service」，
+追加了「测试连接」按钮、`127.0.0.1`/`localhost` 回退与首条消息重试（v3.6.1），
+让用户自己配置下的失败原因可见。
+
+**未覆盖**：用户本机 Edge 配置里的真实点击链路（需用户手工执行）；扩展未上架
 商店，也不申请 `tabs` 权限，只能采集当前激活标签页。
 
 ### 正式挂载更新
