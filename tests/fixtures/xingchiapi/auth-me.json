@@ -1,0 +1,26 @@
+{
+  "_note": "Redacted shape of GET /api/v1/auth/me observed passively in ego on 2026-11-30. Field names and JSON types only; no values, identifiers or tokens. The site's own UI rendered data.balance as the same dollar figure, so balance is USD.",
+  "code": 0,
+  "message": "<string>",
+  "data": {
+    "id": 1,
+    "email": "<string>",
+    "username": "<string>",
+    "role": "<string>",
+    "balance": 1.0,
+    "frozen_balance": 0,
+    "dedicated_balance": 0,
+    "concurrency": 1,
+    "status": "<string>",
+    "allowed_groups": null,
+    "last_active_at": "<string>",
+    "created_at": "<string>",
+    "updated_at": "<string>",
+    "balance_notify_enabled": false,
+    "balance_notify_threshold_type": "<string>",
+    "balance_notify_threshold": null,
+    "balance_notify_extra_emails": null,
+    "total_recharged": 0,
+    "rpm_limit": 0
+  }
+}

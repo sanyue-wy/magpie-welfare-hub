@@ -201,6 +201,15 @@ export class Vault {
         if (typeof raw.mgmt.accessToken === "string" && raw.mgmt.accessToken.trim()) {
           mgmt.accessToken = raw.mgmt.accessToken.trim();
         }
+        if (typeof raw.mgmt.bearerToken === "string" && raw.mgmt.bearerToken.trim()) {
+          mgmt.bearerToken = raw.mgmt.bearerToken.trim();
+        }
+        if (typeof raw.mgmt.refreshToken === "string" && raw.mgmt.refreshToken.trim()) {
+          mgmt.refreshToken = raw.mgmt.refreshToken.trim();
+        }
+        if (typeof raw.mgmt.expiresAt === "number" && Number.isFinite(raw.mgmt.expiresAt)) {
+          mgmt.expiresAt = raw.mgmt.expiresAt;
+        }
         if (typeof raw.mgmt.cookie === "string" && raw.mgmt.cookie.trim()) {
           mgmt.cookie = raw.mgmt.cookie.trim();
         }
@@ -255,6 +264,8 @@ function clearSecrets(data: VaultData): void {
   for (const cred of Object.values(data.sites ?? {})) {
     if (cred?.mgmt) {
       delete cred.mgmt.accessToken;
+      delete cred.mgmt.bearerToken;
+      delete cred.mgmt.refreshToken;
       delete cred.mgmt.cookie;
       delete cred.mgmt.userId;
     }

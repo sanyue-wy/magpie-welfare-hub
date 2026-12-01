@@ -319,6 +319,61 @@
   };
   const TODAY_LABELS = { ok: "已签到", manual: "已打卡", fail: "失败", none: "未签到" };
 
+  /**
+   * Bearer-token expiry hint. The Service sends `token` only for Bearer-JWT
+   * sites; New-API cards are unchanged.
+   *
+   * `shortLived` means the token was *issued* for under a day, which is a
+   * property of the site, not a failure — so it is a warning, and only when
+   * nothing can refresh it. A long-lived token in its last day is
+   * `expiringSoon`: a quiet relogin nudge, never a red state.
+   */
+  function tokenNote(token) {
+    if (!token) return null;
+    if (token.expired) {
+      return {
+        cls: "tone-bad-text",
+        text: token.refreshable
+          ? "站点令牌已过期；下次调用会先尝试刷新，失败则需重新登录。"
+          : "站点令牌已过期，请重新登录或粘贴新的 cURL。",
+      };
+    }
+    if (token.shortLived) {
+      if (token.refreshable) {
+        return {
+          cls: "muted",
+          text: "该站令牌有效期不足 24 小时，调用前会自动刷新，无需处理。",
+        };
+      }
+      const when = token.expiresAt ? formatDateTime(token.expiresAt) : "不足 24 小时";
+      return {
+        cls: "tone-warn-text",
+        text: `该站令牌有效期较短（${when} 到期），不适合 http_auto；建议改为 browser_assist 或 manual_link。`,
+      };
+    }
+    if (token.expiringSoon) {
+      const when = token.expiresAt ? formatDateTime(token.expiresAt) : "不足 24 小时";
+      return {
+        cls: "tone-warn-text",
+        text: token.refreshable
+          ? `令牌 ${when} 到期，调用前会自动刷新。`
+          : `令牌 ${when} 到期；到期后需重新登录或粘贴新的 cURL。`,
+      };
+    }
+    if (token.expiresAt) {
+      const extra = token.refreshable ? "（可自动刷新）" : "";
+      return { cls: "muted", text: `令牌 ${formatDateTime(token.expiresAt)} 到期${extra}` };
+    }
+    return null;
+  }
+
+  function formatDateTime(iso) {
+    const d = new Date(String(iso));
+    if (Number.isNaN(d.getTime())) return String(iso);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
   function labelAuth(s) {
     return AUTH_LABELS[s] || "未知状态";
   }
@@ -833,6 +888,10 @@
     if (bal && bal.error) {
       card.append(h("p", { class: "site-note tone-bad-text", text: `余额：${bal.error}` }));
     }
+    const tokenLine = tokenNote(site.token);
+    if (tokenLine) {
+      card.append(h("p", { class: "site-note " + tokenLine.cls, text: tokenLine.text }));
+    }
 
     card.append(h("div", { class: "actions actions-primary" }, primaryActions(site)));
     card.append(h("div", { class: "actions actions-more" }, moreActions(site)));
@@ -998,13 +1057,85 @@
   // ---------------------------------------------------------------------------
   // Credential panel (browser login + capture + cURL)
   // ---------------------------------------------------------------------------
+
+  /**
+   * Refresh-token block for Bearer sites. The site issues a 24h JWT plus a
+   * long-lived refresh token kept in its own localStorage; only the JWT can be
+   * lifted from a pasted cURL, so the refresh token needs its own field.
+   * Saving it turns `token.refreshable` on and the card stops warning that a
+   * 24h token is "unsuitable for http_auto" — it is refreshed before each call.
+   * The value is written straight to the vault, never echoed back.
+   */
+  function buildRefreshBlock(siteId, site, onSaved) {
+    const input = h("input", {
+      type: "password",
+      class: "key-field",
+      autocomplete: "off",
+      spellcheck: "false",
+      "aria-label": "站点刷新令牌",
+      placeholder: "粘贴站点 localStorage 里的 refresh_token（可留空）",
+    });
+    const status = h("p", { class: "hint muted", role: "status", "aria-live": "polite" });
+    const saved = !!(site && site.token && site.token.refreshable);
+    status.textContent = saved
+      ? "已保存刷新令牌：令牌到期前会自动刷新，无需再手动登录。"
+      : "未保存刷新令牌：24h 令牌过期后需要重新粘贴 cURL。";
+    const btnSave = h("button", { class: "btn ghost", type: "button", text: "保存刷新令牌" });
+    btnSave.addEventListener("click", () =>
+      runAction(btnSave, async () => {
+        const value = String(input.value || "").trim();
+        if (!value) {
+          toast("请先粘贴 refresh_token", true);
+          return;
+        }
+        const data = await api(`api/sites/${siteEnc(siteId)}`, {
+          method: "PATCH",
+          body: { mgmt: { refreshToken: value } },
+        });
+        input.value = "";
+        // Trust the Service, not the request: a refresh token is only kept
+        // alongside a Bearer credential, so say so if it was dropped.
+        const ok = !!(data && data.site && data.site.token && data.site.token.refreshable);
+        status.textContent = ok
+          ? "已保存刷新令牌：令牌到期前会自动刷新，无需再手动登录。"
+          : "刷新令牌未保存：请先粘贴有效的访问令牌（cURL 里的 Authorization: Bearer），再保存刷新令牌。";
+        toast(status.textContent, !ok);
+        if (typeof onSaved === "function") onSaved();
+      }),
+    );
+    return h(
+      "div",
+      { class: "cred-block" },
+      h("h4", { text: "自动刷新（可选）" }),
+      h("p", {
+        class: "hint muted",
+        text: "该站令牌只有 24 小时。站点页面 localStorage 里同时存着 refresh_token，把它粘到这里后，插件会在令牌到期前自动换新，签到不会因令牌过期中断。",
+      }),
+      h("label", { class: "field" }, h("span", { text: "refresh_token" }), input),
+      h("div", { class: "row" }, btnSave),
+      status,
+    );
+  }
+
   function buildCredentialPanel(siteId, opts = {}) {
     const root = h("div", { class: "cred-panel" });
+    // A Bearer-JWT backend keeps its token in localStorage, not a cookie, so
+    // the cookie-capture path can never work there. Say so up front instead of
+    // letting the user hit session_cookie_not_persisted.
+    // Step 2 runs right after the draft POST, before `state.sites` refreshes,
+    // so fall back to the draft the create response returned (a full SiteView
+    // that already carries `bearerAuth`).
+    const site =
+      state.sites.find((s) => String(s.id) === String(siteId)) ||
+      (wizard.draft && String(wizard.draft.id) === String(siteId) ? wizard.draft : null);
+    const bearer = !!(site && site.bearerAuth);
     const status = h("p", {
       class: "cred-status",
       role: "status",
       "aria-live": "polite",
-      text: "凭据可稍后补充；浏览器登录或粘贴 cURL 任选其一。",
+      text: bearer
+        ? "该站使用 Bearer 令牌登录，请粘贴 cURL（或使用伴侣扩展）。"
+        : "凭据可稍后补充；浏览器登录或粘贴 cURL 任选其一。",
     });
     const result = h("div", { class: "cred-result", hidden: true });
 
@@ -1161,8 +1292,28 @@
         textarea.value = "";
         status.textContent = "已解析并导入凭据（粘贴内容未保留在界面）。";
         renderParsed((data && data.parsed) || {});
-        await tokenSection.load();
         if (opts.onCredentials) opts.onCredentials();
+        // The paste is the only credential path a Bearer site has, so prove the
+        // token actually works here: read balance and tokens concurrently and
+        // report each failure separately instead of leaving the panel blank.
+        const [balanceRes, tokensRes] = await Promise.allSettled([
+          api(`api/sites/${siteEnc(siteId)}/balance`),
+          api(`api/sites/${siteEnc(siteId)}/tokens`),
+        ]);
+        renderCapture({ warnings: [] });
+        const extra = [];
+        if (balanceRes.status === "fulfilled") {
+          renderBalance((balanceRes.value && balanceRes.value.balance) || null);
+        } else {
+          extra.push("余额读取失败：" + ((balanceRes.reason && balanceRes.reason.message) || "未知错误"));
+        }
+        if (tokensRes.status === "fulfilled") {
+          tokenSection.setTokens((tokensRes.value && tokensRes.value.tokens) || []);
+        } else {
+          extra.push("令牌列表读取失败：" + ((tokensRes.reason && tokensRes.reason.message) || "未知错误"));
+        }
+        renderExtra(extra);
+        if (extra.length) status.textContent = "已导入凭据，但部分数据未取到。" + extra.join("；");
       }),
     );
 
@@ -1174,6 +1325,10 @@
         ["用户 ID", p.userId ? String(p.userId) : "未识别"],
         ["API Key", p.hasApiKey ? "已识别" : "未识别"],
       ];
+      if (p.hasRefreshToken) items.push(["刷新令牌", "已识别"]);
+      if (p.adapterHint) {
+        items.push(["适配器", p.adapterHint === "xingchiapi" ? "Bearer JWT（/api/v1）" : String(p.adapterHint)]);
+      }
       parseSummary.replaceChildren(
         h("div", { class: "parsed-grid" }, items.map(([k, v]) => h("span", { class: "parsed-pill", text: `${k}：${v}` }))),
         ...(Array.isArray(p.warnings) && p.warnings.length ? [warningList(p.warnings)] : []),
@@ -1182,22 +1337,43 @@
 
     const tokenSection = buildTokenSection(siteId);
 
+    root.append(status);
+    if (bearer) {
+      // No cookie to read: the JWT lives in the site's localStorage. Hide the
+      // cookie-capture block entirely instead of offering a path that cannot
+      // work, and keep only "open site" as a convenience.
+      root.append(
+        h(
+          "div",
+          { class: "cred-block" },
+          h("h4", { text: "浏览器登录" }),
+          h("p", {
+            class: "hint muted",
+            text: "该站的登录态是 localStorage 里的 Bearer 令牌，浏览器 Cookie 读取不到它。请在站点页面按 F12 → Network 复制任意 /api/v1 请求为 cURL，粘贴到下方。",
+          }),
+          h("div", { class: "row" }, btnOpen),
+        ),
+        buildRefreshBlock(siteId, site, opts.onCredentials),
+      );
+    } else {
+      root.append(
+        h(
+          "div",
+          { class: "cred-block" },
+          h("h4", { text: "浏览器登录" }),
+          h("p", {
+            class: "hint muted",
+            text: "用独立 Profile 打开普通浏览器窗口（无调试端口，可正常过人机验证）。完成登录后关闭窗口，再读取 Cookie。",
+          }),
+          h("p", {
+            class: "hint muted",
+            text: "注意：浏览器只在关闭后落盘长期 Cookie；登录会话 Cookie（无过期时间）无法读取，此时请改用下面的 cURL 粘贴。若读取时提示浏览器仍在运行，点「结束登录浏览器」只会结束插件自己打开的窗口。",
+          }),
+          h("div", { class: "row" }, btnLogin, btnCapture, btnKill, btnOpen),
+        ),
+      );
+    }
     root.append(
-      status,
-      h(
-        "div",
-        { class: "cred-block" },
-        h("h4", { text: "浏览器登录" }),
-        h("p", {
-          class: "hint muted",
-          text: "用独立 Profile 打开普通浏览器窗口（无调试端口，可正常过人机验证）。完成登录后关闭窗口，再读取 Cookie。",
-        }),
-        h("p", {
-          class: "hint muted",
-          text: "注意：浏览器只在关闭后落盘长期 Cookie；登录会话 Cookie（无过期时间）无法读取，此时请改用下面的 cURL 粘贴。若读取时提示浏览器仍在运行，点「结束登录浏览器」只会结束插件自己打开的窗口。",
-        }),
-        h("div", { class: "row" }, btnLogin, btnCapture, btnKill, btnOpen),
-      ),
       result,
       h(
         "div",
@@ -1235,7 +1411,13 @@
   }
 
   function openCredDialog(siteId) {
-    setText("cred-dialog-sub", `站点 ${siteId} · 可用浏览器登录后自动读取，或粘贴 cURL / fetch。`);
+    const target = state.sites.find((s) => String(s.id) === String(siteId));
+    setText(
+      "cred-dialog-sub",
+      target && target.bearerAuth
+        ? `站点 ${siteId} · 该站使用 Bearer 令牌登录，请粘贴 cURL（或使用伴侣扩展）。`
+        : `站点 ${siteId} · 可用浏览器登录后自动读取，或粘贴 cURL / fetch。`,
+    );
     const body = el("cred-dialog-body");
     if (!body) return;
     body.replaceChildren();
@@ -1464,6 +1646,16 @@
     };
   }
 
+  /**
+   * Mirror of the Service's origin rule (see page/origin-rule.js, which `bun
+   * test` asserts against src/shared/validate.ts). Checking here turns a
+   * guaranteed 400 into an inline hint before the request.
+   */
+  // If the helper script failed to load, fall back to letting the Service
+  // decide: it enforces the same rule and returns `invalid_origin`.
+  const originIssue =
+    typeof welfareOriginIssue === "function" ? welfareOriginIssue : () => "";
+
   async function createDraft() {
     if (wizard.draft) {
       // Returning from step 2: update the existing draft instead of duplicating it.
@@ -1474,6 +1666,11 @@
       }
       if (!ID_RE.test(core.id)) {
         toast("站点 ID 需匹配 ^[a-z0-9][a-z0-9_-]{1,31}$", true);
+        return;
+      }
+      const issue = originIssue(core.origin);
+      if (issue) {
+        toast(issue, true);
         return;
       }
       const data = await api(`api/sites/${siteEnc(wizard.draft.id)}`, { method: "PATCH", body: core });
@@ -1489,6 +1686,17 @@
       toast("请先识别站点或填写 Origin", true);
       const adv = el("advanced");
       if (adv) adv.open = true;
+      return;
+    }
+    const issue = originIssue(core.origin);
+    if (issue) {
+      // The Service rejects this origin too, so do not spend a round trip on a
+      // request that is certain to fail; point at the field instead.
+      toast(issue, true);
+      const adv = el("advanced");
+      if (adv) adv.open = true;
+      const input = el("wz-origin");
+      if (input) input.focus();
       return;
     }
     if (!ID_RE.test(core.id)) {
@@ -1654,8 +1862,15 @@
     try {
       const origin = val("edit-origin").trim();
       if (!origin) throw new Error("Origin 不能为空");
+      const originProblem = originIssue(origin);
+      if (originProblem) {
+        setText("edit-status", "");
+        toast(originProblem, true);
+        return;
+      }
       const nextMode = val("edit-checkinMode");
       const nextDeploy = val("edit-deploy");
+      let dryFallback = "";
       const patch = {
         name: val("edit-name").trim() || id,
         origin,
@@ -1694,7 +1909,7 @@
         }
         if (!dryOk) {
           patch.checkinMode = "manual_link";
-          toast(`预检未通过（${dryMessage}），已保留 manual_link`, true);
+          dryFallback = dryMessage;
         }
         setText("edit-status", "保存中…");
       }
@@ -1704,7 +1919,10 @@
 
       await api(`api/sites/${siteEnc(id)}`, { method: "PATCH", body: patch });
       closeDialog("edit-dialog");
-      toast("站点已更新");
+      // Report the fallback in the same toast: a second toast would immediately
+      // overwrite the warning and the user would never see why http_auto failed.
+      if (dryFallback) toast(`预检未通过（${dryFallback}），签到模式保留为手动链接`, true);
+      else toast("站点已更新");
       await refreshAll(true);
     } catch (err) {
       setText("edit-status", "");

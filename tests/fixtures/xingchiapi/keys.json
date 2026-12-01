@@ -1,0 +1,41 @@
+{
+  "_note": "Redacted shape of GET /api/v1/keys observed passively in ego on 2026-11-30. `key` is returned unmasked by the server (sk- prefix, no asterisks); only the field names and types are kept here.",
+  "code": 0,
+  "message": "<string>",
+  "data": {
+    "items": [
+      {
+        "id": 1,
+        "user_id": 1,
+        "key": "sk-<redacted-secret-value>",
+        "name": "<string>",
+        "group_id": 1,
+        "status": "<string>",
+        "ip_whitelist": null,
+        "ip_blacklist": null,
+        "last_used_at": "<string>",
+        "last_used_ip": "<string>",
+        "quota": 0,
+        "quota_used": 0,
+        "expires_at": null,
+        "created_at": "<string>",
+        "updated_at": "<string>",
+        "current_concurrency": 0,
+        "rate_limit_5h": 0,
+        "rate_limit_1d": 0,
+        "rate_limit_7d": 0,
+        "usage_5h": 0,
+        "usage_1d": 0,
+        "usage_7d": 0,
+        "window_5h_start": null,
+        "window_1d_start": null,
+        "window_7d_start": null,
+        "group": {}
+      }
+    ],
+    "total": 1,
+    "page": 1,
+    "page_size": 20,
+    "pages": 1
+  }
+}

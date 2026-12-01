@@ -8,10 +8,11 @@ Provider 管理，以及把**有 API Key 的**健康站点同步到远端常驻�
 - 页面兼容 Magpie 桌面窗口与 `magpie web`
 - 凭据用 Windows DPAPI(CurrentUser) 存入 `vault.bin`，管理凭据与 API Key 分开
 - 四档签到：HTTP 自动 / 浏览器辅助 / 手动链接 / 不签到
+- 站点适配器：已实测 `new-api` 与 `xingchiapi`（Bearer JWT），其余类型只留注册空位
 - **没有模型探活**：只读 `/models`，不发送任何 chat/completion 请求
 - 签到可独立于 Magpie host 运行（CLI + 动态寻址 PowerShell 包装器）
 
-当前版本 **v3.3.1**；各版本做了什么见 [docs/VERSION.md](docs/VERSION.md)。
+当前版本 **v3.5.0**；各版本做了什么见 [docs/VERSION.md](docs/VERSION.md)。
 
 ---
 
@@ -42,11 +43,11 @@ $bun = Join-Path $bun 'magpie-bun.exe'
 ### 测试
 
 ```powershell
-& $bun test
+& $bun run test   # 包了一层 --timeout=20000，避免并行时 5s 默认超时误报
 ```
 
 测试只访问本机随机端口 Mock 上游与 Mock 远端，**不访问任何真实公益站**；
-DPAPI 使用真实 PowerShell 往返。当前结果：**146 pass / 0 fail**。
+DPAPI 使用真实 PowerShell 往返。当前结果：**182 pass / 0 fail**（18 个文件）。
 
 ### 构建发布入口
 
@@ -86,20 +87,29 @@ magpie plugin rm magpie-welfare-hub
 
 1. **识别站点**：在新增页粘贴网址，后端读取公开 `/api/status`，自动判断
    `new-api` / `one-api` / `veloera` / `sub2api`、协议、`quotaPerUsd`、
-   登录方式和推荐签到模式。识别只发一个无凭据 GET。
+   登录方式和推荐签到模式；`/api/status` 返回 404 时再补一次只读
+   `/setup/status`，识别 `xingchiapi`。识别只发无凭据 GET。
 2. **登录或粘贴 cURL**：可用系统 Edge/Chrome 的独立 Profile 打开**普通登录
    窗口**（不带任何调试端口，能正常通过 Cloudflare 人机验证）。完成登录后
    **关闭该窗口**，再点读取——服务从 Profile 的 Cookie 库解密 Cookie。
    登录会话 Cookie（无过期时间）不会落盘，遇到此类站点请改用下面的 cURL
    粘贴。**不会启动带自动化标记的浏览器，也不会读取日常浏览器 Profile。**
+   以 `Authorization: Bearer` JWT 鉴权的站点（目前是 `xingchiapi`）登录态存在
+   `localStorage`，Cookie 读取不到，页面会直接提示粘贴 cURL。这类站点还会
+   多出一个「自动刷新」输入框：把站点 `localStorage` 里的 `refresh_token`
+   粘进去（或在 cURL 里带上 `/auth/refresh` 的 body），插件就会在令牌到期前
+   自动换新，24h 令牌不再需要每天重新登录。
 3. **显式选择部署目标**：`local_only` / `remote_only` / `both`。`both` 需二次
    确认多 IP 封号风险；没有 API Key 的站点不会出现在远端同步候选里。
-4. **先 dryRun**：`manual_link` 建站后执行一次当日 dryRun（只读
-   `/api/user/self`），成功后才能在页面里切到 `http_auto`。
+4. **先 dryRun**：`manual_link` 建站后执行一次当日 dryRun（只读适配器的 self
+   接口：new-api 为 `/api/user/self`，xingchiapi 为 `/api/v1/auth/me`），成功后
+   才能在页面里切到 `http_auto`。Bearer 站点建议同时保存 `refresh_token`，
+   否则 24h 令牌过期后需要重新粘贴 cURL。
 5. **签到**：
    - `http_auto`：调用 `${origin}${checkinPath}`；
-   - `browser_assist`：打开签到页，用户完成后点“确认”，服务只读
-     `/api/user/self` 并记 `manual`；
+   - `browser_assist`：打开签到页，用户完成后点“确认”，服务只读适配器的签到
+     状态接口（new-api 为 `/api/user/self`，xingchiapi 为
+     `GET /api/v1/user/checkin`），站内已签到记 `ok`，否则记 `manual`；
    - `manual_link`：打开签到页后点“人工打卡”，离线记录；
    - `none`：不签到。
    签到与余额、Magpie、远端同步完全解耦。

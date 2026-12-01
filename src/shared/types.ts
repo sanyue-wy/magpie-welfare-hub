@@ -1,5 +1,5 @@
 export type Proto = "openai" | "anthropic" | "gemini";
-export type SiteType = "new-api" | "one-api" | "veloera" | "sub2api" | "custom";
+export type SiteType = "new-api" | "xingchiapi" | "one-api" | "veloera" | "sub2api" | "custom";
 export type CheckinMode = "http_auto" | "browser_assist" | "manual_link" | "none";
 export type DeployTarget = "local_only" | "remote_only" | "both";
 
@@ -38,6 +38,24 @@ export interface SiteView extends Site {
   catalog?: CatalogView;
   checkin?: CheckinView;
   remoteEligible: boolean;
+  /** True when this site type authenticates with a Bearer JWT (page hint). */
+  bearerAuth: boolean;
+  /** Present for Bearer-JWT sites; drives the expiry hint on the card. */
+  token?: TokenExpiryView;
+}
+
+export interface TokenExpiryView {
+  /** ISO timestamp from the JWT `exp` claim; null when the token has none. */
+  expiresAt: string | null;
+  /** Whole seconds until expiry (negative when expired); null without `exp`. */
+  remainingSec: number | null;
+  expired: boolean;
+  /** True when the token was issued for less than 24h and cannot cover a daily check-in. */
+  shortLived: boolean;
+  /** True when a long-lived token is in its final day; a relogin prompt, not a failure. */
+  expiringSoon: boolean;
+  /** True when a refresh token is stored and the adapter has a verified refresh path. */
+  refreshable: boolean;
 }
 
 export interface BalanceSummary {
@@ -138,6 +156,12 @@ export interface Settings {
 export interface MgmtCredential {
   /** New-API user access token, sent as Authorization: Bearer <token>. */
   accessToken?: string;
+  /** Bearer JWT pasted from a site's localStorage; same header, different backend. */
+  bearerToken?: string;
+  /** Refresh token for a verified /auth/refresh endpoint; never sent upstream as-is. */
+  refreshToken?: string;
+  /** Epoch ms parsed from the JWT `exp` claim at save time (display only). */
+  expiresAt?: number;
   /** Raw Cookie header captured from the browser or cURL. */
   cookie?: string;
   userId?: string;
@@ -192,9 +216,13 @@ export interface SiteDiscovery {
 export interface CurlParseResult {
   origin?: string;
   accessToken?: string;
+  /** Bearer-site refresh token found in a pasted body; stored, never echoed. */
+  refreshToken?: string;
   cookie?: string;
   userId?: string;
   apiKey?: string;
+  /** Adapter this Authorization: Bearer token is assumed to belong to. */
+  adapterHint?: SiteType;
   warnings: string[];
 }
 

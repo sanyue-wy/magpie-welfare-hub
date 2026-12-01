@@ -1,0 +1,11 @@
+{
+  "_note": "Redacted shape of POST /api/v1/auth/refresh {refresh_token} read from the site's own bundle on 2026-11-30. token_type was 'Bearer'; only the field names and types are kept.",
+  "code": 0,
+  "message": "<string>",
+  "data": {
+    "access_token": "<string>",
+    "refresh_token": "<string>",
+    "expires_in": 0,
+    "token_type": "Bearer"
+  }
+}

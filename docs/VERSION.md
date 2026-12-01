@@ -2,7 +2,77 @@
 
 本文件只记录各版本做了什么，不包含任何执行提示词。
 
-## v3.3.1（当前，2026-11-30）
+## v3.5（当前，2026-11-30）
+
+在 v3.4 的适配器层之上，补上 Bearer 站点 24h 令牌的自动续期：站点自己的
+`refresh_token` 现在有入口存进 vault，令牌到期前由 `freshCredential()` 自动换新，
+签到不再需要每天重新登录。
+
+- **24h 令牌自动续期**：xingchiapi 同时下发 24h JWT 和长效 `refresh_token`，
+  但此前没有任何入口能把 refresh token 存进 vault，`freshCredential()` 的刷新
+  逻辑等于空转。现在 Bearer 站点的凭据面板多一个「自动刷新」输入框，直接写
+  `mgmt.refreshToken`；粘贴的 cURL / localStorage 片段里的 `refresh_token`、
+  `refreshToken`、`auth_token` 也会被解析（仅对 Bearer 站点落库，响应只回传
+  `hasRefreshToken`，不回显值）。存好后卡片提示变为「调用前会自动刷新，无需
+  处理」，签到、余额、令牌调用前 120 秒自动换新并写回 vault。
+- **刷新令牌保存如实反馈**：面板以 Service 返回的 `token.refreshable` 为准，
+  没有可用访问令牌时明确提示「刷新令牌未保存」，不再显示一句笼统的成功。
+
+验收：`bun test` **182 pass / 0 fail**（18 个文件，824 断言），`bun run build` 通过，
+`scripts/e2e/run-e2e.mjs` **15/15 PASS + 1 skipped**（隔离实例 14391）；
+`14391` 上以用户本人粘贴的 cURL 跑通「识别 → 建站 → Bearer 面板 → 导入 →
+脱敏令牌列表 → 余额 → `dryRun`」闭环，全程未发真实签到；
+真实 `4391` 站点在用户明确确认后完成一次 `http_auto` 签到（`签到成功`，连续 1 天），
+并以真实浏览器验证「自动刷新」面板：渲染、保存、清空输入框、不回显值。
+
+## v3.4（2026-11-30）
+
+用真实浏览器（`ego-browser`）把「导入站点 → 凭据 → 余额/令牌 → 签到 → 删除」
+整条链路跑了一遍，修掉跑通过程中暴露的前后端割裂；随后在真实已登录站点上
+只读观察，加入适配器层与 Bearer JWT 支持。
+
+- **E2E 实例可禁用补签**：`src/service/standalone.ts` 支持
+  `MAGPIE_WELFARE_HUB_NO_CATCHUP=1`，向 `createApp` 传 `startCatchup: false`，
+  测试实例不会在启动 50ms 后触发补签，隔离测试不会误动签到记录。
+- **无效 Origin 不再白跑一次请求**：向导与编辑弹窗在提交前调用
+  `page/origin-rule.js` 检查（https 任意；http 仅回环），直接把提示打在字段旁，
+  不再发出注定 400 `invalid_origin` 的请求。该规则由 `bun test` 与 Service 的
+  `normalizeOrigin` 双向对照，不会各自漂移。
+- **预检失败的原因不再被覆盖**：编辑站点切 `http_auto` 而 dryRun 不通过时，
+  旧实现先弹「预检未通过」再弹「站点已更新」，用户只看到后者。现在合并成一条
+  toast，明确说明已保留手动链接及原因。
+- **可回归的浏览器脚本**：`scripts/e2e/`（16 个用例）覆盖首屏、识别、建站、
+  粘贴 cURL、令牌文案、余额、打卡、模型目录、编辑、删除确认、主题、连点保护、
+  设置保存与 Service 重启自愈；脱敏在页内完成，不读粘贴框、不截凭据弹窗。
+  重启自愈由 `run-reconnect.mjs` 真实执行：从 `netstat` 取 14391 的 PID，
+  校验命令行是 `standalone.ts`、数据目录名含 `wh-e2e-` 才 `taskkill /F`，
+  再用同一数据目录拉起，全程拒绝 4391。
+- **适配器层**：`src/service/adapters/` 把余额、令牌、签到、刷新、请求头按站点类型
+  收口，只内置**已实测验证**的两类：`new-api`（原契约不变）与 `xingchiapi`。
+  `one-api` / `veloera` / `sub2api` / `custom` 只保留注册空位，复用 New-API 契约，
+  不凭记忆编造路径。每个已验证适配器都带脱敏 fixture（`tests/fixtures/xingchiapi/`），
+  由 `tests/adapters.test.ts` 直接断言。
+- **xingchiapi（Bearer JWT）**：在真实已登录站点上只读观察后确认——`Authorization:
+  Bearer` 的 HS256 JWT（`localStorage.auth_token`，有效期正好 24h），信封
+  `{code,message,data}`，`data.balance` 已是美元；`/api/v1/auth/me` 读余额、
+  `/api/v1/keys` 读令牌（服务端返回明文 `sk-`，适配器内脱敏后才离开）、
+  `POST /api/v1/user/checkin` 签到（重复返回 `CHECKIN_ALREADY_CLAIMED`，记成功）、
+  `GET /api/v1/user/checkin` 读签到状态、`POST /api/v1/auth/refresh` 刷新。
+  所有路径均由页面自身 XHR 被动观察得到，未主动请求上游。
+- **Bearer 站点直接提示粘贴 cURL**：登录浮层对 Bearer 站点不再显示读不到的 Cookie
+  捕获块，改为「该站使用 Bearer 令牌登录，请粘贴 cURL」；粘贴导入后立即并发读
+  余额与令牌，失败分开说明，不再停在「读取中…」。
+- **令牌有效期按签发时长判断**：旧实现用**剩余**时间判「有效期较短」，导致
+  正好 24h 的令牌一导入就永远提示「不适合 http_auto」。改为按 `exp - iat`
+  计算签发时长（`shortLived`），另加 `expiringSoon`（长效令牌最后一天，只提醒
+  重新登录、不标红），已过期且无刷新路径记 `needs_relogin`，遇 401 不自动重试。
+
+验收：`bun test` **179 pass / 0 fail**（18 个文件），`bun run build` 通过，
+`scripts/e2e/run-e2e.mjs` **16/16 PASS**（隔离实例 14391）；
+`14391` 上以用户本人粘贴的 cURL 跑通「识别 → 建站 → Bearer 面板 → 导入 →
+脱敏令牌列表 → 余额 → `dryRun`」闭环，全程未发真实签到。
+
+## v3.3.1（2026-11-30）
 
 在 v3.3 的基础上补齐「宿主重启后 Service 消失」与「令牌列表说谎」两处遗留问题，
 本次只做修复与文档同步，没有新增接口。
@@ -23,8 +93,6 @@
   导致所有确认型操作（删除站点、关闭未保存草稿、both 部署确认）被静默取消。
   改为页面内 `<dialog>` 确认；编辑弹窗新增「删除站点」按钮；删除不存在的站点
   返回 `404 site_not_found`。
-
-验收：`bun test` **146 pass / 0 fail**（15 个文件），`bun run build` 通过。
 
 ## v3.3
 

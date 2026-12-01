@@ -146,6 +146,25 @@ describe("credential extraction", () => {
     expect(result.userId).toBe("2");
   });
 
+  test("refresh_token in a JSON body is extracted, never echoed in warnings", () => {
+    const result = parseCurlOrFetch(
+      `curl '${SITE}' -H 'Authorization: Bearer jwt.header.sig' --data-raw '{"refresh_token":"refresh-body-secret"}'`,
+    );
+    expect(result.accessToken).toBe("jwt.header.sig");
+    expect(result.refreshToken).toBe("refresh-body-secret");
+    expect(result.warnings).toEqual([]);
+    expect(warningText(result)).not.toContain("refresh-body-secret");
+  });
+
+  test("refreshToken key (localStorage dump shape) is extracted too", () => {
+    const result = parseCurlOrFetch(
+      `curl '${SITE}' -d 'refreshToken=refresh-eq-secret&auth_token=jwt.header.sig'`,
+    );
+    expect(result.refreshToken).toBe("refresh-eq-secret");
+    expect(result.accessToken).toBe("jwt.header.sig");
+    expect(warningText(result)).not.toContain("refresh-eq-secret");
+  });
+
   test("non-Bearer Authorization is ignored with a generic warning", () => {
     const result = parseCurlOrFetch(
       `curl '${SITE}' -H 'Authorization: Basic dXNlcjpwYXNzLXNlY3JldA=='`,

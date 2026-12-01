@@ -108,7 +108,14 @@ export function clampNumber(v: unknown, fallback: number, min: number, max: numb
 }
 
 export const PROTO_SET = new Set(["openai", "anthropic", "gemini"]);
-export const SITE_TYPE_SET = new Set(["new-api", "one-api", "veloera", "sub2api", "custom"]);
+export const SITE_TYPE_SET = new Set([
+  "new-api",
+  "xingchiapi",
+  "one-api",
+  "veloera",
+  "sub2api",
+  "custom",
+]);
 export const CHECKIN_MODE_SET = new Set(["http_auto", "browser_assist", "manual_link", "none"]);
 export const DEPLOY_TARGET_SET = new Set(["local_only", "remote_only", "both"]);
 export const AUTH_FLAG_SET = new Set(["needs_relogin", "apikey_invalid"]);

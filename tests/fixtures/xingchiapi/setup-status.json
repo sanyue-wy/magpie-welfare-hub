@@ -1,0 +1,8 @@
+{
+  "_note": "Redacted shape of the public GET /setup/status observed passively in ego on 2026-11-30. It has no New-API /api/status sibling, so discovery uses this envelope to recognise the backend.",
+  "code": 0,
+  "data": {
+    "needs_setup": false,
+    "step": "<string>"
+  }
+}

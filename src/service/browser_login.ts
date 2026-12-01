@@ -226,6 +226,7 @@ interface CookieRow {
  */
 const AUTH_COOKIE_NAMES: Record<SiteType, string[]> = {
   "new-api": ["session"],
+  xingchiapi: [],
   "one-api": ["session"],
   veloera: ["session"],
   sub2api: ["session", "sub2api_session"],

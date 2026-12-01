@@ -26,6 +26,7 @@ const DEFAULT_CHECKIN_PAGE = "/console/personal";
  */
 const DEFAULT_CHECKIN_PATHS: Record<SiteType, string> = {
   "new-api": "/api/user/sign_in",
+  xingchiapi: "/api/v1/user/checkin",
   "one-api": "/api/user/sign_in",
   veloera: "/api/user/sign_in",
   sub2api: "/api/user/checkin",
@@ -72,6 +73,23 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
   }));
 
   if (!outcome.ok) {
+    // A backend that has no New-API `/api/status` at all (404) may still be
+    // identifiable from its public bootstrap endpoint. This is one extra
+    // read-only GET, sent only in that case.
+    if (outcome.status === 404) {
+      const probe = await probeSetupStatus(ctx, origin);
+      if (probe) {
+        warnings.push(`${origin}/api/status 不存在，已按 /setup/status 识别为 xingchiapi`);
+        return {
+          ...defaultDiscovery(origin),
+          siteType: "xingchiapi",
+          checkinMode: "manual_link",
+          checkinPath: DEFAULT_CHECKIN_PATHS.xingchiapi,
+          checkinPage: "/dashboard",
+          warnings,
+        };
+      }
+    }
     if (outcome.status === 0) {
       warnings.push(
         outcome.timedOut
@@ -109,7 +127,10 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
     quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? DEFAULT_QUOTA_PER_USD,
     checkinMode,
     checkinPath: DEFAULT_CHECKIN_PATHS[siteType],
-    checkinPage: sanitizeCheckinPage(data.checkin_page),
+    checkinPage:
+      siteType === "xingchiapi"
+        ? "/dashboard"
+        : sanitizeCheckinPage(data.checkin_page),
     loginMethods: detectLoginMethods(data),
     turnstile,
     warnings,
@@ -159,6 +180,26 @@ async function assertPublicResolution(
   }
 }
 
+/**
+ * Read-only probe for the observed `{code, data:{needs_setup, step}}` shape of
+ * a Bearer-JWT backend's `/setup/status`. Never sends credentials.
+ */
+async function probeSetupStatus(
+  ctx: DiscoverContext,
+  origin: string,
+): Promise<Record<string, unknown> | null> {
+  const outcome = await httpRequest(`${origin}/setup/status`, {
+    fetchImpl: ctx.fetchImpl,
+    timeoutMs: ctx.settings?.checkinTimeoutMs ?? 15_000,
+    maxBodyBytes: MAX_BODY_BYTES,
+    headers: { Accept: "application/json" },
+  }).catch(() => null);
+  if (!outcome || !outcome.ok) return null;
+  const data = extractStatusData(parseJsonBody(outcome.body));
+  if (!data) return null;
+  return data.needs_setup !== undefined && data.step !== undefined ? data : null;
+}
+
 function defaultDiscovery(origin: string): SiteDiscovery {
   return {
     origin,
@@ -186,11 +227,15 @@ function detectSiteType(data: Record<string, unknown>): SiteType {
   const explicit = lowerString(
     data.site_type ?? data.siteType ?? data.system_type ?? data.backend_type,
   );
+  if (explicit === "xingchiapi") return "xingchiapi";
   if (explicit === "veloera") return "veloera";
   if (explicit === "sub2api") return "sub2api";
   if (explicit === "one-api" || explicit === "one_api" || explicit === "oneapi") return "one-api";
   if (explicit === "new-api" || explicit === "new_api" || explicit === "newapi") return "new-api";
 
+  // `/api/v1` + `/setup/status {needs_setup, step}` is the observed marker for
+  // the Bearer-JWT backend; the shape was captured passively in ego.
+  if (data.needs_setup !== undefined && data.step !== undefined) return "xingchiapi";
   if (data.veloera === true || data.veloera_checkin_enabled !== undefined) return "veloera";
   if (data.sub2api === true || data.sub2api_oauth !== undefined) return "sub2api";
 

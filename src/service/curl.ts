@@ -1,5 +1,15 @@
-import type { CurlParseResult } from "../shared/types.ts";
+import type { CurlParseResult, SiteType } from "../shared/types.ts";
 import { normalizeOrigin } from "../shared/validate.ts";
+
+/**
+ * A JWT-shaped Bearer token (three base64url segments) is what the `/api/v1`
+ * site type uses; an opaque New-API token is not. This only classifies the
+ * token's *shape*, never its contents.
+ */
+function isJwtShaped(token: string): boolean {
+  const parts = token.split(".");
+  return parts.length === 3 && parts.every((p) => /^[A-Za-z0-9_-]+$/.test(p) && p.length > 0);
+}
 
 /**
  * Safe, offline parser for "Copy as cURL" (bash / Windows cmd) and `fetch(...)`
@@ -29,6 +39,7 @@ interface Draft {
   url?: string;
   cookie?: string;
   accessToken?: string;
+  refreshToken?: string;
   apiKey?: string;
   newApiUser?: string;
   xUserId?: string;
@@ -41,7 +52,22 @@ const KNOWN_BODY_KEYS = new Set([
   "x-api-key",
   "new-api-user",
   "x-user-id",
+  // A refresh token is not a header, but it is a credential: pasting the
+  // site's own `/auth/refresh` request (or a localStorage dump) is the only
+  // way to hand it over, and it never leaves the vault afterwards.
+  "refresh_token",
+  "refreshtoken",
+  // `auth_token` is the key a Bearer backend stores its JWT under; a pasted
+  // localStorage dump is `auth_token=...&refresh_token=...`.
+  "auth_token",
 ]);
+
+/** Map a body key to the logical header-like name `applyHeader` understands. */
+const BODY_KEY_ALIAS: Record<string, string> = {
+  refresh_token: "refresh-token",
+  refreshtoken: "refresh-token",
+  auth_token: "auth-token",
+};
 
 function warn(d: Draft, message: string): void {
   if (!d.warnings.includes(message)) d.warnings.push(message);
@@ -69,6 +95,18 @@ function applyHeader(d: Draft, rawName: string, rawValue: string): void {
     } else if (value) {
       warn(d, WARNING.authOtherScheme);
     }
+    return;
+  }
+  if (name === "refresh-token") {
+    // Only a Bearer-JWT backend consumes this; the caller decides whether to
+    // store it. Never log or echo the value.
+    if (value && d.refreshToken === undefined) d.refreshToken = value;
+    return;
+  }
+  if (name === "auth-token") {
+    // localStorage `auth_token` from a Bearer backend; same slot as a Bearer
+    // Authorization header.
+    if (value && d.accessToken === undefined) d.accessToken = value;
     return;
   }
   if (name === "x-api-key") {
@@ -349,9 +387,10 @@ function scanBody(d: Draft, body: string): void {
       for (const item of objects) {
         if (!item || typeof item !== "object" || Array.isArray(item)) continue;
         for (const [key, value] of Object.entries(item as Record<string, unknown>)) {
-          if (!KNOWN_BODY_KEYS.has(key.toLowerCase())) continue;
+          const lower = key.toLowerCase();
+          if (!KNOWN_BODY_KEYS.has(lower)) continue;
           if (typeof value === "string" || typeof value === "number") {
-            applyHeader(d, key, String(value));
+            applyHeader(d, BODY_KEY_ALIAS[lower] ?? key, String(value));
           }
         }
       }
@@ -362,7 +401,7 @@ function scanBody(d: Draft, body: string): void {
   }
 
   const re =
-    /(?:^|[?&\s,;{])\s*["']?(cookie|authorization|x-api-key|new-api-user|x-user-id)["']?\s*[:=]\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s&,;}]+)/gi;
+    /(?:^|[?&\s,;{])\s*["']?(cookie|authorization|x-api-key|new-api-user|x-user-id|refresh_token|refreshToken|auth_token)["']?\s*[:=]\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s&,;}]+)/gi;
   for (const match of text.matchAll(re)) {
     let value = match[2];
     if (
@@ -371,7 +410,7 @@ function scanBody(d: Draft, body: string): void {
     ) {
       value = value.slice(1, -1);
     }
-    applyHeader(d, match[1], value);
+    applyHeader(d, BODY_KEY_ALIAS[match[1].toLowerCase()] ?? match[1], value);
   }
 }
 
@@ -985,8 +1024,15 @@ export function parseCurlOrFetch(text: string): CurlParseResult {
   const result: CurlParseResult = { warnings: draft.warnings };
   if (origin) result.origin = origin;
   if (draft.accessToken) result.accessToken = draft.accessToken;
+  if (draft.refreshToken) result.refreshToken = draft.refreshToken;
   if (draft.cookie) result.cookie = draft.cookie;
   if (userId) result.userId = userId;
   if (draft.apiKey) result.apiKey = draft.apiKey;
+  // A JWT-shaped Bearer token points at the `/api/v1` backend; New-API tokens
+  // are opaque. The page uses this to offer the right site type on import.
+  const hint: SiteType | undefined = draft.accessToken && isJwtShaped(draft.accessToken)
+    ? "xingchiapi"
+    : undefined;
+  if (hint) result.adapterHint = hint;
   return result;
 }

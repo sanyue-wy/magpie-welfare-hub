@@ -1,0 +1,7 @@
+{
+  "_note": "Error envelope shape read from the site's own bundle: a repeat POST /api/v1/user/checkin answers with reason CHECKIN_ALREADY_CLAIMED, which the site treats as 'already claimed', not as an error.",
+  "code": 1,
+  "message": "<string>",
+  "reason": "CHECKIN_ALREADY_CLAIMED",
+  "data": null
+}

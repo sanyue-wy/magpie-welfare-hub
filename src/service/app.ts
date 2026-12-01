@@ -42,6 +42,8 @@ import { removeRemote, syncSite, type TunnelHandle } from "./remote.ts";
 import { detectBun } from "./env.ts";
 import { parseCurlOrFetch } from "./curl.ts";
 import { discoverSite } from "./discover.ts";
+import { isBearerSite } from "./adapters/index.ts";
+import { readJwtExpiry } from "../shared/jwt.ts";
 import {
   browserStatus,
   captureCredentials,
@@ -300,7 +302,10 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     const upstream = Number((err.detail as any)?.status ?? 0);
     if (upstream !== 401 && upstream !== 403) return;
     const credential = await store.credential(siteId);
-    const flag = credential.mgmt?.accessToken || credential.mgmt?.cookie ? "needs_relogin" : "apikey_invalid";
+    const flag =
+      credential.mgmt?.accessToken || credential.mgmt?.bearerToken || credential.mgmt?.cookie
+        ? "needs_relogin"
+        : "apikey_invalid";
     await store.markAuth(siteId, flag).catch(() => {});
   }
 
@@ -381,6 +386,9 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     if (request.method === "GET" && path === "/assets/capture-errors.js") {
       return await asset("capture-errors.js", "text/javascript; charset=utf-8", headers);
     }
+    if (request.method === "GET" && path === "/assets/origin-rule.js") {
+      return await asset("origin-rule.js", "text/javascript; charset=utf-8", headers);
+    }
     if (request.method === "GET" && path === "/favicon.ico") {
       return new Response(null, { status: 204, headers });
     }
@@ -398,7 +406,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     }
 
     if (path === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.3.1", protocol: 1 }, headers);
+      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.5.0", protocol: 1 }, headers);
     }
 
     // One-time nonce -> short-lived session token. The HTML shell only ever
@@ -531,12 +539,28 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
         );
       }
       const hasMgmt = !!(parsed.accessToken || parsed.cookie || parsed.userId);
-      if (body.apply !== false && (hasMgmt || parsed.apiKey)) {
+      // Only the site's own configured backend decides which field a Bearer
+      // token lands in: an imported cURL must never silently retype a site.
+      const bearerSite = isBearerSite(site.siteType);
+      // A refresh token only means something to a Bearer backend; dropping it
+      // for other site types keeps a stray field from being stored as a secret.
+      const refreshToken = bearerSite ? parsed.refreshToken : undefined;
+      const expiresAt =
+        bearerSite && parsed.accessToken
+          ? readJwtExpiry(parsed.accessToken, now()).expMs
+          : null;
+      if (body.apply !== false && (hasMgmt || refreshToken || parsed.apiKey)) {
         await store.update(siteId, {
-          ...(hasMgmt
+          ...(hasMgmt || refreshToken
             ? {
                 mgmt: {
-                  ...(parsed.accessToken ? { accessToken: parsed.accessToken } : {}),
+                  ...(parsed.accessToken
+                    ? bearerSite
+                      ? { bearerToken: parsed.accessToken }
+                      : { accessToken: parsed.accessToken }
+                    : {}),
+                  ...(refreshToken ? { refreshToken } : {}),
+                  ...(expiresAt ? { expiresAt } : {}),
                   ...(parsed.cookie ? { cookie: parsed.cookie } : {}),
                   ...(parsed.userId ? { userId: parsed.userId } : {}),
                 },
@@ -555,6 +579,9 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
             hasCookie: !!parsed.cookie,
             userId: parsed.userId ?? null,
             hasApiKey: !!parsed.apiKey,
+            hasRefreshToken: !!refreshToken,
+            adapterHint: parsed.adapterHint ?? null,
+            bearer: bearerSite,
             warnings,
           },
           site: await decorate(fresh),
@@ -848,7 +875,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
           node: process.versions.node ?? null,
           detectedBun: await detectBun(),
           magpieVersion: "0.1.5085",
-          plugin: { name: "magpie-welfare-hub", version: "3.3.1" },
+          plugin: { name: "magpie-welfare-hub", version: "3.5.0" },
         },
         headers,
       );

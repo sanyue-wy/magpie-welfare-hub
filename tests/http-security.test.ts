@@ -192,6 +192,7 @@ describe("page shell", () => {
     expect(/name="welfare-nonce" content="[^"]{20,}"/.test(html)).toBe(true);
     expect(html).toContain('rel="stylesheet" href="assets/app.css"');
     expect(html).toContain('<script src="assets/capture-errors.js" defer></script>');
+    expect(html).toContain('<script src="assets/origin-rule.js" defer></script>');
     expect(html).toContain('<script src="assets/app.js" defer></script>');
   });
 
@@ -230,6 +231,10 @@ describe("page shell", () => {
     expect(js).toContain("scheduleRecovery");
     expect(js).toContain("api/health");
     expect(js).not.toContain("请点「刷新」或重新打开页面");
+    // The origin rule lives in its own classic script so `bun test` can assert
+    // it against the Service's validator; the wizard must call it.
+    expect(js).toContain("originIssue");
+    expect(js).toContain("welfareOriginIssue");
   });
 
   test("launcher uses Magpie's bridge and an external boot script (no inline JS)", async () => {

@@ -10,9 +10,19 @@ import { acquireCheckinLock } from "../shared/lock.ts";
 import { dayKey, dayDiff } from "../shared/time.ts";
 import { httpRequest, parseJsonBody, diagnostic } from "../shared/http.ts";
 import { redact } from "../shared/redact.ts";
+import { readJwtExpiry } from "../shared/jwt.ts";
 import { ApiError, SiteStore } from "./store.ts";
 import { Logger } from "../shared/log.ts";
 import type { Settings } from "../shared/types.ts";
+import { adapterFor } from "./adapters/index.ts";
+import type { AuthCredential } from "./adapters/types.ts";
+
+export type { AuthCredential } from "./adapters/types.ts";
+export {
+  apiKeyHeaders,
+  credentialHeaders,
+  mgmtHeaders,
+} from "./adapters/new-api.ts";
 
 export interface CheckinContext {
   paths: Paths;
@@ -22,10 +32,6 @@ export interface CheckinContext {
   fetchImpl: typeof fetch;
   settings: Settings;
 }
-
-export type AuthCredential =
-  | { kind: "mgmt"; mgmt: MgmtCredential }
-  | { kind: "apiKey"; key: string };
 
 export interface CheckinResult {
   ok: boolean;
@@ -39,41 +45,77 @@ export interface CheckinResult {
   httpStatus?: number;
 }
 
-export function apiKeyHeaders(site: Site, key: string): Record<string, string> {
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-    Authorization: `Bearer ${key}`,
+/** Expiry window below which a stored JWT is refreshed before it is used. */
+const REFRESH_BEFORE_MS = 120_000;
+
+/**
+ * Refresh an expired/soon-expiring Bearer JWT when the adapter has a verified
+ * refresh endpoint and a refresh token is stored. A plain access token (not a
+ * JWT, or without `exp`) is left untouched, so New-API sites never change
+ * behaviour. A 401 is never retried: the refresh happens before the request.
+ */
+async function freshCredential(
+  ctx: CheckinContext,
+  site: Site,
+  cred: AuthCredential,
+): Promise<AuthCredential> {
+  if (cred.kind !== "mgmt") return cred;
+  const adapter = adapterFor(site.siteType);
+  const refresh = adapter.refresh;
+  const mgmt = cred.mgmt;
+  const token = mgmt.bearerToken || mgmt.accessToken;
+  if (!refresh || !mgmt.refreshToken || !token) return cred;
+  const { remainingSec } = readJwtExpiry(token, ctx.now());
+  if (remainingSec === null || remainingSec * 1000 > REFRESH_BEFORE_MS) return cred;
+
+  const outcome = await httpRequest(refresh.url(site), {
+    fetchImpl: ctx.fetchImpl,
+    method: "POST",
+    timeoutMs: ctx.settings.checkinTimeoutMs,
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: refresh.body(mgmt.refreshToken),
+  });
+  const parsed = parseJsonBody(outcome.body);
+  const next = outcome.ok ? refresh.parse(parsed) : null;
+  if (!next) {
+    ctx.logger.warn("auth.refresh", `站点 ${site.id} 令牌刷新失败，需要重新登录`, site.id);
+    throw new ApiError(401, "token_expired", "站点令牌已过期，且刷新失败；请重新登录或粘贴新的 cURL", {
+      status: outcome.status,
+    });
+  }
+  const expiresAt = readJwtExpiry(next.bearerToken, ctx.now()).expMs;
+  await ctx.store.update(site.id, {
+    mgmt: {
+      bearerToken: next.bearerToken,
+      refreshToken: next.refreshToken ?? mgmt.refreshToken,
+      ...(expiresAt ? { expiresAt } : {}),
+    },
+  });
+  ctx.logger.info("auth.refresh", `站点 ${site.id} 已刷新 Bearer 令牌`, site.id);
+  return {
+    kind: "mgmt",
+    mgmt: {
+      ...mgmt,
+      bearerToken: next.bearerToken,
+      refreshToken: next.refreshToken ?? mgmt.refreshToken,
+      ...(expiresAt ? { expiresAt } : {}),
+    },
   };
-  if (site.userId) headers["New-Api-User"] = site.userId;
-  return headers;
 }
 
-/** Kept as an alias for tests and older callers. */
-export const authHeaders = apiKeyHeaders;
-
-export function mgmtHeaders(site: Site, mgmt: MgmtCredential): Record<string, string> {
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (mgmt.accessToken) headers.Authorization = `Bearer ${mgmt.accessToken}`;
-  if (mgmt.cookie) headers.Cookie = mgmt.cookie;
-  const userId = mgmt.userId ?? site.userId;
-  if (userId) headers["New-Api-User"] = userId;
-  return headers;
-}
-
-export function credentialHeaders(site: Site, cred: AuthCredential): Record<string, string> {
-  return cred.kind === "mgmt" ? mgmtHeaders(site, cred.mgmt) : apiKeyHeaders(site, cred.key);
-}
-
+/** Read the adapter's self/balance endpoint; also the dryRun probe. */
 export async function fetchSelf(ctx: CheckinContext, site: Site, cred: AuthCredential) {
-  const outcome = await httpRequest(`${site.origin}/api/user/self`, {
+  const adapter = adapterFor(site.siteType);
+  const outcome = await httpRequest(adapter.selfUrl(site), {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: credentialHeaders(site, cred),
+    headers: adapter.headers(site, cred),
   });
   return { outcome, json: parseJsonBody(outcome.body) };
 }
 
 export async function getBalance(ctx: CheckinContext, site: Site, cred: AuthCredential) {
+  cred = await freshCredential(ctx, site, cred);
   const { outcome, json } = await fetchSelf(ctx, site, cred);
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
@@ -81,26 +123,22 @@ export async function getBalance(ctx: CheckinContext, site: Site, cred: AuthCred
       status: outcome.status,
     });
   }
-  const data = extractData(json);
-  const quota = numberField(data, "quota");
-  const used = numberField(data, "used_quota");
-  const perUsd = site.quotaPerUsd > 0 ? site.quotaPerUsd : 500_000;
+  const numbers = adapterFor(site.siteType).parseBalance(site, json);
   return {
     ok: true,
-    quota,
-    usedQuota: used,
-    remainingUsd: quota / perUsd,
-    usedUsd: used / perUsd,
+    ...numbers,
     fetchedAt: new Date(ctx.now()).toISOString(),
     source: cred.kind,
   };
 }
 
 export async function getTokens(ctx: CheckinContext, site: Site, cred: AuthCredential) {
-  const outcome = await httpRequest(`${site.origin}/api/token/?p=1&size=100`, {
+  cred = await freshCredential(ctx, site, cred);
+  const adapter = adapterFor(site.siteType);
+  const outcome = await httpRequest(adapter.tokensUrl(site), {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: credentialHeaders(site, cred),
+    headers: adapter.headers(site, cred),
   });
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
@@ -108,21 +146,7 @@ export async function getTokens(ctx: CheckinContext, site: Site, cred: AuthCrede
       status: outcome.status,
     });
   }
-  const parsed = parseJsonBody(outcome.body);
-  const data = extractData(parsed);
-  const items = Array.isArray(data) ? data : Array.isArray((data as any)?.items) ? (data as any).items : [];
-  return items.map((item: any) => {
-    const rawKey = String(item?.key ?? "");
-    return {
-      id: item?.id ?? null,
-      name: String(item?.name ?? ""),
-      maskedKey: rawKey ? maskForDisplay(rawKey) : "",
-      remainQuota: nullableNumber(item?.remain_quota),
-      usedQuota: nullableNumber(item?.used_quota),
-      unlimited: item?.unlimited_quota === true,
-      // The full key is never returned to the page or written to the ledger.
-    };
-  });
+  return adapter.parseTokens(site, parseJsonBody(outcome.body));
 }
 
 /**
@@ -136,10 +160,12 @@ export async function getTokenKey(
   tokenId: string,
 ): Promise<string> {
   if (!/^\d+$/.test(tokenId)) throw new ApiError(400, "token_id_invalid", "tokenId 必须是数字");
-  const outcome = await httpRequest(`${site.origin}/api/token/${tokenId}`, {
+  cred = await freshCredential(ctx, site, cred);
+  const adapter = adapterFor(site.siteType);
+  const outcome = await httpRequest(adapter.tokenKeyUrl(site, tokenId), {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: credentialHeaders(site, cred),
+    headers: adapter.headers(site, cred),
   });
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
@@ -147,8 +173,7 @@ export async function getTokenKey(
       status: outcome.status,
     });
   }
-  const data = extractData(parseJsonBody(outcome.body));
-  const key = String(data?.key ?? "").trim();
+  const key = adapter.parseTokenKey(parseJsonBody(outcome.body), tokenId);
   if (!key) throw new ApiError(404, "token_key_missing", "该 Token 没有可读取的 Key");
   return key;
 }
@@ -162,6 +187,7 @@ export async function dryRunWithCredential(
   site: Site,
   cred: AuthCredential,
 ): Promise<CheckinResult> {
+  cred = await freshCredential(ctx, site, cred);
   const { outcome } = await fetchSelf(ctx, site, cred);
   const diag = diagnostic(outcome);
   const today = dayKey(ctx.now());
@@ -175,10 +201,11 @@ export async function dryRunWithCredential(
     };
   }
   const state = await record(ctx, site, today, "dry", "dryrun", undefined, true);
+  const selfPath = new URL(adapterFor(site.siteType).selfUrl(site)).pathname;
   return {
     ok: true, siteId: site.id, day: today, status: "dry", streak: state.streak,
     dryRun: true, idempotent: false,
-    message: "dryRun 成功（仅请求 /api/user/self，未调用签到接口）",
+    message: `dryRun 成功（仅请求 ${selfPath}，未调用签到接口）`,
     httpStatus: outcome.status,
   };
 }
@@ -221,43 +248,63 @@ export async function httpCheckinWithCredential(
     };
   }
 
-  const url = `${site.origin}${site.checkinPath ?? "/api/user/sign_in"}`;
-  const outcome = await httpRequest(url, {
+  cred = await freshCredential(ctx, site, cred);
+  const adapter = adapterFor(site.siteType);
+  const outcome = await httpRequest(adapter.checkinUrl(site), {
     fetchImpl: ctx.fetchImpl,
     method: "POST",
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: { ...credentialHeaders(site, cred), "Content-Type": "application/json" },
+    headers: { ...adapter.headers(site, cred), "Content-Type": "application/json" },
     body: "{}",
   });
   const diag = diagnostic(outcome);
-  const parsed = parseJsonBody(outcome.body);
-  const apiFailure = apiSaysFailed(parsed);
-  const ok = outcome.ok && !diag && !apiFailure;
+  const verdict = adapter.parseCheckin(parseJsonBody(outcome.body), outcome);
+  // "Already claimed" arrives as a non-2xx error envelope on some backends
+  // (xingchiapi answers 400), so the adapter's verdict wins over the status
+  // code there; any real transport/challenge diagnostic still fails the day.
+  const ok = !diag && (verdict.alreadyDone === true || (outcome.ok && verdict.ok));
   const message = ok
-    ? "签到成功"
-    : diag ?? (apiFailure ? `站点返回失败：${apiFailure}` : `签到接口返回 HTTP ${outcome.status}`);
+    ? verdict.message
+    : diag ?? (verdict.message || `签到接口返回 HTTP ${outcome.status}`);
 
-  const state = await record(ctx, site, today, ok ? "ok" : "fail", source, ok ? note : message, false);
-  if (ok) ctx.logger.info("checkin.ok", `站点 ${site.id} 签到成功（${source}）`, site.id);
-  else ctx.logger.warn("checkin.fail", `站点 ${site.id} 签到失败：${message}`, site.id);
+  // "Already claimed" is the site's idempotent answer, not a failure: record
+  // the day as done so the streak and the page both stay honest.
+  const status: DayStatus = ok ? "ok" : "fail";
+  const state = await record(ctx, site, today, status, source, ok ? note : message, false);
+  if (ok) {
+    ctx.logger.info(
+      "checkin.ok",
+      `站点 ${site.id} 签到${verdict.alreadyDone ? "（站内已签到）" : "成功"}（${source}）`,
+      site.id,
+    );
+  } else {
+    ctx.logger.warn("checkin.fail", `站点 ${site.id} 签到失败：${message}`, site.id);
+  }
   return {
-    ok, siteId: site.id, day: today, status: ok ? "ok" : "fail", streak: state.streak,
-    dryRun: false, idempotent: false, message, httpStatus: outcome.status,
+    ok, siteId: site.id, day: today, status, streak: state.streak,
+    dryRun: false, idempotent: verdict.alreadyDone === true, message, httpStatus: outcome.status,
   };
 }
 
 /**
- * Browser-assisted check-in confirmation. No HTTP sign-in call. Reads
- * /api/user/self and looks for an explicit "checked in today" flag; when the
- * site exposes one and it is true the day is recorded as ok, otherwise the
- * user's manual confirmation is recorded as manual.
+ * Browser-assisted check-in confirmation. No HTTP sign-in call. Reads the
+ * adapter's read-only status endpoint and looks for an explicit "checked in
+ * today" flag; when the site exposes one and it is true the day is recorded as
+ * ok, otherwise the user's manual confirmation is recorded as manual.
  */
 export async function confirmBrowserCheckin(ctx: CheckinContext, site: Site, note?: string): Promise<CheckinResult> {
   if (site.checkinMode !== "browser_assist") {
     throw new ApiError(409, "checkin_mode_not_browser", `该站点 checkinMode=${site.checkinMode}，不是 browser_assist`);
   }
   return ctx.store.withSiteAuth(site.id, async (cred) => {
-    const { outcome, json } = await fetchSelf(ctx, site, cred);
+    cred = await freshCredential(ctx, site, cred);
+    const adapter = adapterFor(site.siteType);
+    const outcome = await httpRequest(adapter.statusUrl(site), {
+      fetchImpl: ctx.fetchImpl,
+      timeoutMs: ctx.settings.checkinTimeoutMs,
+      headers: adapter.headers(site, cred),
+    });
+    const json = parseJsonBody(outcome.body);
     const diag = diagnostic(outcome);
     const today = dayKey(ctx.now());
     if (!outcome.ok || diag) {
@@ -265,7 +312,7 @@ export async function confirmBrowserCheckin(ctx: CheckinContext, site: Site, not
         status: outcome.status,
       });
     }
-    const confirmed = detectSelfCheckin(json, today);
+    const confirmed = adapter.checkedInToday(json, today);
     const status: DayStatus = confirmed ? "ok" : "manual";
     const state = await record(ctx, site, today, status, "browser", note, false);
     ctx.logger.info(
@@ -282,31 +329,6 @@ export async function confirmBrowserCheckin(ctx: CheckinContext, site: Site, not
       httpStatus: outcome.status,
     };
   });
-}
-
-/** Read common New-API/one-api checked-in fields without assuming one schema. */
-function detectSelfCheckin(parsed: unknown, today: string): boolean {
-  const data = extractData(parsed);
-  if (!data || typeof data !== "object") return false;
-  const obj = data as any;
-  const flags = [
-    obj.checked_in_today,
-    obj.check_in_today,
-    obj.is_checked_in,
-    obj.today_signed_in,
-    obj.sign_in_today,
-    obj.checkin?.checked_in_today,
-    obj.checkin?.today,
-  ];
-  if (flags.some((v) => v === true)) return true;
-  const dates = [
-    obj.checkin_date,
-    obj.check_in_date,
-    obj.last_checkin_date,
-    obj.last_sign_in_date,
-    obj.checkin?.date,
-  ];
-  return dates.some((v) => typeof v === "string" && v.slice(0, 10) === today);
 }
 
 /** Manual punch-in: no network, UTC+8 idempotent, gap > 1 day resets streak to 1. */
@@ -433,12 +455,12 @@ export async function startupCatchup(ctx: CheckinContext): Promise<{
         }
       }
     } finally {
-      for (const entry of Object.values(creds)) {
-        if (entry.mgmt) {
-          delete entry.mgmt.accessToken;
-          delete entry.mgmt.cookie;
-        }
-        delete entry.apiKey;
+      for (const entry of await ctx.store.list()) {
+        if (entry.authStatus !== "needs_relogin") continue;
+        const cred = creds[entry.id];
+        if (!cred) continue;
+        delete cred.mgmt;
+        delete cred.apiKey;
       }
     }
     return { skipped: false, checked, ok, failed };
@@ -449,44 +471,9 @@ export async function startupCatchup(ctx: CheckinContext): Promise<{
 
 export function credentialOf(entry: { mgmt?: MgmtCredential; apiKey?: string } | undefined): AuthCredential | null {
   if (!entry) return null;
-  if (entry.mgmt?.accessToken || entry.mgmt?.cookie) return { kind: "mgmt", mgmt: entry.mgmt };
+  if (entry.mgmt?.accessToken || entry.mgmt?.bearerToken || entry.mgmt?.cookie) {
+    return { kind: "mgmt", mgmt: entry.mgmt };
+  }
   if (entry.apiKey) return { kind: "apiKey", key: entry.apiKey };
   return null;
-}
-
-function extractData(parsed: unknown): any {
-  if (parsed && typeof parsed === "object") {
-    const obj = parsed as any;
-    if (obj.data !== undefined) return obj.data;
-    return obj;
-  }
-  return null;
-}
-
-function numberField(data: any, key: string): number {
-  const n = Number(data?.[key] ?? 0);
-  return Number.isFinite(n) ? n : 0;
-}
-
-function nullableNumber(v: unknown): number | null {
-  if (v === null || v === undefined) return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-}
-
-function apiSaysFailed(parsed: unknown): string | null {
-  if (!parsed || typeof parsed !== "object") return null;
-  const obj = parsed as any;
-  if (obj.success === false) return String(obj.message ?? obj.msg ?? "success=false");
-  if (obj.ok === false) return String(obj.message ?? obj.msg ?? "ok=false");
-  if (typeof obj.code === "number" && obj.code !== 0 && obj.code !== 200 && !obj.data) {
-    return String(obj.message ?? obj.msg ?? `code=${obj.code}`);
-  }
-  return null;
-}
-
-function maskForDisplay(raw: string): string {
-  if (raw.length <= 8) return raw.slice(0, 2) + "***";
-  const prefix = raw.startsWith("sk-") ? raw.slice(0, 5) : raw.slice(0, 3);
-  return `${prefix}…${raw.slice(-4)}`;
 }

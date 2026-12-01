@@ -8,7 +8,7 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/\b(New-Api-User\s*[:=]\s*)([^\s,;"']+)/gi, "$1***"],
   [/\b(X-Welfare-Token\s*[:=]\s*)([^\s,;"']+)/gi, "$1***"],
   [/\b(X-Plugin-Token\s*[:=]\s*)([^\s,;"']+)/gi, "$1***"],
-  [/(["'](?:apiKey|api_key|key|token|cookie|password)["']\s*:\s*")([^"]*)(")/gi, "$1***$3"],
+  [/(["'](?:apiKey|api_key|key|token|bearerToken|refreshToken|cookie|password)["']\s*:\s*")([^"]*)(")/gi, "$1***$3"],
 ];
 
 /** Redact every known secret shape from free text (logs, errors, CLI echoes). */
@@ -26,8 +26,9 @@ export function redactDeep(value: unknown, depth = 0): unknown {
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (/^(apiKey|api_key|key|token|cookie|password|authorization)$/i.test(k)) out[k] = "***";
-      else out[k] = redactDeep(v, depth + 1);
+      if (/^(apiKey|api_key|key|token|bearerToken|refreshToken|cookie|password|authorization)$/i.test(k)) {
+        out[k] = "***";
+      } else out[k] = redactDeep(v, depth + 1);
     }
     return out;
   }

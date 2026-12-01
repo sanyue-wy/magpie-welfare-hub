@@ -169,7 +169,30 @@ describe("discoverSite graceful degradation", () => {
     expect(result.checkinPage).toBe("/console/personal");
     expect(result.warnings.length).toBeGreaterThan(0);
     expect(result.warnings.join(" ")).toContain("404");
-    expect(calls.map((c) => new URL(c.url).pathname)).toEqual(["/api/status"]);
+    // A 404 also triggers one read-only /setup/status probe; it too returned
+    // 404 here, so the result stays custom.
+    expect(calls.map((c) => new URL(c.url).pathname)).toEqual(["/api/status", "/setup/status"]);
+  });
+
+  test("a 404 /api/status with a /setup/status envelope is recognised as xingchiapi", async () => {
+    const calls: RecordedCall[] = [];
+    const fetchImpl = makeFetch((url) => {
+      if (new URL(url).pathname === "/setup/status") {
+        return jsonResponse({ code: 0, data: { needs_setup: false, step: "done" } });
+      }
+      return new Response("not found", { status: 404 });
+    }, calls);
+
+    const result = await discoverSite(ctxFor(fetchImpl), "https://welfare.example.com");
+
+    expect(result.siteType).toBe("xingchiapi");
+    expect(result.checkinPath).toBe("/api/v1/user/checkin");
+    expect(result.checkinPage).toBe("/dashboard");
+    // Neither request may carry a credential.
+    for (const call of calls) {
+      expect(call.headers.Authorization).toBeUndefined();
+      expect(call.headers.Cookie).toBeUndefined();
+    }
   });
 
   test("HTML status response degrades to custom with a warning", async () => {

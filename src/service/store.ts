@@ -12,8 +12,11 @@ import type {
   SiteCredential,
   SiteType,
   SiteView,
+  TokenExpiryView,
   VaultData,
 } from "../shared/types.ts";
+import { readJwtExpiry } from "../shared/jwt.ts";
+import { adapterFor } from "./adapters/index.ts";
 import { readJson, updateJson, writeJsonAtomic } from "../shared/json.ts";
 import { Vault } from "../shared/vault.ts";
 import { dayKey } from "../shared/time.ts";
@@ -191,10 +194,13 @@ export class SiteStore {
         if (mgmt) {
           const merged: MgmtCredential = { ...(cred.mgmt ?? {}) };
           if (mgmt.accessToken !== undefined) merged.accessToken = mgmt.accessToken || undefined;
+          if (mgmt.bearerToken !== undefined) merged.bearerToken = mgmt.bearerToken || undefined;
+          if (mgmt.refreshToken !== undefined) merged.refreshToken = mgmt.refreshToken || undefined;
+          if (mgmt.expiresAt !== undefined) merged.expiresAt = mgmt.expiresAt;
           if (mgmt.cookie !== undefined) merged.cookie = mgmt.cookie || undefined;
           if (mgmt.userId !== undefined) merged.userId = mgmt.userId || undefined;
           merged.updatedAt = new Date(this.deps.now()).toISOString();
-          if (merged.accessToken || merged.cookie || merged.userId) cred.mgmt = merged;
+          if (merged.accessToken || merged.bearerToken || merged.cookie || merged.userId) cred.mgmt = merged;
           else delete cred.mgmt;
         }
         if (body.clearMgmt === true) delete cred.mgmt;
@@ -257,14 +263,19 @@ export class SiteStore {
           : record?.status === "fail"
             ? "fail"
             : "none";
-    const hasMgmt = !!(credentials.mgmt?.accessToken || credentials.mgmt?.cookie);
+    const hasMgmt = !!(
+      credentials.mgmt?.accessToken ||
+      credentials.mgmt?.bearerToken ||
+      credentials.mgmt?.cookie
+    );
     const hasApiKey = !!credentials.apiKey;
+    const token = tokenExpiryView(site, credentials.mgmt, this.deps.now());
     return {
       ...site,
       hasKey: hasMgmt || hasApiKey,
       hasMgmt,
       hasApiKey,
-      authState: authStateOf(site, hasMgmt, hasApiKey),
+      authState: authStateOf(site, hasMgmt, hasApiKey, token),
       checkin: {
         today,
         status,
@@ -274,6 +285,8 @@ export class SiteStore {
         dryRunOkToday: record?.status === "dry" || record?.dryOk === true,
       },
       remoteEligible: false,
+      bearerAuth: adapterFor(site.siteType).bearerAuth,
+      ...(token ? { token } : {}),
     };
   }
 
@@ -563,9 +576,16 @@ export class SiteStore {
   }
 }
 
-function authStateOf(site: Site, hasMgmt: boolean, hasApiKey: boolean): AuthState {
+function authStateOf(
+  site: Site,
+  hasMgmt: boolean,
+  hasApiKey: boolean,
+  token?: TokenExpiryView,
+): AuthState {
   if (site.authStatus === "needs_relogin") return "needs_relogin";
   if (site.authStatus === "apikey_invalid") return "apikey_invalid";
+  // An expired Bearer JWT with no verified refresh path is as good as logged out.
+  if (token?.expired && !token.refreshable) return "needs_relogin";
   // unauthenticated means "no management login"; an sk- only site is still
   // unauthenticated for balance/token/check-in purposes.
   if (hasMgmt) return "ok";
@@ -573,14 +593,66 @@ function authStateOf(site: Site, hasMgmt: boolean, hasApiKey: boolean): AuthStat
   return "unauthenticated";
 }
 
+/** A token issued for less than this cannot cover one daily check-in. */
+const SHORT_LIVED_SEC = 24 * 60 * 60;
+/** A long-lived token inside this window needs a relogin soon. */
+const EXPIRING_SOON_SEC = 24 * 60 * 60;
+
+/**
+ * Expiry view for Bearer-JWT sites only. `expiresAt` is read from the stored
+ * credential (parsed from the JWT at save time) and falls back to parsing the
+ * token itself, so a cURL import that only carried the JWT still gets a hint.
+ * Never returns or logs the token.
+ *
+ * `shortLived` keys off the token's *lifetime* (`exp - iat`), not the time
+ * left: a 7-day token on its last day is `expiringSoon`, while a 1-hour token
+ * is `shortLived` even when freshly issued. Keying off the remaining time
+ * labelled every token as unsuitable for http_auto on the day before it
+ * expired, which is exactly backwards.
+ */
+function tokenExpiryView(
+  site: Site,
+  mgmt: MgmtCredential | undefined,
+  nowMs: number,
+): TokenExpiryView | undefined {
+  const adapter = adapterFor(site.siteType);
+  if (!adapter.bearerAuth || !mgmt) return undefined;
+  const token = mgmt.bearerToken || mgmt.accessToken;
+  if (!token) return undefined;
+  const parsed = readJwtExpiry(token, nowMs);
+  const expMs = parsed.expMs ?? (Number.isFinite(mgmt.expiresAt) ? Number(mgmt.expiresAt) : null);
+  const remainingSec =
+    expMs === null ? parsed.remainingSec : Math.round((expMs - nowMs) / 1000);
+  const lifetimeSec = parsed.lifetimeSec;
+  // A token issued for at most 24h is short-lived *by design*; it is warned
+  // about, never marked red on import. `<=` matters: xingchiapi issues exactly
+  // 24h tokens, and a strict `<` would make them permanently "expiring soon".
+  const shortLived = lifetimeSec !== null ? lifetimeSec <= SHORT_LIVED_SEC : false;
+  return {
+    expiresAt: expMs === null ? null : new Date(expMs).toISOString(),
+    remainingSec,
+    expired: remainingSec !== null && remainingSec <= 0,
+    shortLived,
+    expiringSoon:
+      !shortLived && remainingSec !== null && remainingSec > 0 && remainingSec < EXPIRING_SOON_SEC,
+    refreshable: !!(adapter.refresh && mgmt.refreshToken),
+  };
+}
+
 function mgmtFromBody(body: Record<string, unknown>): MgmtCredential | null {
   const source = isPlainObject(body.mgmt) ? body.mgmt : body;
   const accessToken = stringValue(source.accessToken);
+  const bearerToken = stringValue(source.bearerToken);
+  const refreshToken = stringValue(source.refreshToken);
   const cookie = stringValue(source.cookie);
   const userId = stringValue(source.userId) || stringValue(body.userId);
-  if (!accessToken && !cookie && !userId) return null;
+  const expiresAt = Number(source.expiresAt);
+  if (!accessToken && !bearerToken && !refreshToken && !cookie && !userId) return null;
   return {
     ...(accessToken ? { accessToken } : {}),
+    ...(bearerToken ? { bearerToken } : {}),
+    ...(refreshToken ? { refreshToken } : {}),
+    ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}),
     ...(cookie ? { cookie } : {}),
     ...(userId ? { userId } : {}),
   };
@@ -593,6 +665,8 @@ function hasCredentialPatch(body: Record<string, unknown>): boolean {
     body.clearMgmt === true ||
     isPlainObject(body.mgmt) ||
     body.accessToken !== undefined ||
+    body.bearerToken !== undefined ||
+    body.refreshToken !== undefined ||
     body.cookie !== undefined
   );
 }
@@ -603,7 +677,9 @@ function cloneCredential(cred: SiteCredential | undefined): SiteCredential {
 
 function credentialOf(entry: SiteCredential | undefined): AuthCredential | null {
   if (!entry) return null;
-  if (entry.mgmt?.accessToken || entry.mgmt?.cookie) return { kind: "mgmt", mgmt: entry.mgmt };
+  if (entry.mgmt?.accessToken || entry.mgmt?.bearerToken || entry.mgmt?.cookie) {
+    return { kind: "mgmt", mgmt: entry.mgmt };
+  }
   if (entry.apiKey) return { kind: "apiKey", key: entry.apiKey };
   return null;
 }

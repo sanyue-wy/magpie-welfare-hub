@@ -157,6 +157,7 @@ code,
 .tone-bad { color: var(--bad); }
 .tone-info { color: var(--info); }
 .tone-bad-text { color: var(--bad); }
+.tone-warn-text { color: var(--warn); }
 .tone-muted { color: var(--ink-soft); }
 
 /* ---------- accessibility ---------- */

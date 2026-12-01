@@ -113,16 +113,20 @@ Turnstile 据此判定自动化并显示「验证失败」，所以登录窗口�
 命令：
 
 ```powershell
-& "$env:USERPROFILE\.cache\magpie\bun\1.4.5\magpie-bun.exe" test
+& "$env:USERPROFILE\.cache\magpie\bun\1.4.5\magpie-bun.exe" run test
 ```
 
-真实输出（2026-11-30，v3.3.1）：
+`run test` 即 `bun test --timeout=20000`：默认 5s 单测超时在 18 个文件并行时会
+误杀偶发变慢的 DPAPI / 网络用例（曾一次出现 5～7 个假失败，单独重跑全部通过）。
+提高单测预算后结果稳定。
+
+真实输出（2026-12-01，v3.5.0）：
 
 ```
-146 pass
+182 pass
 0 fail
-660 expect() calls
-Ran 146 tests across 15 files.
+824 expect() calls
+Ran 182 tests across 18 files. [156.54s]
 $ bun scripts/build.ts
 built dist/plugin.js (1 output)
 ```
@@ -220,6 +224,47 @@ I/O 异步且有超时；签到脱离 host 的场景由 `src/cli/checkin.ts` + �
 
 页面把模型目录的“从未拉取”显示为“未拉取”，只有真正失败才显示“异常”。
 
+### 阶段 2A：真实站点只读闭环（2026-11-30，14391 隔离实例）
+
+在隔离实例（端口 14391，数据目录 `wh-e2e-*`，`MAGPIE_WELFARE_HUB_NO_CATCHUP=1`）
+上，由**用户本人**在自己浏览器的 DevTools 里复制 cURL 并粘贴进页面，Agent 只做
+观察。**没有读取粘贴框明文、没有对任何站点发送真实签到。**
+
+| 步骤 | 结果 |
+| --- | --- |
+| 识别 | 站点 `xingchiapi`，`/api/status` 404 → `/setup/status` 命中 |
+| 建站草稿 → 凭据面板 | 识别为 Bearer 站点，直接提示粘贴 cURL，不再显示读不到 Cookie 的捕获块 |
+| 粘贴导入 | 「访问令牌 已识别 / Cookie 未识别 / 适配器 Bearer JWT（/api/v1）」，导入后自动读余额与令牌 |
+| 令牌列表 | 脱敏（`sk-76…41f6`），显示剩余 0 · 已用 9.098 |
+| 余额 | `$13385.0`（与站点页面自身渲染的美元余额一致，确认 `data.balance` 是 USD） |
+| `dryRun` | 200，`message: "dryRun 成功（仅请求 /api/v1/auth/me，未调用签到接口）"` |
+| 卡片提示 | 24h 令牌如实标注「有效期较短，不适合 http_auto；建议 browser_assist 或 manual_link」 |
+
+适配器路径不是凭记忆写的：全部由页面自身发出的 XHR 被动观察得到（13 个
+`/api/v1/*` GET 均为 200），Agent 未主动向上游发任何请求。脱敏在页内
+`evaluate` 中就地完成，只回传方法、路径、状态码、字段名与类型。
+
+### 阶段 2A 续：真实站点签到与 24h 令牌续期（2026-11-30，真实 4391）
+
+用户明确确认后，在真实 `4391` 台账上执行了一次真实签到：
+
+| 步骤 | 结果 |
+| --- | --- |
+| 站点类型 | 用户本人改为 `xingchiapi`；旧 cURL 凭据本身有效 |
+| 模式 | `PATCH` 改为 `http_auto`，`checkinPath` → `/api/v1/user/checkin` |
+| 真实签到 | `POST /api/v1/user/checkin` 200，`签到成功`，`streak: 1`，`idempotent: false` |
+| 页面 | 「今日签到 已签到 连续 1 天」；`1 今日已签 / 0 今日失败 / 1 HTTP 自动` |
+| 自动刷新 | 新增「自动刷新」面板；真实浏览器验证渲染、保存、清空输入、不回显 |
+
+24h 令牌不需要「自动登录」：站点同时下发长效 `refresh_token`，适配器的
+`POST /api/v1/auth/refresh` 已实测，`freshCredential()` 在每次余额/令牌/dryRun/
+签到前检查 `exp`，剩余 ≤ 120 秒即刷新并写回 vault。此前缺的只是把
+`refresh_token` 存进 vault 的入口——现在 Bearer 站点面板有独立输入框，粘贴的
+cURL / localStorage 片段里的 `refresh_token` / `refreshToken` / `auth_token`
+也会被解析（仅 Bearer 站点落库，响应只回传 `hasRefreshToken`）。
+
+**尚未做**：`extension/` MV3 伴侣（阶段 2B，需另行确认）。
+
 ### 正式挂载更新
 
 1. `& $bun run build`（已生成 `dist/plugin.js`）；
@@ -247,17 +292,20 @@ I/O 异步且有超时；签到脱离 host 的场景由 `src/cli/checkin.ts` + �
    回环/私网/链路本地即拒绝，并拒绝 IPv4-mapped/compatible IPv6 字面量；
    重定向不跟随。但 Bun `fetch` 无法把连接固定到已校验的 IP，校验与请求之间
    仍存在极小的 rebinding 窗口；远端同步仍只做字面校验。
-5. **未引入 `tsc`**：零第三方依赖，`bun test` + `bun run build` 作为门禁；
+5. **未引入 `tsc`**：零第三方依赖，`bun run test`（`--timeout=20000`）+ `bun run build` 作为门禁；
    Bun 转译不做类型检查。
-6. **真实站点签到未验证**：默认路径 `/api/user/sign_in`，可按站点覆盖；
-   遇到 JS 挑战必须改用 `browser_assist` 或 `manual_link`。
+6. **真实站点签到**：`new-api` 默认 `/api/user/sign_in`，`xingchiapi` 为
+   `/api/v1/user/checkin`，可按站点覆盖；遇到 JS 挑战必须改用 `browser_assist`
+   或 `manual_link`。`xingchiapi` 已在真实站点签到成功（2026-11-30）。
+7. **24h 令牌依赖 `refresh_token`**：只有把站点 `localStorage` 里的
+   `refresh_token` 存进 vault 才会自动续期；不存则令牌过期后仍需重新粘贴 cURL。
 
 ## 7. 常用命令
 
 ```powershell
 $bun = "$env:USERPROFILE\.cache\magpie\bun\1.4.5\magpie-bun.exe"
 
-& $bun test
+& $bun run test   # 包了一层 --timeout=20000，避免并行时 5s 默认超时误报
 & $bun run build
 & $bun src/service/standalone.ts
 & $bun src/cli/checkin.ts --dry-run

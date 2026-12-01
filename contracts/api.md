@@ -63,7 +63,11 @@ export default {
   `window.magpie.service` / `window.magpie.ready` 并 `location.replace(serviceUrl)`。
   **不得使用内联脚本**：Magpie CSP 会拦截，页面会停在“正在连接…”。
 - Service 在 `/` 返回 `page/app.html`，注入一次性页面 nonce；`/assets/app.js`、
-  `/assets/app.css` 由 Service 从 `page/` 读取。
+  `/assets/app.css`、`/assets/capture-errors.js`、`/assets/origin-rule.js` 由
+  Service 从 `page/` 读取。两个辅助脚本都是纯函数、经典脚本（挂到 `globalThis`），
+  由 `bun test` 直接断言：`capture-errors.js` 是错误码 → 文案映射，
+  `origin-rule.js` 是页面侧 Origin 规则，与 `src/shared/validate.ts` 的
+  `normalizeOrigin` 双向对照，避免前后端各写一份而漂移。
 - 页面资源与 API 全部使用**相对路径**：`magpie web` 会代理到
   `/_magpie/plugin/<id>/_magpie/service/`，根路径 `/assets`、`/api` 会绕过代理。
 - 主题：宿主把 `theme=dark|light`、`lang`、`uiOrigin` 写入 Service URL；
@@ -96,23 +100,23 @@ export default {
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | 无鉴权健康检查；返回插件 `version`（当前 `3.3.1`） |
+| GET | `/api/health` | 无鉴权健康检查；返回插件 `version`（当前 `3.5.0`） |
 | POST | `/api/session` | 无鉴权；一次性 nonce 换会话令牌 |
 | GET | `/api/overview` | 计数、站点视图、迁移/污染警告、最近日志 |
 | GET | `/api/sites` | 站点视图（明文凭据永不返回） |
 | POST | `/api/sites` | 新增站点；`apiKey` / `mgmt` 只写 vault |
-| POST | `/api/sites/discover` | `{url}` 被动识别站点类型/换算率/签到模式（GET `/api/status`） |
+| POST | `/api/sites/discover` | `{url}` 被动识别站点类型/换算率/签到模式（GET `/api/status`；404 时补一次只读 `/setup/status` 识别 xingchiapi） |
 | PATCH | `/api/sites/:id` | 修改站点/凭据；`clearApiKey`、`clearMgmt` 可清除 |
 | DELETE | `/api/sites/:id` | 删除站点、vault 凭据与签到记录；不存在返回 `404 site_not_found` |
 | POST | `/api/sites/:id/checkin` | `{dryRun?: boolean, note?}`，默认 dryRun=true |
 | POST | `/api/sites/:id/checkin/assist` | `browser_assist`：打开签到页（无调试端口） |
 | POST | `/api/sites/:id/checkin/confirm` | `browser_assist`：读 `/api/user/self` 后记 `manual` |
 | POST | `/api/sites/:id/manual-checkin` | 人工打卡 `{note?}`（UTC+8 幂等，离线） |
-| GET | `/api/sites/:id/balance` | 优先 mgmt 凭据；读 `/api/user/self` |
+| GET | `/api/sites/:id/balance` | 优先 mgmt 凭据；读适配器的 self 接口（new-api：`/api/user/self`；xingchiapi：`/api/v1/auth/me`） |
 | GET | `/api/sites/:id/tokens` | 脱敏令牌列表 |
 | GET | `/api/sites/:id/tokens/:tokenId/key` | 按需返回单把完整 Key；POST `{apply:true}` 才写入 apiKey；不落日志 |
 | POST | `/api/sites/:id/models` | 被动模型目录；需要 API Key，绝不发 chat/completion |
-| POST | `/api/auth/parse-curl` | `{siteId,text,apply?}` 解析 bash/cmd/fetch；默认写入 mgmt/apiKey；URL 与站点 origin 不一致时 400 `curl_origin_mismatch`，不写入 |
+| POST | `/api/auth/parse-curl` | `{siteId,text,apply?}` 解析 bash/cmd/fetch；默认写入 mgmt/apiKey；URL 与站点 origin 不一致时 400 `curl_origin_mismatch`，不写入；Bearer 站点还会从 body 提取 `refresh_token` / `refreshToken` / `auth_token`（仅回传 `hasRefreshToken`，不回显值） |
 | POST | `/api/sites/:id/browser/login` | 用独立 Profile 打开**无调试端口**的普通登录窗口 |
 | POST | `/api/auth/browser/capture` | `{siteId}` 从已关闭的 Profile 读取 Cookie → vault.mgmt 后**立即返回**（不再同步拉余额/令牌）；失败分类见下 |
 | POST | `/api/sites/:id/browser/close` | 温和关闭浏览器 |
@@ -145,7 +149,7 @@ interface Site {
   name: string;
   origin: string;        // https（仅回环允许 http）
   baseUrl: string;       // 与 origin 相同或显式覆盖；远端推送须 https 公网
-  siteType: "new-api" | "one-api" | "veloera" | "sub2api" | "custom";
+  siteType: "new-api" | "xingchiapi" | "one-api" | "veloera" | "sub2api" | "custom";
   proto: "openai" | "anthropic" | "gemini";
   checkinMode: CheckinMode;   // 创建默认 manual_link
   deployTarget: "local_only" | "remote_only" | "both"; // 创建时必填
@@ -165,8 +169,26 @@ interface SiteView extends Site {
   catalog?: CatalogView;
   checkin?: CheckinView; // status: ok | manual | fail | none
   remoteEligible: boolean;
+  bearerAuth: boolean;   // 该 siteType 以 Bearer JWT 鉴权（页面提示用）
+  token?: TokenExpiryView; // 仅 Bearer 站点
+}
+
+interface TokenExpiryView {
+  expiresAt: string | null;  // 来自 JWT `exp`
+  remainingSec: number | null;
+  expired: boolean;
+  shortLived: boolean;       // 签发有效期（exp-iat）≤ 24h：不适合 http_auto
+  expiringSoon: boolean;     // 长效令牌剩余 < 24h：提醒重新登录，不标红
+  refreshable: boolean;      // 存有 refreshToken 且适配器有已验证的刷新路径
 }
 ```
+
+`refreshable` 为 true 时，余额/令牌/dryRun/签到等任一 mgmt 调用都会在请求前检查
+`exp`：剩余 ≤ 120 秒就 `POST` 适配器的刷新接口（xingchiapi 为
+`/api/v1/auth/refresh {refresh_token}`），成功后把新的 `bearerToken` /
+`refreshToken` / `expiresAt` 写回 vault；刷新失败才抛 401 `token_expired`。
+因此 24h 令牌不会让 `http_auto` 断签，页面文案也从「有效期较短」变为
+「调用前会自动刷新，无需处理」。
 
 `apiKey` 与 `mgmt` 绝不写入 `sites.json`。v1 的 `manual_only` 会一次性迁移为
 `manual_link`。
@@ -175,8 +197,8 @@ interface SiteView extends Site {
 
 - `unauthenticated`：没有 mgmt（例如迁移后只有 `sk-`、从未登录的站），
   需要浏览器/cURL 登录；
-- `needs_relogin`：mgmt 请求返回 401；自动补签跳过；capture 或 parse-curl
-  成功后自动清除；
+- `needs_relogin`：mgmt 请求返回 401，或 Bearer JWT 已过期且无刷新路径；
+  自动补签跳过；capture 或 parse-curl 成功后自动清除；遇 401 不自动重试；
 - `apikey_invalid`：模型目录返回 401；只影响远端同步，不触发重新登录；
 - `ok`：有可用 mgmt。
 
@@ -185,11 +207,11 @@ interface SiteView extends Site {
 | 模式 | 行为 |
 | --- | --- |
 | `http_auto` | 允许 HTTP 签到；必须当日 dryRun 成功（`dryOk`）后 PATCH 切换 |
-| `browser_assist` | `/checkin/assist` 打开签到页；用户在浏览器完成后 `/confirm` 只读 `/api/user/self`，记 `manual` |
+| `browser_assist` | `/checkin/assist` 打开签到页；用户在浏览器完成后 `/confirm` 只读适配器的签到状态接口（new-api：`/api/user/self`；xingchiapi：`GET /api/v1/user/checkin`），站内已签到记 `ok`，否则记 `manual` |
 | `manual_link` | `/checkin` 真实签到返回 `409 use_manual_checkin`；打开签到页后 `/manual-checkin` 人工打卡 |
 | `none` | 不签到 |
 
-dryRun 只请求 `/api/user/self`，不调用签到接口；它允许在切换 `http_auto` 前执行。
+dryRun 只请求适配器的 self 接口，不调用签到接口；它允许在切换 `http_auto` 前执行。
 只有成功 dryRun 会写入当日 `dryOk`；人工打卡或浏览器确认即使计入连续天数，
 也不能解锁 `http_auto`。
 `ok`/`manual` 都计入连续天数；同日重复为幂等。签到与余额、Magpie、远端同步解耦。
@@ -237,7 +259,15 @@ icacls <dataDir> /inheritance:r /grant:r <domain\user>:F
 interface VaultData {
   version: 2;
   sites: Record<string, {
-    mgmt?: { accessToken?: string; cookie?: string; userId?: string; updatedAt?: string };
+    mgmt?: {
+      accessToken?: string;
+      bearerToken?: string;   // Bearer JWT 站点（xingchiapi）
+      refreshToken?: string;  // 已验证刷新路径才使用；请求前 120s 自动换新
+      expiresAt?: number;     // JWT exp，毫秒，仅显示
+      cookie?: string;
+      userId?: string;
+      updatedAt?: string;
+    };
     apiKey?: string;
     updatedAt?: string;
   }>;
