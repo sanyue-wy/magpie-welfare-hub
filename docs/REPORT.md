@@ -116,20 +116,23 @@ Turnstile 据此判定自动化并显示「验证失败」，所以登录窗口�
 & "$env:USERPROFILE\.cache\magpie\bun\1.4.5\magpie-bun.exe" run test
 ```
 
-`run test` 即 `bun test --timeout=20000`：默认 5s 单测超时在 18 个文件并行时会
+`run test` 即 `bun test --timeout=20000`：默认 5s 单测超时在 19 个文件并行时会
 误杀偶发变慢的 DPAPI / 网络用例（曾一次出现 5～7 个假失败，单独重跑全部通过）。
 提高单测预算后结果稳定。
 
-真实输出（2026-12-01，v3.5.0）：
+真实输出（2026-12-01，v3.6.0，`bun run check`）：
 
 ```
-182 pass
+201 pass
 0 fail
-824 expect() calls
-Ran 182 tests across 18 files. [156.54s]
+951 expect() calls
+Ran 201 tests across 19 files. [162.44s]
 $ bun scripts/build.ts
 built dist/plugin.js (1 output)
 ```
+
+v3.5.0 时为 182 pass / 824 expect（18 个文件）；新增的 19 个用例在
+`tests/extension.test.ts`。
 
 | v2 验收项 | 覆盖位置 |
 | --- | --- |
@@ -263,7 +266,30 @@ I/O 异步且有超时；签到脱离 host 的场景由 `src/cli/checkin.ts` + �
 cURL / localStorage 片段里的 `refresh_token` / `refreshToken` / `auth_token`
 也会被解析（仅 Bearer 站点落库，响应只回传 `hasRefreshToken`）。
 
-**尚未做**：`extension/` MV3 伴侣（阶段 2B，需另行确认）。
+### 阶段 2B：MV3 伴侣扩展（2026-12-01）
+
+**ego 能否加载解压扩展**：不能。ego lite 是 Chromium 内核但未提供
+`--load-extension` 入口，Agent 无法在自动化浏览器里安装解压扩展，因此真实点击
+链路（弹窗按钮 → `chrome.permissions.request` → 采集）只能由用户在 Edge 里
+手工完成；Agent 负责验证后端接收、校验与持久化。
+
+| 步骤 | 结果 |
+| --- | --- |
+| 扩展 ID | `manifest.json` 公开 `key` 的 SHA-256 → `edihnbmjiejijiaggocockknmgnkhmoo`，与 `id.txt` 一致 |
+| 预检 | 扩展 Origin 的 `OPTIONS /api/extension/capture` → 204，`Access-Control-Allow-Origin` / `-Headers` 正确 |
+| 配对码 | `POST /api/extension/pair-code`（页面令牌）→ 6 位数字，5 分钟 TTL，内存态 |
+| 配对 | 扩展 Origin + 配对码 → 明文令牌（仅此一次），vault 存 SHA-256；`allowedOrigin` 固化 |
+| 采集 | 未知站点 `xingchiapi` → 草稿 `deployTarget: local_only`、`checkinMode: manual_link`；外部域 Cookie 剔除；JWT + `refresh_token` + `user_id` 入库 |
+| 状态 / 吊销 | `GET /api/extension/status` 显示固定 Origin 与令牌数；吊销后同令牌 401 `unknown` |
+| 拒绝路径 | 非扩展 Origin → 403 `origin_not_allowed` 且配对码仍有效；错误 Origin 携带旧令牌 → 401；页面令牌不能调数据路由 |
+
+安全修复：`normalizeV2()` 每次读盘会丢弃 `extensionTokens`（静默解除配对），
+已在迁移层保留；配对码改为「先校验 Origin 再消费」，拒绝的 Origin 不能烧掉
+用户配对码；错误猜测上限 8 次；`/api/extension/*` 拆成两组鉴权，页面辅助路由
+（pair-code/status/revoke/pin）继续要求 `X-Plugin-Token`。
+
+**未覆盖**：真实 Edge 加载解压扩展后的点击链路（需用户手工执行）；扩展未上架
+商店，也不申请 `tabs` 权限，只能采集当前激活标签页。
 
 ### 正式挂载更新
 
@@ -299,6 +325,9 @@ cURL / localStorage 片段里的 `refresh_token` / `refreshToken` / `auth_token`
    或 `manual_link`。`xingchiapi` 已在真实站点签到成功（2026-11-30）。
 7. **24h 令牌依赖 `refresh_token`**：只有把站点 `localStorage` 里的
    `refresh_token` 存进 vault 才会自动续期；不存则令牌过期后仍需重新粘贴 cURL。
+8. **伴侣扩展只采集当前标签页**：不申请 `tabs` 权限、不读取其他标签页，站点域名
+   需用户逐次授权；未知站点永远只生成草稿，必须回到插件页手动选择 `deployTarget`。
+   扩展未上架商店，需以「加载解压缩的扩展」方式安装。
 
 ## 7. 常用命令
 

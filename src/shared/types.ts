@@ -42,6 +42,8 @@ export interface SiteView extends Site {
   bearerAuth: boolean;
   /** Present for Bearer-JWT sites; drives the expiry hint on the card. */
   token?: TokenExpiryView;
+  /** True when a stored refresh token is still present (extension status). */
+  hasRefreshToken?: boolean;
 }
 
 export interface TokenExpiryView {
@@ -146,11 +148,17 @@ export interface BrowserSettings {
   executablePath: string;
 }
 
+export interface ExtensionSettings {
+  /** `chrome-extension://<id>` the Service accepts for pairing; empty = disabled. */
+  allowedOrigin: string;
+}
+
 export interface Settings {
   checkinTimeoutMs: number;
   cliTimeoutMs: number;
   browser: BrowserSettings;
   remote: RemoteSettings;
+  extension: ExtensionSettings;
 }
 
 export interface MgmtCredential {
@@ -176,11 +184,22 @@ export interface SiteCredential {
   updatedAt?: string;
 }
 
+export interface ExtensionToken {
+  /** SHA-256 of the issued token; the token itself is shown once at pairing. */
+  hash: string;
+  /** chrome-extension://<id> this token was issued to. */
+  origin: string;
+  createdAt: string;
+  lastUsedAt?: string;
+}
+
 export interface VaultData {
   version: 2;
   sites: Record<string, SiteCredential>;
   remoteToken?: string;
   uiToken?: string;
+  /** Revocable long-lived tokens for the MV3 companion extension. */
+  extensionTokens?: ExtensionToken[];
   migratedAt?: string;
 }
 

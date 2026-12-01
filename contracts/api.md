@@ -87,10 +87,11 @@ export default {
   端口仍被占用则持续重试）。页面侧轮询 `/api/health`，Service 恢复后自动重载外壳
   换取新 nonce（15 秒内至多重载一次）。
 - `/api/*` 需要请求头 `X-Plugin-Token`。`/api/health` 与 `/api/session` 例外。
-- `Origin`：缺省、`null`、同源或任意本机回环 origin 放行；其余
-  `403 origin_not_allowed`。
+- `Origin`：缺省、`null`、同源或任意本机回环 origin 放行；`chrome-extension://`
+  仅放行已固定的伴侣扩展 Origin（见下节握手）；其余 `403 origin_not_allowed`。
 - 只对 `/api/*` 返回 CORS（`OPTIONS 204`、允许 `Content-Type` /
-  `X-Plugin-Token`）；HTML 壳与静态资源不加 CORS，防止沙箱页面读取 nonce。
+  `X-Plugin-Token` / `X-Extension-Token`）；HTML 壳与静态资源不加 CORS，防止
+  沙箱页面读取 nonce。
 - 所有响应：`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`、
   `Cache-Control: no-store`。
 
@@ -100,7 +101,7 @@ export default {
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | 无鉴权健康检查；返回插件 `version`（当前 `3.5.0`） |
+| GET | `/api/health` | 无鉴权健康检查；返回插件 `version`（当前 `3.6.0`） |
 | POST | `/api/session` | 无鉴权；一次性 nonce 换会话令牌 |
 | GET | `/api/overview` | 计数、站点视图、迁移/污染警告、最近日志 |
 | GET | `/api/sites` | 站点视图（明文凭据永不返回） |
@@ -136,6 +137,37 @@ export default {
 
 **不存在 `/api/sites/:id/probe`**。模型目录只读 `/models`、`/v1/models` 或
 Gemini `/v1beta/models`；任何聊天/最小 Token 探活请求都已移除。
+
+### 伴侣扩展（`extension/`）契约
+
+MV3 扩展与 Service 的两次握手机制，目的是让网页本身永远无法静默换取长期凭据：
+
+| 方法 | 路径 | 鉴权 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/api/extension/pair-code` | 页面 token | 生成一次性 6 位配对码（内存，5 分钟，最多 8 次错误猜测），返回 `{code, expiresAt, pinnedOrigin, tokenCount}` |
+| POST | `/api/extension/pair` | 配对码 + `chrome-extension://` Origin | 校验码与已固定 Origin 后签发随机令牌，明文只在此响应出现一次，vault 只存 SHA-256；返回 `{token, origin}` |
+| GET | `/api/extension/status` | 页面 token | `{pinnedOrigin, tokenCount, pairingActive}`，供设置页展示 |
+| POST | `/api/extension/revoke` | 页面 token | 删除全部扩展令牌，返回 `{ok, removed}` |
+| POST | `/api/extension/pin` | 页面 token | 预固定 `chrome-extension://<id>`（未配对前也可用），body `{origin}` |
+| GET | `/api/extension/sites` | `X-Extension-Token` | 仅返回 `{id,name,origin}`，绝不含凭据 |
+| POST | `/api/extension/capture` | `X-Extension-Token` | `{origin, cookies[], localStorage{}}`；见下 |
+
+- **Origin 白名单**：只接受 `settings.extension.allowedOrigin`（`chrome-extension://<32 位 a–p id>`）。
+  首个 `/api/extension/pair` 与 `OPTIONS` 预检发生在固定之前，因此这两个请求不经过
+  通用 Origin 门禁；其余 `/api/extension/*` 仍需固定 Origin + 有效令牌，页面自身路由
+  （pair-code/status/revoke/pin）仍要 `X-Plugin-Token`。其他网页 Origin 一律
+  `403 origin_not_allowed`。
+- **capture 语义**：`normalizeCapture` 丢弃畸形 cookie/localStorage 项而非整体拒绝；
+  `cookieHeaderFor` 只保留与站点 host 相同或其后缀的 Cookie（按名去重）；
+  `localStorageCredential` 只把 **3 段 JWT** 形状的 `auth_token` 当作 Bearer，
+  并识别 `refresh_token` / `refreshToken` 与 `userId` / `user_id` / `new_api_user`。
+- **未登记站点**：只创建待确认草稿（`deployTarget: local_only`、`checkinMode: manual_link`，
+  绝不代选部署目标），由用户在插件页手动补全后保存；已登记站点只合并凭据，
+  cookie-only 站点不会凭空获得 bearerToken。
+- 撤销令牌后，旧 `X-Extension-Token` 立即失效（哈希已删除），需重新配对。
+
+`SiteView` 另含 `hasRefreshToken?: boolean`：Bearer 站点存有 refreshToken 时为 true，
+卡片据此显示「调用前会自动刷新」。
 
 ### 站点与视图
 
@@ -231,7 +263,7 @@ dryRun 只请求适配器的 self 接口，不调用签到接口；它允许在�
 | 文件 | 内容 |
 | --- | --- |
 | `sites.json` | 站点台账（无密钥） |
-| `settings.json` | 超时、浏览器、远端隧道参数 |
+| `settings.json` | 超时、浏览器、远端隧道参数；`extension.allowedOrigin` 为已固定的扩展 Origin |
 | `checkins.json` | 每日签到/打卡记录、连续天数 |
 | `catalog.json` | 被动模型目录（替代 `health.json`/`probes.json`） |
 | `probes.json` | **仅旧版遗留**；首次读目录时迁移到 `catalog.json` |
@@ -274,6 +306,13 @@ interface VaultData {
   remoteToken?: string;
   uiToken?: string;
   migratedAt?: string;
+  // 伴侣扩展令牌：只存 SHA-256，明文仅在配对响应出现一次；配对/吊销即增删。
+  extensionTokens?: Array<{
+    hash: string;      // sha256(token) hex，64 位
+    origin: string;    // chrome-extension://<id>
+    createdAt: string;
+    lastUsedAt?: string;
+  }>;
 }
 ```
 

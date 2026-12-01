@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Welfare Hub 伴侣</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="head">
+      <h1>Welfare Hub 伴侣</h1>
+      <span id="state" class="state" role="status" aria-live="polite">检查中…</span>
+    </header>
+
+    <section class="block" id="pair-block">
+      <label class="field">
+        <span>Service 地址</span>
+        <input id="base" type="text" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:4391" />
+      </label>
+      <label class="field">
+        <span>配对码（在插件页生成）</span>
+        <input id="code" type="text" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6 位数字" />
+      </label>
+      <button id="pair" class="btn primary" type="button">配对</button>
+    </section>
+
+    <section class="block" id="capture-block" hidden>
+      <p id="site" class="site">当前标签页</p>
+      <button id="capture" class="btn primary" type="button">授权并采集登录态</button>
+      <button id="revoke" class="btn ghost" type="button">解除本机配对</button>
+    </section>
+
+    <p id="msg" class="msg" role="status" aria-live="polite"></p>
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>

@@ -17,6 +17,10 @@ export const DEFAULT_SETTINGS: Settings = {
     connect: true,
     timeoutMs: 15_000,
   },
+  extension: {
+    // Empty by default: the extension must be paired before it is accepted.
+    allowedOrigin: "",
+  },
 };
 
 export async function readSettings(path: string): Promise<Settings> {
@@ -38,6 +42,7 @@ export function mergeSettings(base: Settings, patch: unknown): Settings {
   const p = isPlainObject(patch) ? patch : {};
   const remote = isPlainObject(p.remote) ? p.remote : {};
   const browser = isPlainObject(p.browser) ? p.browser : {};
+  const extension = isPlainObject(p.extension) ? p.extension : {};
   const kind = String(browser.kind ?? base.browser.kind);
   return {
     checkinTimeoutMs: clampNumber(
@@ -53,6 +58,9 @@ export function mergeSettings(base: Settings, patch: unknown): Settings {
         typeof browser.executablePath === "string"
           ? browser.executablePath.trim()
           : base.browser.executablePath,
+    },
+    extension: {
+      allowedOrigin: extensionOrigin(String(extension.allowedOrigin ?? base.extension.allowedOrigin)),
     },
     remote: {
       sshHost: stringOr(remote.sshHost, base.remote.sshHost),
@@ -72,6 +80,18 @@ export function mergeSettings(base: Settings, patch: unknown): Settings {
 
 function stringOr(v: unknown, fallback: string): string {
   return typeof v === "string" && v.trim() ? v.trim() : fallback;
+}
+
+/**
+ * Only a `chrome-extension://<32 lowercase a-p>` origin is accepted. Anything
+ * else (http, an arbitrary extension id, a path) becomes empty, which disables
+ * extension pairing rather than widening CORS to something unintended.
+ */
+export function extensionOrigin(raw: string): string {
+  const value = raw.trim();
+  if (!value) return "";
+  const match = /^chrome-extension:\/\/([a-p]{32})\/?$/.exec(value);
+  return match ? `chrome-extension://${match[1]}` : "";
 }
 
 export function publicSettings(s: Settings): Settings {

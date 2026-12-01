@@ -19,3 +19,11 @@ coverage/
 
 # browser tooling
 .playwright-mcp/
+
+# MV3 extension signing key — never commit; the fixed extension ID derives from it
+extension/*.pem
+extension/id.txt
+extension/key.b64.txt
+
+# ego-browser task scripts (workspace-local, not shipped)
+.ego/

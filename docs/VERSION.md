@@ -2,7 +2,57 @@
 
 本文件只记录各版本做了什么，不包含任何执行提示词。
 
-## v3.5（当前，2026-11-30）
+## v3.6（当前，2026-12-01）
+
+阶段 2B：新增零依赖的 MV3 伴侣扩展 `extension/`，把「打开公益站 → 复制 cURL →
+粘进插件」压成「点一下」。扩展只做一件事——把**当前标签页**的登录态交给本机
+Service，其余判断仍归插件页。
+
+- **固定扩展 ID**：`manifest.json` 内置公开 `key`，解压加载后 ID 恒为
+  `edihnbmjiejijiaggocockknmgnkhmoo`；私钥 `.pem` 与 `id.txt`、`key.b64.txt`
+  全部 gitignore，不进仓库。Service 的 CORS 只放行这一个
+  `chrome-extension://<id>`，配对成功前 `allowedOrigin` 为空，数据路由一律拒绝。
+- **配对握手**：插件页「扩展」面板点「生成配对码」得到 6 位数字（内存态，5 分钟
+  过期，最多 8 次错误即作废），在扩展弹窗里填入并配对。扩展侧只拿到一次性明文
+  令牌，vault 里存的是 SHA-256 哈希（`extensionTokens`），插件页可随时吊销。
+- **按站点授权**：`host_permissions` 只有 `http://127.0.0.1/*`、`http://localhost/*`
+  （动态端口也能连本机 Service），站点域名走
+  `optional_host_permissions: ["https://*/*","http://*/*"]`，`chrome.permissions.request`
+  在点击处理器第一句同步调用，保证用户手势不丢。
+- **一次性采集**：Cookie 用 `chrome.cookies.getAll({url})` 取当前站点自己的；
+  `localStorage` 由 `chrome.scripting.executeScript` 在页面内读取，只挑
+  `userId` 与常见 JWT 字段（`token`/`access_token`/`refresh_token`/`auth_token`）。
+  外部站点 Cookie 不落 `chrome.storage`，只随请求发给本机 Service 后即弃。
+- **未知站点只生成草稿**：未识别的域名按 `normalizeCapture` 生成
+  `deployTarget: local_only`、`checkinMode: manual_link` 的待确认草稿，必须回到
+  插件页补充部署目标并保存——手动选择 `deployTarget` 的红线不被扩展绕过。
+- **服务端安全收口**：`/api/extension/pair|sites|capture` 走扩展令牌；
+  `pair-code|status|revoke|pin` 仍走页面令牌。配对码先校验 Origin 再消费，
+  拒绝的 Origin 不能烧掉用户的配对码；不同 Origin 携带旧令牌一律 401。
+  修复 `normalizeV2` 每次读盘丢弃 `extensionTokens` 导致扩展被静默解除配对的
+  隐患，并让 `SiteView.hasRefreshToken` 真正反映已存刷新令牌。
+
+验收：`bun run check` 全绿——**201 pass / 0 fail / 951 断言**（19 个文件），
+`built dist/plugin.js`；隔离实例 14391 上跑通「预检 → 配对码 → 配对 → 采集 →
+站点列表 → 状态 → 吊销」全链路，未知站点采集生成 `xingchiapi` 草稿
+（`local_only` / `manual_link`，外部域 Cookie 已剔除，刷新令牌入库），
+并以真实浏览器确认设置页面板渲染、配对码显示与状态回读。
+**真实点击链路（Edge 加载解压扩展 → 弹窗配对 → 授权采集）需用户在 Edge 中手工完成**：
+ego 无法加载解压扩展，自动化只能验证后端接收与持久化。
+
+变更文件：
+
+- 新增 `extension/`（`manifest.json`、`background.js`、`popup.html/js/css`、`icons/`；
+  `.pem`、`id.txt`、`key.b64.txt` 已 gitignore）
+- 新增 `src/service/extension.ts`（配对、令牌哈希、`normalizeCapture`、`cookieHeaderFor`）
+- 新增 `tests/extension.test.ts`（19 个用例 / 127 断言）
+- 修改 `src/service/app.ts`（扩展路由、Origin 白名单、配对码限次）、
+  `src/service/store.ts`（`hasRefreshToken`）、`src/shared/vault.ts`（保留 `extensionTokens`）、
+  `src/shared/settings.ts`、`src/shared/types.ts`、`page/app.js`、`page/app.html`、`page/app.css`
+- 文档：`contracts/api.md`（扩展契约）、`README.md`（3 步安装）、`docs/REPORT.md`、
+  `docs/VERSION.md`；`package.json` 版本 → 3.6.0
+
+## v3.5（2026-11-30）
 
 在 v3.4 的适配器层之上，补上 Bearer 站点 24h 令牌的自动续期：站点自己的
 `refresh_token` 现在有入口存进 vault，令牌到期前由 `freshCredential()` 自动换新，

@@ -11,8 +11,9 @@ Provider 管理，以及把**有 API Key 的**健康站点同步到远端常驻�
 - 站点适配器：已实测 `new-api` 与 `xingchiapi`（Bearer JWT），其余类型只留注册空位
 - **没有模型探活**：只读 `/models`，不发送任何 chat/completion 请求
 - 签到可独立于 Magpie host 运行（CLI + 动态寻址 PowerShell 包装器）
+- 可选 MV3 伴侣扩展 `extension/`：一键把当前站点登录态交给本机 Service
 
-当前版本 **v3.5.0**；各版本做了什么见 [docs/VERSION.md](docs/VERSION.md)。
+当前版本 **v3.6.0**；各版本做了什么见 [docs/VERSION.md](docs/VERSION.md)。
 
 ---
 
@@ -47,7 +48,7 @@ $bun = Join-Path $bun 'magpie-bun.exe'
 ```
 
 测试只访问本机随机端口 Mock 上游与 Mock 远端，**不访问任何真实公益站**；
-DPAPI 使用真实 PowerShell 往返。当前结果：**182 pass / 0 fail**（18 个文件）。
+DPAPI 使用真实 PowerShell 往返。当前结果：**201 pass / 0 fail**（19 个文件）。
 
 ### 构建发布入口
 
@@ -119,6 +120,35 @@ magpie plugin rm magpie-welfare-hub
 8. **加入 Magpie**：需要该站点的 **API Key**。
 9. **远端同步**：需要 API Key + 最近成功的非空模型目录 + 非负余额快照；
    只有管理凭据的站点一律拒绝，避免管理令牌污染远端 Provider。
+
+## 伴侣扩展（可选，`extension/`）
+
+把「打开公益站 → 复制 cURL → 粘进插件」压成一次点击。扩展只负责把**当前
+标签页**的 Cookie 与 `localStorage`（`userId`、常见 JWT 字段）发给本机
+Service；建站、部署目标、签到模式仍由插件页决定，未知站点只生成待确认草稿。
+
+三步安装（Edge / Chrome 均可）：
+
+1. 打开 `edge://extensions`（Chrome 为 `chrome://extensions`），开启「开发人员
+   模式」，点「加载解压缩的扩展」，选择本仓库的 `extension/` 目录。
+   `manifest.json` 内置公开 `key`，加载后 ID 固定为
+   `edihnbmjiejijiaggocockknmgnkhmoo`，与 Service 的放行白名单一致。
+2. 回到插件页「设置 → 伴侣扩展」，点「生成配对码」得到 6 位数字（5 分钟内
+   有效），点扩展图标，确认 Service 地址为 `http://127.0.0.1:4391`，填入配对码
+   后点「配对」。
+3. 打开要采集的公益站并登录，点扩展图标 →「授权并采集登录态」→ 浏览器弹出该
+   站点授权时点允许。已知站点直接更新凭据；未知站点会生成草稿，回到插件页补充
+   部署目标并保存即可。
+
+安全边界：扩展只申请当前站点的 `optional_host_permissions`，授权按域名逐次
+进行；`host_permissions` 仅 `127.0.0.1`/`localhost`。外部站点 Cookie 不写入
+`chrome.storage`，配对令牌以 SHA-256 哈希存入 `vault.bin`，可在插件页随时吊销。
+`extension/*.pem`、`id.txt`、`key.b64.txt` 不入库，请勿提交。
+
+v3.6.0 变更文件：新增 `extension/`（manifest、background、popup、icons）、
+`src/service/extension.ts`、`tests/extension.test.ts`；修改
+`src/service/app.ts`、`src/service/store.ts`、`src/shared/{vault,settings,types}.ts`、
+`page/app.{js,html,css}`、`contracts/api.md`、`README.md`、`docs/*`。
 
 ## 签到模式对照
 

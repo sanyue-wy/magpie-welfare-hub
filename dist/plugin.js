@@ -1,6 +1,6 @@
 // @bun
 // src/service/app.ts
-import { createHash, randomBytes, timingSafeEqual } from "crypto";
+import { createHash as createHash2, randomBytes as randomBytes2, timingSafeEqual as timingSafeEqual2 } from "crypto";
 import { readFile as readFile7, access as access4 } from "fs/promises";
 import { join as join4, resolve, sep } from "path";
 
@@ -478,12 +478,19 @@ class Vault {
       if (Object.keys(cred).length)
         sites[id] = cred;
     }
+    const extensionTokens = Array.isArray(data.extensionTokens) ? data.extensionTokens.filter((t) => !!t && typeof t === "object" && typeof t.hash === "string" && /^[0-9a-f]{64}$/.test(t.hash) && typeof t.origin === "string" && typeof t.createdAt === "string").map((t) => ({
+      hash: t.hash,
+      origin: t.origin,
+      createdAt: t.createdAt,
+      ...typeof t.lastUsedAt === "string" ? { lastUsedAt: t.lastUsedAt } : {}
+    })) : undefined;
     return {
       version: 2,
       sites,
       remoteToken: typeof data.remoteToken === "string" ? data.remoteToken : undefined,
       uiToken: typeof data.uiToken === "string" ? data.uiToken : undefined,
-      migratedAt: data.migratedAt
+      migratedAt: data.migratedAt,
+      ...extensionTokens && extensionTokens.length ? { extensionTokens } : {}
     };
   }
   async runPowerShell(script, stdin) {
@@ -677,6 +684,9 @@ var DEFAULT_SETTINGS = {
     baseUrl: "",
     connect: true,
     timeoutMs: 15000
+  },
+  extension: {
+    allowedOrigin: ""
   }
 };
 async function readSettings(path) {
@@ -696,6 +706,7 @@ function mergeSettings(base, patch) {
   const p = isPlainObject(patch) ? patch : {};
   const remote = isPlainObject(p.remote) ? p.remote : {};
   const browser = isPlainObject(p.browser) ? p.browser : {};
+  const extension = isPlainObject(p.extension) ? p.extension : {};
   const kind = String(browser.kind ?? base.browser.kind);
   return {
     checkinTimeoutMs: clampNumber(p.checkinTimeoutMs ?? base.checkinTimeoutMs, base.checkinTimeoutMs, 1000, 60000),
@@ -703,6 +714,9 @@ function mergeSettings(base, patch) {
     browser: {
       kind: kind === "edge" || kind === "chrome" ? kind : "auto",
       executablePath: typeof browser.executablePath === "string" ? browser.executablePath.trim() : base.browser.executablePath
+    },
+    extension: {
+      allowedOrigin: extensionOrigin(String(extension.allowedOrigin ?? base.extension.allowedOrigin))
     },
     remote: {
       sshHost: stringOr(remote.sshHost, base.remote.sshHost),
@@ -716,6 +730,13 @@ function mergeSettings(base, patch) {
 }
 function stringOr(v, fallback) {
   return typeof v === "string" && v.trim() ? v.trim() : fallback;
+}
+function extensionOrigin(raw) {
+  const value = raw.trim();
+  if (!value)
+    return "";
+  const match = /^chrome-extension:\/\/([a-p]{32})\/?$/.exec(value);
+  return match ? `chrome-extension://${match[1]}` : "";
 }
 
 // src/shared/time.ts
@@ -1229,6 +1250,7 @@ class SiteStore {
     const hasMgmt = !!(credentials.mgmt?.accessToken || credentials.mgmt?.bearerToken || credentials.mgmt?.cookie);
     const hasApiKey = !!credentials.apiKey;
     const token = tokenExpiryView(site, credentials.mgmt, this.deps.now());
+    const bearerAuth = adapterFor(site.siteType).bearerAuth;
     return {
       ...site,
       hasKey: hasMgmt || hasApiKey,
@@ -1244,8 +1266,9 @@ class SiteStore {
         dryRunOkToday: record?.status === "dry" || record?.dryOk === true
       },
       remoteEligible: false,
-      bearerAuth: adapterFor(site.siteType).bearerAuth,
-      ...token ? { token } : {}
+      bearerAuth,
+      ...token ? { token } : {},
+      ...bearerAuth && credentials.mgmt?.refreshToken ? { hasRefreshToken: true } : {}
     };
   }
   async views() {
@@ -3959,6 +3982,156 @@ function safeHost(origin) {
   }
 }
 
+// src/service/extension.ts
+import { createHash, randomBytes, randomInt, timingSafeEqual } from "crypto";
+var PAIR_CODE_TTL_MS = 5 * 60000;
+var MAX_EXTENSION_TOKENS = 8;
+function hashToken(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+function sameHash(a, b) {
+  const left = Buffer.from(a, "hex");
+  const right = Buffer.from(b, "hex");
+  if (left.length !== right.length || left.length === 0)
+    return false;
+  return timingSafeEqual(left, right);
+}
+function newPairingCode(now) {
+  return { code: String(randomInt(0, 1e6)).padStart(6, "0"), expiresAt: now + PAIR_CODE_TTL_MS };
+}
+async function issueExtensionToken(vault, origin, nowIso) {
+  const token = randomBytes(32).toString("base64url");
+  const record = { hash: hashToken(token), origin, createdAt: nowIso };
+  await vault.update((data) => {
+    const list = [...data.extensionTokens ?? []];
+    const kept = list.filter((entry) => entry.origin !== origin);
+    kept.push(record);
+    data.extensionTokens = kept.slice(-MAX_EXTENSION_TOKENS);
+    return data;
+  });
+  return token;
+}
+async function verifyExtensionToken(vault, supplied, origin) {
+  if (!supplied)
+    return { ok: false, reason: "missing" };
+  const wanted = hashToken(supplied);
+  const found = await vault.with((data) => {
+    for (const entry of data.extensionTokens ?? []) {
+      if (sameHash(entry.hash, wanted))
+        return { entry, matched: true };
+    }
+    return { entry: null, matched: false };
+  });
+  if (!found.matched || !found.entry)
+    return { ok: false, reason: "unknown" };
+  if (origin && found.entry.origin !== origin)
+    return { ok: false, reason: "origin" };
+  return { ok: true };
+}
+async function touchExtensionToken(vault, supplied, nowIso) {
+  const wanted = hashToken(supplied);
+  await vault.update((data) => {
+    for (const entry of data.extensionTokens ?? []) {
+      if (sameHash(entry.hash, wanted))
+        entry.lastUsedAt = nowIso;
+    }
+    return data;
+  });
+}
+async function revokeExtensionTokens(vault) {
+  let removed = 0;
+  await vault.update((data) => {
+    removed = data.extensionTokens?.length ?? 0;
+    delete data.extensionTokens;
+    return data;
+  });
+  return removed;
+}
+async function extensionTokenCount(vault) {
+  return vault.with((data) => data.extensionTokens?.length ?? 0);
+}
+var MAX_COOKIES = 100;
+var MAX_COOKIE_LEN = 4096;
+var MAX_VALUE_LEN = 8192;
+function asString(value, limit = MAX_VALUE_LEN) {
+  return typeof value === "string" && value.length <= limit ? value : "";
+}
+function cookieDomainMatches(host, domain) {
+  if (!domain)
+    return true;
+  const d = domain.replace(/^\./, "").toLowerCase();
+  return host === d || host.endsWith(`.${d}`);
+}
+function normalizeCapture(raw) {
+  const body = raw && typeof raw === "object" ? raw : {};
+  const origin = asString(body.origin, 2048);
+  const cookies = [];
+  if (Array.isArray(body.cookies)) {
+    for (const item of body.cookies.slice(0, MAX_COOKIES)) {
+      if (!item || typeof item !== "object")
+        continue;
+      const entry = item;
+      const name = asString(entry.name, 256);
+      const value = asString(entry.value, MAX_COOKIE_LEN);
+      if (!name || !value)
+        continue;
+      cookies.push({
+        name,
+        value,
+        ...asString(entry.domain, 256) ? { domain: asString(entry.domain, 256) } : {},
+        ...asString(entry.path, 256) ? { path: asString(entry.path, 256) } : {}
+      });
+    }
+  }
+  const localStorage = {};
+  if (body.localStorage && typeof body.localStorage === "object") {
+    for (const [key, value] of Object.entries(body.localStorage)) {
+      if (typeof value !== "string" || !key || value.length > MAX_VALUE_LEN)
+        continue;
+      localStorage[key] = value;
+    }
+  }
+  return { origin, cookies, localStorage };
+}
+function cookieHeaderFor(site, cookies) {
+  let host = "";
+  try {
+    host = new URL(site.origin).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+  const pairs = [];
+  const seen = new Set;
+  for (const cookie of cookies) {
+    if (!cookieDomainMatches(host, cookie.domain ?? ""))
+      continue;
+    if (seen.has(cookie.name))
+      continue;
+    seen.add(cookie.name);
+    pairs.push(`${cookie.name}=${cookie.value}`);
+  }
+  return pairs.join("; ");
+}
+function localStorageCredential(localStorage) {
+  const out = {};
+  const authToken = localStorage.auth_token?.trim();
+  if (authToken && authToken.split(".").length === 3)
+    out.bearerToken = authToken;
+  const refresh = (localStorage.refresh_token ?? localStorage.refreshToken ?? "").trim();
+  if (refresh)
+    out.refreshToken = refresh;
+  const userId = (localStorage.userId ?? localStorage.user_id ?? localStorage.new_api_user ?? "").trim();
+  if (userId)
+    out.userId = userId;
+  return out;
+}
+function assertExtensionOrigin(origin) {
+  const match = /^chrome-extension:\/\/([a-p]{32})$/.exec(origin.trim());
+  if (!match)
+    throw new ApiError(400, "extension_origin_invalid", "\u6269\u5C55 Origin \u5FC5\u987B\u662F chrome-extension://<id>");
+  return `chrome-extension://${match[1]}`;
+}
+
 // src/service/browser_login.ts
 import { access as access3, copyFile as copyFile2, mkdir as mkdir4, mkdtemp, readFile as readFile6, rename as rename3, rm, stat as stat2 } from "fs/promises";
 import { tmpdir } from "os";
@@ -4153,7 +4326,7 @@ async function captureFromProfile(profileDir, site, opts = {}) {
   return buildCapture(site, cookies, warnings);
 }
 function buildCapture(site, cookies, warnings) {
-  const cookie = cookieHeaderFor(site.origin, cookies);
+  const cookie = cookieHeaderFor2(site.origin, cookies);
   if (!cookie && !warnings.some((w) => w.includes("Cookie"))) {
     warnings.push("\u672A\u6355\u83B7\u5230\u7AD9\u70B9 Cookie\uFF1B\u8BF7\u786E\u8BA4\u5DF2\u5728\u767B\u5F55\u7A97\u53E3\u5B8C\u6210\u767B\u5F55");
   }
@@ -4370,7 +4543,7 @@ async function openExternal(url) {
     throw new ApiError(500, "open_external_failed", "\u65E0\u6CD5\u542F\u52A8\u7CFB\u7EDF\u6D4F\u89C8\u5668");
   child.unref?.();
 }
-function cookieHeaderFor(origin, cookies) {
+function cookieHeaderFor2(origin, cookies) {
   const host = hostOf(origin);
   if (!host)
     return "";
@@ -4421,6 +4594,12 @@ async function closeChild(child) {
 // src/service/app.ts
 var PAGE_NONCE_TTL_MS = 60000;
 var SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+var EXTENSION_TOKEN_PATHS = new Set([
+  "/api/extension/pair",
+  "/api/extension/sites",
+  "/api/extension/capture"
+]);
+var MAX_PAIR_TRIES = 8;
 async function createApp(opts = {}) {
   const dataDir = opts.dataDir ?? resolveDataDir();
   const paths = pathsFor(dataDir);
@@ -4472,6 +4651,7 @@ async function createApp(opts = {}) {
   const hostname = opts.hostname ?? "127.0.0.1";
   const pageNonces = new Map;
   const sessionTokens = new Map;
+  let pairing = null;
   function prune(map, at, limit) {
     for (const [key, expiresAt] of map)
       if (expiresAt <= at)
@@ -4486,14 +4666,14 @@ async function createApp(opts = {}) {
   function issueNonce() {
     const at = now();
     prune(pageNonces, at, 256);
-    const nonce = randomBytes(32).toString("base64url");
+    const nonce = randomBytes2(32).toString("base64url");
     pageNonces.set(nonce, at + PAGE_NONCE_TTL_MS);
     return nonce;
   }
   function issueSession() {
     const at = now();
     prune(sessionTokens, at, 128);
-    const session = randomBytes(32).toString("base64url");
+    const session = randomBytes2(32).toString("base64url");
     const expiresAt = at + SESSION_TTL_MS;
     sessionTokens.set(session, expiresAt);
     return { token: session, expiresAt };
@@ -4646,6 +4826,129 @@ async function createApp(opts = {}) {
     ctx.settings = await saveSettings(paths.settings, { browser: { kind } });
     logger.info("browser.lock", `\u5DF2\u9501\u5B9A\u9996\u9009\u6D4F\u89C8\u5668\uFF1A${kind}`);
   }
+  async function handleExtension(request, path, headers) {
+    const origin = request.headers.get("origin") ?? "";
+    const method = request.method.toUpperCase();
+    const pinned = ctx.settings.extension?.allowedOrigin ?? "";
+    if (path === "/api/extension/pair" && method === "POST") {
+      if (!pairing || pairing.expiresAt <= now()) {
+        return jsonError(401, "pair_code_expired", "\u914D\u5BF9\u7801\u4E0D\u5B58\u5728\u6216\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u5728\u63D2\u4EF6\u9875\u91CD\u65B0\u751F\u6210", undefined, headers);
+      }
+      let extensionOrigin;
+      try {
+        extensionOrigin = assertExtensionOrigin(origin);
+      } catch {
+        return jsonError(400, "extension_origin_invalid", "\u914D\u5BF9\u8BF7\u6C42\u5FC5\u987B\u6765\u81EA chrome-extension:// \u6269\u5C55", undefined, headers);
+      }
+      if (pinned && pinned !== extensionOrigin) {
+        return jsonError(403, "extension_origin_mismatch", "\u8BE5\u6269\u5C55 Origin \u4E0E\u5DF2\u56FA\u5B9A\u7684 Origin \u4E0D\u4E00\u81F4\uFF0C\u8BF7\u5728\u63D2\u4EF6\u9875\u5148\u89E3\u9664\u56FA\u5B9A", undefined, headers);
+      }
+      const body = await readBody(request);
+      const code = String(body.code ?? "").trim();
+      if (!code || code !== pairing.code) {
+        pairing.tries += 1;
+        if (pairing.tries >= MAX_PAIR_TRIES)
+          pairing = null;
+        return jsonError(401, "pair_code_invalid", "\u914D\u5BF9\u7801\u4E0D\u6B63\u786E", undefined, headers);
+      }
+      pairing = null;
+      if (!pinned) {
+        ctx.settings = await saveSettings(paths.settings, { extension: { allowedOrigin: extensionOrigin } });
+      }
+      const token = await issueExtensionToken(vault, extensionOrigin, new Date(now()).toISOString());
+      logger.info("extension.pair", `\u6269\u5C55\u5DF2\u914D\u5BF9\uFF1A${extensionOrigin}`);
+      return jsonResponse({ token, origin: extensionOrigin }, headers);
+    }
+    if (!pinned) {
+      return jsonError(403, "extension_not_paired", "\u5C1A\u672A\u914D\u5BF9\u6269\u5C55\uFF0C\u8BF7\u5148\u5728\u63D2\u4EF6\u9875\u751F\u6210\u914D\u5BF9\u7801", undefined, headers);
+    }
+    const supplied = request.headers.get("x-extension-token") ?? "";
+    const auth = await verifyExtensionToken(vault, supplied, origin);
+    if (!auth.ok) {
+      return jsonError(401, "extension_unauthorized", "\u6269\u5C55\u4EE4\u724C\u65E0\u6548\u6216\u5DF2\u540A\u9500", { reason: auth.reason }, headers);
+    }
+    if (path === "/api/extension/sites" && method === "GET") {
+      const sites = await store.list();
+      return jsonResponse({ sites: sites.map((s) => ({ id: s.id, name: s.name, origin: s.origin })) }, headers);
+    }
+    if (path === "/api/extension/capture" && method === "POST") {
+      const body = await readBody(request);
+      const capture = normalizeCapture(body);
+      if (!capture.origin) {
+        return jsonError(400, "capture_origin_required", "\u6269\u5C55\u5FC5\u987B\u63D0\u4F9B\u9875\u9762 Origin", undefined, headers);
+      }
+      let captureOrigin;
+      try {
+        const parsed = new URL(capture.origin);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+          throw new Error("bad");
+        captureOrigin = parsed.origin;
+      } catch {
+        return jsonError(400, "capture_origin_invalid", "\u9875\u9762 Origin \u65E0\u6548", undefined, headers);
+      }
+      const sites = await store.list();
+      const existing = sites.find((s) => s.origin === captureOrigin);
+      const cookie = cookieHeaderFor({ origin: captureOrigin }, capture.cookies);
+      const storage = localStorageCredential(capture.localStorage);
+      if (!existing) {
+        const slug = slugFromOrigin(captureOrigin);
+        const draftId = sites.some((s) => s.id === slug) ? `${slug}-${randomBytes2(2).toString("hex")}` : slug;
+        const draft = await store.create({
+          id: draftId,
+          name: new URL(captureOrigin).hostname,
+          origin: captureOrigin,
+          siteType: storage.bearerToken ? "xingchiapi" : "new-api",
+          deployTarget: "local_only",
+          checkinMode: "manual_link",
+          confirmMultiIp: false,
+          ...cookie || storage.bearerToken || storage.refreshToken || storage.userId ? {
+            mgmt: {
+              ...cookie ? { cookie } : {},
+              ...storage.bearerToken ? { bearerToken: storage.bearerToken } : {},
+              ...storage.refreshToken ? { refreshToken: storage.refreshToken } : {},
+              ...storage.userId ? { userId: storage.userId } : {}
+            }
+          } : {}
+        });
+        await touchExtensionToken(vault, supplied, new Date(now()).toISOString());
+        logger.info("extension.capture", `\u6269\u5C55\u91C7\u96C6\u5230\u672A\u767B\u8BB0\u7AD9\u70B9 ${draftId}\uFF0C\u5DF2\u751F\u6210\u5F85\u786E\u8BA4\u8349\u7A3F`, draftId);
+        return jsonResponse({
+          created: true,
+          draft: { id: draft.id, name: draft.name, origin: draft.origin, siteType: draft.siteType },
+          captured: {
+            cookies: capture.cookies.length,
+            hasBearer: !!storage.bearerToken,
+            hasRefreshToken: !!storage.refreshToken,
+            hasUserId: !!storage.userId
+          }
+        }, headers, 201);
+      }
+      const bearerSite = isBearerSite(existing.siteType);
+      const patch = {};
+      if (cookie || storage.userId || bearerSite && (storage.bearerToken || storage.refreshToken)) {
+        patch.mgmt = {
+          ...cookie ? { cookie } : {},
+          ...bearerSite && storage.bearerToken ? { bearerToken: storage.bearerToken } : {},
+          ...bearerSite && storage.refreshToken ? { refreshToken: storage.refreshToken } : {},
+          ...storage.userId ? { userId: storage.userId } : {}
+        };
+      }
+      const view = Object.keys(patch).length ? await store.update(existing.id, patch) : await store.view(existing);
+      await touchExtensionToken(vault, supplied, new Date(now()).toISOString());
+      logger.info("extension.capture", `\u6269\u5C55\u5DF2\u66F4\u65B0\u7AD9\u70B9 ${existing.id} \u7684\u51ED\u636E`, existing.id);
+      return jsonResponse({
+        created: false,
+        site: await decorate(view),
+        captured: {
+          cookies: capture.cookies.length,
+          hasBearer: !!storage.bearerToken,
+          hasRefreshToken: !!storage.refreshToken,
+          hasUserId: !!storage.userId
+        }
+      }, headers);
+    }
+    return jsonError(404, "not_found", "Not found", undefined, headers);
+  }
   async function route(request) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -4653,7 +4956,8 @@ async function createApp(opts = {}) {
     if (!hostAllowed(request.headers.get("host"))) {
       return jsonError(403, "host_not_allowed", "Host \u5FC5\u987B\u662F 127.0.0.1 / localhost / ::1", undefined, headers);
     }
-    if (!originAllowed(request.headers.get("origin"), request)) {
+    const extensionHandshake = isExtensionOrigin(request.headers.get("origin")) && path.startsWith("/api/extension/");
+    if (!extensionHandshake && !originAllowed(request.headers.get("origin"), request, ctx.settings.extension?.allowedOrigin ?? "")) {
       return jsonError(403, "origin_not_allowed", "\u53EA\u63A5\u53D7\u540C\u6E90\u3001Origin: null \u6216\u4E0D\u5E26 Origin \u7684\u8BF7\u6C42", undefined, headers);
     }
     if (request.method === "GET" && (path === "/" || path === "/index.html")) {
@@ -4690,7 +4994,7 @@ async function createApp(opts = {}) {
       return new Response(null, { status: 204, headers });
     }
     if (path === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.5.0", protocol: 1 }, headers);
+      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.6.0", protocol: 1 }, headers);
     }
     if (path === "/api/session" && request.method === "POST") {
       const body = await readBody(request);
@@ -4704,6 +5008,9 @@ async function createApp(opts = {}) {
       pageNonces.delete(nonce);
       const session = issueSession();
       return jsonResponse({ token: session.token, expiresAt: new Date(session.expiresAt).toISOString() }, headers);
+    }
+    if (EXTENSION_TOKEN_PATHS.has(path)) {
+      return await handleExtension(request, path, headers);
     }
     if (!isAuthorized(request)) {
       return jsonError(401, "unauthorized", "\u7F3A\u5C11\u6216\u9519\u8BEF\u7684 X-Plugin-Token", undefined, headers);
@@ -4755,6 +5062,38 @@ async function createApp(opts = {}) {
     if (path === "/api/browser/status" && method === "GET") {
       await refreshCtxSettings();
       return jsonResponse({ browser: await browserStatus(paths, ctx.settings) }, headers);
+    }
+    if (path === "/api/extension/pair-code" && method === "POST") {
+      const issued = newPairingCode(now());
+      pairing = { ...issued, tries: 0 };
+      const pinned = ctx.settings.extension?.allowedOrigin ?? "";
+      logger.info("extension.pair", "\u5DF2\u751F\u6210\u4E00\u6B21\u6027\u914D\u5BF9\u7801\uFF085 \u5206\u949F\u6709\u6548\uFF09");
+      return jsonResponse({
+        code: issued.code,
+        expiresAt: new Date(issued.expiresAt).toISOString(),
+        pinnedOrigin: pinned || null,
+        tokenCount: await extensionTokenCount(vault)
+      }, headers);
+    }
+    if (path === "/api/extension/status" && method === "GET") {
+      return jsonResponse({
+        pinnedOrigin: ctx.settings.extension?.allowedOrigin || null,
+        tokenCount: await extensionTokenCount(vault),
+        pairingActive: !!pairing && pairing.expiresAt > now()
+      }, headers);
+    }
+    if (path === "/api/extension/revoke" && method === "POST") {
+      const removed = await revokeExtensionTokens(vault);
+      pairing = null;
+      logger.info("extension.revoke", `\u5DF2\u540A\u9500 ${removed} \u4E2A\u6269\u5C55\u4EE4\u724C`);
+      return jsonResponse({ ok: true, removed }, headers);
+    }
+    if (path === "/api/extension/pin" && method === "POST") {
+      const body = await readBody(request);
+      const origin = assertExtensionOrigin(String(body.origin ?? ""));
+      ctx.settings = await saveSettings(paths.settings, { extension: { allowedOrigin: origin } });
+      logger.info("extension.pin", `\u5DF2\u56FA\u5B9A\u6269\u5C55 Origin\uFF1A${origin}`);
+      return jsonResponse({ ok: true, pinnedOrigin: origin }, headers);
     }
     if (path === "/api/browser/close" && method === "POST") {
       await closeLoginBrowser(paths);
@@ -5096,7 +5435,7 @@ async function createApp(opts = {}) {
         node: process.versions.node ?? null,
         detectedBun: await detectBun(),
         magpieVersion: "0.1.5085",
-        plugin: { name: "magpie-welfare-hub", version: "3.5.0" }
+        plugin: { name: "magpie-welfare-hub", version: "3.6.0" }
       }, headers);
     }
     return jsonError(404, "not_found", `\u672A\u77E5\u63A5\u53E3 ${method} ${path}`, undefined, headers);
@@ -5122,7 +5461,7 @@ async function ensureUiToken(vault, logger) {
   let token = "";
   await vault.with(async (data) => {
     if (!data.uiToken || data.uiToken.length < 24) {
-      data.uiToken = randomBytes(32).toString("base64url");
+      data.uiToken = randomBytes2(32).toString("base64url");
       await vault.write(data);
       logger.info("service.token", "\u5DF2\u751F\u6210\u65B0\u7684 Service \u4EE4\u724C");
     }
@@ -5143,7 +5482,7 @@ function corsHeaders(origin) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Plugin-Token",
+    "Access-Control-Allow-Headers": "Content-Type, X-Plugin-Token, X-Extension-Token",
     "Access-Control-Max-Age": "600",
     Vary: "Origin"
   };
@@ -5157,17 +5496,39 @@ function jsonResponse(data, headers, status = 200) {
 function jsonError(status, code, message, detail, headers = baseHeaders()) {
   return jsonResponse({ error: { code, message, ...detail !== undefined ? { detail } : {} } }, headers, status);
 }
+function slugFromOrigin(origin) {
+  let host = "";
+  try {
+    host = new URL(origin).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    host = "";
+  }
+  let s = host.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
+  if (!s)
+    s = "site";
+  if (s.length < 2)
+    s = (s + "site").slice(0, 32);
+  if (!/^[a-z0-9]/.test(s))
+    s = ("s" + s).slice(0, 32);
+  return s;
+}
 function hostAllowed(hostHeader) {
   if (!hostHeader)
     return false;
   const host = hostHeader.replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase();
   return host === "127.0.0.1" || host === "localhost" || host === "::1";
 }
-function originAllowed(origin, request) {
+function isExtensionOrigin(origin) {
+  return !!origin && /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+}
+function originAllowed(origin, request, extensionOrigin = "") {
   if (!origin || origin === "null")
     return true;
   try {
     const o = new URL(origin);
+    if (o.protocol === "chrome-extension:" || o.protocol === "moz-extension:") {
+      return !!extensionOrigin && origin === extensionOrigin;
+    }
     if (o.protocol !== "http:" && o.protocol !== "https:")
       return false;
     const reqUrl = new URL(request.url);
@@ -5184,10 +5545,10 @@ function tokensEqual(supplied, expected) {
   const a = Buffer.from(supplied);
   const b = Buffer.from(expected);
   if (a.length !== b.length) {
-    timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest());
+    timingSafeEqual2(createHash2("sha256").update(a).digest(), createHash2("sha256").update(b).digest());
     return false;
   }
-  return timingSafeEqual(a, b);
+  return timingSafeEqual2(a, b);
 }
 function cspFor(port, url) {
   const allowed = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);

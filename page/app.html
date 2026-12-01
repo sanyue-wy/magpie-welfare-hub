@@ -133,6 +133,23 @@
         </div>
         <p id="env-line" class="hint muted"></p>
       </form>
+
+      <!-- Companion extension pairing lives outside the settings form so its
+           buttons never submit the form. -->
+      <div class="settings-group">
+        <h3>浏览器伴侣扩展</h3>
+        <p class="hint muted">
+          安装本仓库 <code>extension/</code> 目录（Edge/Chrome「加载已解压的扩展程序」）。
+          在这里生成一次性配对码，扩展填入后即可一键采集当前公益站的 Cookie 与
+          localStorage，免去复制 cURL。扩展只能访问本机 Service，凭据仍由 DPAPI 保管。
+        </p>
+        <p id="ext-status" class="hint muted"></p>
+        <div class="row">
+          <button id="ext-pair-btn" class="btn primary" type="button">生成配对码</button>
+          <button id="ext-revoke-btn" class="btn ghost" type="button">吊销扩展令牌</button>
+        </div>
+        <p id="ext-pair-code" class="ext-code" hidden></p>
+      </div>
     </section>
 
     <section id="panel-logs" class="panel" role="tabpanel" aria-labelledby="tabbtn-logs" hidden>

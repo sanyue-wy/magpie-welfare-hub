@@ -1,6 +1,7 @@
 import { access, copyFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type {
+  ExtensionToken,
   MgmtCredential,
   SiteCredential,
   VaultData,
@@ -222,12 +223,32 @@ export class Vault {
       if (typeof raw.updatedAt === "string") cred.updatedAt = raw.updatedAt;
       if (Object.keys(cred).length) sites[id] = cred;
     }
+    // Extension tokens are SHA-256 hashes, not secrets, but they must survive
+    // every read: dropping them here would silently un-pair the extension on
+    // the next vault access.
+    const extensionTokens = Array.isArray(data.extensionTokens)
+      ? data.extensionTokens.filter(
+          (t): t is ExtensionToken =>
+            !!t &&
+            typeof t === "object" &&
+            typeof t.hash === "string" &&
+            /^[0-9a-f]{64}$/.test(t.hash) &&
+            typeof t.origin === "string" &&
+            typeof t.createdAt === "string",
+        ).map((t) => ({
+          hash: t.hash,
+          origin: t.origin,
+          createdAt: t.createdAt,
+          ...(typeof t.lastUsedAt === "string" ? { lastUsedAt: t.lastUsedAt } : {}),
+        }))
+      : undefined;
     return {
       version: 2,
       sites,
       remoteToken: typeof data.remoteToken === "string" ? data.remoteToken : undefined,
       uiToken: typeof data.uiToken === "string" ? data.uiToken : undefined,
       migratedAt: data.migratedAt,
+      ...(extensionTokens && extensionTokens.length ? { extensionTokens } : {}),
     };
   }
 

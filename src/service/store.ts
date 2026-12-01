@@ -270,6 +270,7 @@ export class SiteStore {
     );
     const hasApiKey = !!credentials.apiKey;
     const token = tokenExpiryView(site, credentials.mgmt, this.deps.now());
+    const bearerAuth = adapterFor(site.siteType).bearerAuth;
     return {
       ...site,
       hasKey: hasMgmt || hasApiKey,
@@ -285,8 +286,11 @@ export class SiteStore {
         dryRunOkToday: record?.status === "dry" || record?.dryOk === true,
       },
       remoteEligible: false,
-      bearerAuth: adapterFor(site.siteType).bearerAuth,
+      bearerAuth,
       ...(token ? { token } : {}),
+      // Drives the card hint: a stored refresh token means the 24h access token
+      // is renewed before use, so the page should not nag about expiry.
+      ...(bearerAuth && credentials.mgmt?.refreshToken ? { hasRefreshToken: true } : {}),
     };
   }
 

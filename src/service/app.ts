@@ -45,6 +45,18 @@ import { discoverSite } from "./discover.ts";
 import { isBearerSite } from "./adapters/index.ts";
 import { readJwtExpiry } from "../shared/jwt.ts";
 import {
+  assertExtensionOrigin,
+  cookieHeaderFor,
+  extensionTokenCount,
+  issueExtensionToken,
+  localStorageCredential,
+  newPairingCode,
+  normalizeCapture,
+  revokeExtensionTokens,
+  touchExtensionToken,
+  verifyExtensionToken,
+} from "./extension.ts";
+import {
   browserStatus,
   captureCredentials,
   closeLoginBrowser,
@@ -55,6 +67,19 @@ import {
 
 const PAGE_NONCE_TTL_MS = 60_000;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The `/api/extension/*` routes that authenticate with the extension token.
+ * The rest of that prefix (pair-code/status/revoke/pin) belongs to the page and
+ * must keep the normal page-token auth.
+ */
+const EXTENSION_TOKEN_PATHS = new Set([
+  "/api/extension/pair",
+  "/api/extension/sites",
+  "/api/extension/capture",
+]);
+/** Wrong pairing-code guesses before the in-memory code is discarded. */
+const MAX_PAIR_TRIES = 8;
 
 export interface AppOptions {
   dataDir?: string;
@@ -150,6 +175,9 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
   // it for a short-lived session token via POST /api/session.
   const pageNonces = new Map<string, number>();
   const sessionTokens = new Map<string, number>();
+  // Pairing code lives only in memory; a restart invalidates an unfinished pair.
+  // `tries` caps wrong guesses so a local process cannot brute-force 6 digits.
+  let pairing: { code: string; expiresAt: number; tries: number } | null = null;
 
   function prune(map: Map<string, number>, at: number, limit: number): void {
     for (const [key, expiresAt] of map) if (expiresAt <= at) map.delete(key);
@@ -351,6 +379,170 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     logger.info("browser.lock", `已锁定首选浏览器：${kind}`);
   }
 
+  // ---- companion extension (X-Extension-Token) ----------------------------
+
+  /**
+   * Routes the MV3 extension calls. Authentication is the long-lived token,
+   * never the page session; every request must also come from the pinned
+   * chrome-extension:// origin. A capture only ever creates a *draft* site:
+   * the user still picks deployTarget in the Magpie page, so the "manual
+   * deployTarget" red line is preserved.
+   */
+  async function handleExtension(
+    request: Request,
+    path: string,
+    headers: Record<string, string>,
+  ): Promise<Response> {
+    const origin = request.headers.get("origin") ?? "";
+    const method = request.method.toUpperCase();
+    const pinned = ctx.settings.extension?.allowedOrigin ?? "";
+
+    if (path === "/api/extension/pair" && method === "POST") {
+      if (!pairing || pairing.expiresAt <= now()) {
+        return jsonError(401, "pair_code_expired", "配对码不存在或已过期，请在插件页重新生成", undefined, headers);
+      }
+      let extensionOrigin: string;
+      try {
+        extensionOrigin = assertExtensionOrigin(origin);
+      } catch {
+        return jsonError(400, "extension_origin_invalid", "配对请求必须来自 chrome-extension:// 扩展", undefined, headers);
+      }
+      if (pinned && pinned !== extensionOrigin) {
+        // Do not consume the code here: a rejected origin must not be able to
+        // burn the user's pairing code.
+        return jsonError(403, "extension_origin_mismatch", "该扩展 Origin 与已固定的 Origin 不一致，请在插件页先解除固定", undefined, headers);
+      }
+      const body = await readBody(request);
+      const code = String(body.code ?? "").trim();
+      if (!code || code !== pairing.code) {
+        pairing.tries += 1;
+        if (pairing.tries >= MAX_PAIR_TRIES) pairing = null;
+        return jsonError(401, "pair_code_invalid", "配对码不正确", undefined, headers);
+      }
+      pairing = null;
+      if (!pinned) {
+        ctx.settings = await saveSettings(paths.settings, { extension: { allowedOrigin: extensionOrigin } });
+      }
+      const token = await issueExtensionToken(vault, extensionOrigin, new Date(now()).toISOString());
+      logger.info("extension.pair", `扩展已配对：${extensionOrigin}`);
+      return jsonResponse({ token, origin: extensionOrigin }, headers);
+    }
+
+    // Everything below needs a valid token from the pinned origin.
+    if (!pinned) {
+      return jsonError(403, "extension_not_paired", "尚未配对扩展，请先在插件页生成配对码", undefined, headers);
+    }
+    const supplied = request.headers.get("x-extension-token") ?? "";
+    const auth = await verifyExtensionToken(vault, supplied, origin);
+    if (!auth.ok) {
+      return jsonError(401, "extension_unauthorized", "扩展令牌无效或已吊销", { reason: auth.reason }, headers);
+    }
+
+    if (path === "/api/extension/sites" && method === "GET") {
+      const sites = await store.list();
+      return jsonResponse(
+        { sites: sites.map((s) => ({ id: s.id, name: s.name, origin: s.origin })) },
+        headers,
+      );
+    }
+
+    if (path === "/api/extension/capture" && method === "POST") {
+      const body = await readBody(request);
+      const capture = normalizeCapture(body);
+      if (!capture.origin) {
+        return jsonError(400, "capture_origin_required", "扩展必须提供页面 Origin", undefined, headers);
+      }
+      let captureOrigin: string;
+      try {
+        const parsed = new URL(capture.origin);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("bad");
+        captureOrigin = parsed.origin;
+      } catch {
+        return jsonError(400, "capture_origin_invalid", "页面 Origin 无效", undefined, headers);
+      }
+
+      const sites = await store.list();
+      const existing = sites.find((s) => s.origin === captureOrigin);
+      const cookie = cookieHeaderFor({ origin: captureOrigin } as Site, capture.cookies);
+      const storage = localStorageCredential(capture.localStorage);
+
+      if (!existing) {
+        // Unknown site: only a pending draft. deployTarget is deliberately not
+        // chosen here — the page still enforces the manual selection rule.
+        const slug = slugFromOrigin(captureOrigin);
+        const draftId = sites.some((s) => s.id === slug) ? `${slug}-${randomBytes(2).toString("hex")}` : slug;
+        const draft = await store.create({
+          id: draftId,
+          name: new URL(captureOrigin).hostname,
+          origin: captureOrigin,
+          siteType: storage.bearerToken ? "xingchiapi" : "new-api",
+          deployTarget: "local_only",
+          checkinMode: "manual_link",
+          confirmMultiIp: false,
+          ...(cookie || storage.bearerToken || storage.refreshToken || storage.userId
+            ? {
+                mgmt: {
+                  ...(cookie ? { cookie } : {}),
+                  ...(storage.bearerToken ? { bearerToken: storage.bearerToken } : {}),
+                  ...(storage.refreshToken ? { refreshToken: storage.refreshToken } : {}),
+                  ...(storage.userId ? { userId: storage.userId } : {}),
+                },
+              }
+            : {}),
+        });
+        await touchExtensionToken(vault, supplied, new Date(now()).toISOString());
+        logger.info("extension.capture", `扩展采集到未登记站点 ${draftId}，已生成待确认草稿`, draftId);
+        return jsonResponse(
+          {
+            created: true,
+            draft: { id: draft.id, name: draft.name, origin: draft.origin, siteType: draft.siteType },
+            captured: {
+              cookies: capture.cookies.length,
+              hasBearer: !!storage.bearerToken,
+              hasRefreshToken: !!storage.refreshToken,
+              hasUserId: !!storage.userId,
+            },
+          },
+          headers,
+          201,
+        );
+      }
+
+      // Known site: merge the credential, never invent fields the site type
+      // cannot use (a cookie-only New-API site gets no bearerToken).
+      const bearerSite = isBearerSite(existing.siteType);
+      const patch: Record<string, unknown> = {};
+      if (cookie || storage.userId || (bearerSite && (storage.bearerToken || storage.refreshToken))) {
+        patch.mgmt = {
+          ...(cookie ? { cookie } : {}),
+          ...(bearerSite && storage.bearerToken ? { bearerToken: storage.bearerToken } : {}),
+          ...(bearerSite && storage.refreshToken ? { refreshToken: storage.refreshToken } : {}),
+          ...(storage.userId ? { userId: storage.userId } : {}),
+        };
+      }
+      const view = Object.keys(patch).length
+        ? await store.update(existing.id, patch)
+        : await store.view(existing);
+      await touchExtensionToken(vault, supplied, new Date(now()).toISOString());
+      logger.info("extension.capture", `扩展已更新站点 ${existing.id} 的凭据`, existing.id);
+      return jsonResponse(
+        {
+          created: false,
+          site: await decorate(view),
+          captured: {
+            cookies: capture.cookies.length,
+            hasBearer: !!storage.bearerToken,
+            hasRefreshToken: !!storage.refreshToken,
+            hasUserId: !!storage.userId,
+          },
+        },
+        headers,
+      );
+    }
+
+    return jsonError(404, "not_found", "Not found", undefined, headers);
+  }
+
   // ---- router ------------------------------------------------------------
 
   async function route(request: Request): Promise<Response> {
@@ -361,7 +553,23 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     if (!hostAllowed(request.headers.get("host"))) {
       return jsonError(403, "host_not_allowed", "Host 必须是 127.0.0.1 / localhost / ::1", undefined, headers);
     }
-    if (!originAllowed(request.headers.get("origin"), request)) {
+    // A companion-extension origin is not pinned until the first pairing, so
+    // the generic origin gate cannot judge it yet. Let a well-formed
+    // chrome-extension origin reach `/api/extension/*` so the extension gets a
+    // precise error (not paired / bad token) instead of a generic 403. This
+    // opens no data: the token routes still require the pinned origin plus a
+    // valid token, the pairing POST needs the single-use 5-minute code, and
+    // the page-only helpers below still demand the page token. Any other
+    // origin still fails here.
+    const extensionHandshake =
+      isExtensionOrigin(request.headers.get("origin")) && path.startsWith("/api/extension/");
+    // Read the live settings, not the startup snapshot: pairing pins the
+    // extension origin at runtime, and a stale value would 403 the very
+    // extension the user just paired.
+    if (
+      !extensionHandshake &&
+      !originAllowed(request.headers.get("origin"), request, ctx.settings.extension?.allowedOrigin ?? "")
+    ) {
       return jsonError(403, "origin_not_allowed", "只接受同源、Origin: null 或不带 Origin 的请求", undefined, headers);
     }
 
@@ -406,7 +614,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     }
 
     if (path === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.5.0", protocol: 1 }, headers);
+      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.6.0", protocol: 1 }, headers);
     }
 
     // One-time nonce -> short-lived session token. The HTML shell only ever
@@ -425,6 +633,14 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
         { token: session.token, expiresAt: new Date(session.expiresAt).toISOString() },
         headers,
       );
+    }
+
+    // Extension endpoints authenticate with the long-lived extension token
+    // instead of the page token, and only from the pinned extension origin.
+    // The page-authenticated pairing helpers (pair-code/status/revoke/pin) are
+    // deliberately *not* in this set, so they fall through to the page routes.
+    if (EXTENSION_TOKEN_PATHS.has(path)) {
+      return await handleExtension(request, path, headers);
     }
 
     if (!isAuthorized(request)) {
@@ -485,6 +701,51 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     if (path === "/api/browser/status" && method === "GET") {
       await refreshCtxSettings();
       return jsonResponse({ browser: await browserStatus(paths, ctx.settings) }, headers);
+    }
+
+    // ---- companion extension pairing (page-authenticated) -----------------
+    if (path === "/api/extension/pair-code" && method === "POST") {
+      const issued = newPairingCode(now());
+      pairing = { ...issued, tries: 0 };
+      const pinned = ctx.settings.extension?.allowedOrigin ?? "";
+      logger.info("extension.pair", "已生成一次性配对码（5 分钟有效）");
+      return jsonResponse(
+        {
+          code: issued.code,
+          expiresAt: new Date(issued.expiresAt).toISOString(),
+          pinnedOrigin: pinned || null,
+          tokenCount: await extensionTokenCount(vault),
+        },
+        headers,
+      );
+    }
+
+    if (path === "/api/extension/status" && method === "GET") {
+      return jsonResponse(
+        {
+          pinnedOrigin: ctx.settings.extension?.allowedOrigin || null,
+          tokenCount: await extensionTokenCount(vault),
+          pairingActive: !!pairing && pairing.expiresAt > now(),
+        },
+        headers,
+      );
+    }
+
+    if (path === "/api/extension/revoke" && method === "POST") {
+      const removed = await revokeExtensionTokens(vault);
+      pairing = null;
+      logger.info("extension.revoke", `已吊销 ${removed} 个扩展令牌`);
+      return jsonResponse({ ok: true, removed }, headers);
+    }
+
+    if (path === "/api/extension/pin" && method === "POST") {
+      // Pin without a live extension round-trip: the page supplies the exact
+      // chrome-extension:// origin it will accept. Used before first pairing.
+      const body = await readBody(request);
+      const origin = assertExtensionOrigin(String(body.origin ?? ""));
+      ctx.settings = await saveSettings(paths.settings, { extension: { allowedOrigin: origin } });
+      logger.info("extension.pin", `已固定扩展 Origin：${origin}`);
+      return jsonResponse({ ok: true, pinnedOrigin: origin }, headers);
     }
 
     if (path === "/api/browser/close" && method === "POST") {
@@ -875,7 +1136,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
           node: process.versions.node ?? null,
           detectedBun: await detectBun(),
           magpieVersion: "0.1.5085",
-          plugin: { name: "magpie-welfare-hub", version: "3.5.0" },
+          plugin: { name: "magpie-welfare-hub", version: "3.6.0" },
         },
         headers,
       );
@@ -931,7 +1192,7 @@ function corsHeaders(origin: string | null): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Plugin-Token",
+    "Access-Control-Allow-Headers": "Content-Type, X-Plugin-Token, X-Extension-Token",
     "Access-Control-Max-Age": "600",
     Vary: "Origin",
   };
@@ -954,16 +1215,41 @@ function jsonError(
   return jsonResponse({ error: { code, message, ...(detail !== undefined ? { detail } : {}) } }, headers, status);
 }
 
+/** Same slug rule the page uses, so a captured site gets a predictable id. */
+function slugFromOrigin(origin: string): string {
+  let host = "";
+  try {
+    host = new URL(origin).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    host = "";
+  }
+  let s = host.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
+  if (!s) s = "site";
+  if (s.length < 2) s = (s + "site").slice(0, 32);
+  if (!/^[a-z0-9]/.test(s)) s = ("s" + s).slice(0, 32);
+  return s;
+}
+
 function hostAllowed(hostHeader: string | null): boolean {
   if (!hostHeader) return false;
   const host = hostHeader.replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase();
   return host === "127.0.0.1" || host === "localhost" || host === "::1";
 }
 
-function originAllowed(origin: string | null, request: Request): boolean {
+/** A syntactically valid chrome-extension origin (the id is pinned at pairing). */
+function isExtensionOrigin(origin: string | null): boolean {
+  return !!origin && /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+}
+
+function originAllowed(origin: string | null, request: Request, extensionOrigin = ""): boolean {
   if (!origin || origin === "null") return true;
   try {
     const o = new URL(origin);
+    if (o.protocol === "chrome-extension:" || o.protocol === "moz-extension:") {
+      // Only the pinned companion-extension origin may talk to the Service,
+      // and only once the user has paired it (allowedOrigin is non-empty).
+      return !!extensionOrigin && origin === extensionOrigin;
+    }
     if (o.protocol !== "http:" && o.protocol !== "https:") return false;
     const reqUrl = new URL(request.url);
     if (o.origin === reqUrl.origin) return true;

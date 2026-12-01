@@ -1951,6 +1951,67 @@
     if (connect) connect.checked = r.connect !== false;
   }
 
+  // ---------------------------------------------------------------------------
+  // Companion extension pairing
+  // ---------------------------------------------------------------------------
+  let extPairTimer = 0;
+
+  async function loadExtensionStatus() {
+    try {
+      const data = await api("api/extension/status");
+      const pinned = data && data.pinnedOrigin;
+      const count = Number((data && data.tokenCount) || 0);
+      setText(
+        "ext-status",
+        pinned
+          ? `已固定扩展 Origin：${pinned} · 有效令牌 ${count} 个${data && data.pairingActive ? " · 配对码待使用" : ""}`
+          : "尚未配对任何扩展。",
+      );
+    } catch {
+      setText("ext-status", "");
+    }
+  }
+
+  function bindExtensionPanel() {
+    const pairBtn = el("ext-pair-btn");
+    if (pairBtn) {
+      pairBtn.addEventListener("click", () =>
+        runAction(pairBtn, async () => {
+          const data = await api("api/extension/pair-code", { method: "POST" });
+          const box = el("ext-pair-code");
+          if (box) {
+            box.hidden = false;
+            box.textContent = String((data && data.code) || "");
+          }
+          const minutes = 5;
+          setText("ext-status", `配对码 ${minutes} 分钟内有效；在扩展弹窗里填入它并点「配对」。`);
+          // The code is single-use and short-lived; clear it from the DOM after
+          // it expires so a stale code is never left on screen.
+          if (extPairTimer) clearTimeout(extPairTimer);
+          extPairTimer = setTimeout(() => {
+            if (box) {
+              box.hidden = true;
+              box.textContent = "";
+            }
+            extPairTimer = 0;
+          }, minutes * 60_000);
+        }),
+      );
+    }
+    const revokeBtn = el("ext-revoke-btn");
+    if (revokeBtn) {
+      revokeBtn.addEventListener("click", () =>
+        runAction(revokeBtn, async () => {
+          const ok = await askConfirm("吊销后所有已配对的扩展都会失效，需要重新配对。确定继续？", "吊销");
+          if (!ok) return;
+          const data = await api("api/extension/revoke", { method: "POST" });
+          toast(`已吊销 ${Number((data && data.removed) || 0)} 个扩展令牌`);
+          await loadExtensionStatus();
+        }),
+      );
+    }
+  }
+
   function updateRemoteTokenState() {
     setText(
       "remote-token-state",
@@ -2107,7 +2168,10 @@
       const node = el(panel);
       if (node) node.hidden = tab !== name;
     }
-    if (name === "settings") loadSettings();
+    if (name === "settings") {
+      loadSettings();
+      loadExtensionStatus();
+    }
     if (name === "logs") loadLogs();
   }
 
@@ -2281,6 +2345,8 @@
         saveSettings();
       });
     }
+
+    bindExtensionPanel();
 
     const clearToken = el("clear-remote-token");
     if (clearToken) {
