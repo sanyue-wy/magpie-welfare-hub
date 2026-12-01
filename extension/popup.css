@@ -45,6 +45,8 @@ body {
 
 h1 { font-size: 14px; margin: 0; }
 
+.ver { font-size: 10.5px; font-weight: 400; color: var(--ink-soft); }
+
 .state {
   font-size: 11.5px;
   padding: 2px 8px;

@@ -614,7 +614,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     }
 
     if (path === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.6.1", protocol: 1 }, headers);
+      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.6.2", protocol: 1 }, headers);
     }
 
     // One-time nonce -> short-lived session token. The HTML shell only ever
@@ -1136,7 +1136,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
           node: process.versions.node ?? null,
           detectedBun: await detectBun(),
           magpieVersion: "0.1.5085",
-          plugin: { name: "magpie-welfare-hub", version: "3.6.1" },
+          plugin: { name: "magpie-welfare-hub", version: "3.6.2" },
         },
         headers,
       );

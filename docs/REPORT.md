@@ -296,6 +296,14 @@ cURL / localStorage 片段里的 `refresh_token` / `refreshToken` / `auth_token`
 追加了「测试连接」按钮、`127.0.0.1`/`localhost` 回退与首条消息重试（v3.6.1），
 让用户自己配置下的失败原因可见。
 
+**用户侧现象**：Edge 扩展卡片已显示 3.6.1，但点开弹窗仍是旧布局（无「测试连接」）。
+解压扩展的 popup 由 Edge 缓存，改文件后必须在 `edge://extensions` 点「重新加载」
+才会生效；磁盘上的文件本身是新的（同一份 `extension/` 在临时配置里渲染出了新按钮）。
+v3.6.2 起弹窗标题栏显示版本号（`Welfare Hub 伴侣 v3.6.2`），可直接判断加载的是
+哪一版。另用 `chrome.developerPrivate.getExtensionsInfo` 读取了 Edge 自己的扩展
+信息：`state: ENABLED`，`manifestErrors`/`runtimeErrors`/`installWarnings`/
+`runtimeWarnings` 全为空，橙色「警告」按钮并不代表加载失败。
+
 **未覆盖**：用户本机 Edge 配置里的真实点击链路（需用户手工执行）；扩展未上架
 商店，也不申请 `tabs` 权限，只能采集当前激活标签页。
 

@@ -13,7 +13,7 @@ Provider 管理，以及把**有 API Key 的**健康站点同步到远端常驻�
 - 签到可独立于 Magpie host 运行（CLI + 动态寻址 PowerShell 包装器）
 - 可选 MV3 伴侣扩展 `extension/`：一键把当前站点登录态交给本机 Service
 
-当前版本 **v3.6.1**；各版本做了什么见 [docs/VERSION.md](docs/VERSION.md)。
+当前版本 **v3.6.2**；各版本做了什么见 [docs/VERSION.md](docs/VERSION.md)。
 
 ---
 
@@ -135,7 +135,7 @@ Service；建站、部署目标、签到模式仍由插件页决定，未知站�
    `edihnbmjiejijiaggocockknmgnkhmoo`，与 Service 的放行白名单一致。
 2. 回到插件页「设置 → 伴侣扩展」，点「生成配对码」得到 6 位数字（5 分钟内
    有效），点扩展图标，确认 Service 地址为 `http://127.0.0.1:4391`，先点
-   「测试连接」（应显示 `已连接 Service v3.6.1`），填入配对码后点「配对」。
+   「测试连接」（应显示 `已连接 Service v3.6.2`），填入配对码后点「配对」。
    若提示连不上：确认 Service 正在运行、端口不是 4391 时在地址栏改对；开着
    系统代理时把 `127.0.0.1` 加入直连。
 3. 打开要采集的公益站并登录，点扩展图标 →「授权并采集登录态」→ 浏览器弹出该

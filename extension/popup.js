@@ -10,6 +10,10 @@ const $ = (id) => document.getElementById(id);
 const msg = $("msg");
 const stateBadge = $("state");
 
+// Shown in the header so the loaded build is visible at a glance: an unpacked
+// extension keeps serving a cached popup until it is reloaded in edge://extensions.
+$("ver").textContent = "v" + chrome.runtime.getManifest().version;
+
 // Cached so the capture click handler can call chrome.permissions.request as
 // its very first statement: an `await` before it drops the user gesture and
 // Chrome refuses the optional-permission prompt.

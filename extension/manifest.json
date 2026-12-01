@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Welfare Hub 伴侣",
   "description": "把当前公益站的登录态（Cookie + localStorage）一键交给本机 Magpie 公益站中心，免去手动复制 cURL。",
-  "version": "3.6.1",
+  "version": "3.6.2",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu4heet1epgfCOwlXy8zOdeDtPUkZ6QpdKN+bbCJUg1SkszE1nz00Y5044VIY85CtsYa+RH8TIzimERgUaA8ww0znqorI035ekDV1cst5qYdJUSGUUiOOIsVIezkRJUXUYshXZCUGL5GYZNJhHAdVN6OanqVy1J3IZ+UujXwdmW9BecLylYe2MIMGAmAcJ3CzUHmYSlGKZVVE6xKUfzV29LURWHHKoQyrL+JYx+gON7K1XnOPl6gyriet0EN6RawWYGxrNYxu9gHyAqr2RBWtg+UzVa/fX99Y8Sxyzjy0pfzBpnx7Srwc+Yp6S97uG1GJZ5AmXbGp5aax32RWX5uJiwIDAQAB",
   "minimum_chrome_version": "116",
   "permissions": [
