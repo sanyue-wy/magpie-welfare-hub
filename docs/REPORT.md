@@ -39,7 +39,7 @@ CLI 原始输出已脱敏保存在 `tests/fixtures/`。
 4. PATH `bun`；
 5. 全失败 → 写 `checkin-task.log`，退出码 2。
 
-## 2. v2 交付内容（阶段一：后端与安全底座）
+## 2. v2 内容（后端与安全底座）
 
 ```
 src/shared/types.ts              v2 模型：mgmt/apiKey、4 种签到、Catalog
@@ -56,7 +56,7 @@ src/service/curl.ts              bash/cmd/fetch 凭据解析（静态警告）
 src/service/browser_login.ts           Edge/Chrome 独立 Profile + Profile Cookie 解密
 src/service/app.ts               v2 路由、CORS、鉴权、迁移/污染警告
 src/cli/checkin.ts               v1 只读退出、http_auto only、mgmt/apiKey
-page/*                           阶段二重写：两步添加 / 凭据 / 令牌 / 日志 / 双主题
+page/*                           页面重写：两步添加 / 凭据 / 令牌 / 日志 / 双主题
 dist/plugin.js                   v2 后端 + 新页面已构建
 ```
 
@@ -177,7 +177,7 @@ v3.5.0 时为 182 pass / 824 expect（18 个文件）；新增的 19 个用例�
 
 测试只使用本机随机端口 Mock 上游/远端，**没有访问任何真实公益站**。
 
-阶段二重写了页面，`tests/http-security.test.ts` 的 shell 断言随之更新：
+页面重写后，`tests/http-security.test.ts` 的 shell 断言随之更新：
 色板改为浅青白 `#e9f6f5` / 青曜 `#04171a` 等实际变量；外链不再由页面
 `window.open`，而是 `POST /api/sites/:id/open` 交给服务端打开，因此断言改为
 “页面不含 `window.open` / `target="_blank"`，且确实调用 `/open`”。
@@ -205,7 +205,7 @@ I/O 异步且有超时；签到脱离 host 的场景由 `src/cli/checkin.ts` + �
 污染站点清单为空；真实数据目录已存在一次性 `vault.v1.bak`（迁移备份），
 未发现 `sites.json`。
 
-### 阶段二页面验收（2026-11-30）
+### 页面验收（2026-11-30）
 
 用**独立 Service + 临时数据目录**（`MAGPIE_WELFARE_HUB_DATA_DIR` 指向
 `%LOCALAPPDATA%\Temp\wh-smoke-*`，端口 4491）做浏览器实测，结束后已删除临时
@@ -227,11 +227,11 @@ I/O 异步且有超时；签到脱离 host 的场景由 `src/cli/checkin.ts` + �
 
 页面把模型目录的“从未拉取”显示为“未拉取”，只有真正失败才显示“异常”。
 
-### 阶段 2A：真实站点只读闭环（2026-11-30，14391 隔离实例）
+### 真实站点只读闭环（2026-11-30，14391 隔离实例）
 
 在隔离实例（端口 14391，数据目录 `wh-e2e-*`，`MAGPIE_WELFARE_HUB_NO_CATCHUP=1`）
-上，由**用户本人**在自己浏览器的 DevTools 里复制 cURL 并粘贴进页面，Agent 只做
-观察。**没有读取粘贴框明文、没有对任何站点发送真实签到。**
+上，由用户在自己的浏览器 DevTools 里复制 cURL 并粘贴进页面，自动化只做观察。
+**没有读取粘贴框明文、没有对任何站点发送真实签到。**
 
 | 步骤 | 结果 |
 | --- | --- |
@@ -244,16 +244,16 @@ I/O 异步且有超时；签到脱离 host 的场景由 `src/cli/checkin.ts` + �
 | 卡片提示 | 24h 令牌如实标注「有效期较短，不适合 http_auto；建议 browser_assist 或 manual_link」 |
 
 适配器路径不是凭记忆写的：全部由页面自身发出的 XHR 被动观察得到（13 个
-`/api/v1/*` GET 均为 200），Agent 未主动向上游发任何请求。脱敏在页内
-`evaluate` 中就地完成，只回传方法、路径、状态码、字段名与类型。
+`/api/v1/*` GET 均为 200），没有主动向上游发任何请求。脱敏在页内脚本中就地
+完成，只回传方法、路径、状态码、字段名与类型。
 
-### 阶段 2A 续：真实站点签到与 24h 令牌续期（2026-11-30，真实 4391）
+### 真实站点签到与 24h 令牌续期（2026-11-30，真实 4391）
 
 用户明确确认后，在真实 `4391` 台账上执行了一次真实签到：
 
 | 步骤 | 结果 |
 | --- | --- |
-| 站点类型 | 用户本人改为 `xingchiapi`；旧 cURL 凭据本身有效 |
+| 站点类型 | 改为 `xingchiapi`；旧 cURL 凭据本身有效 |
 | 模式 | `PATCH` 改为 `http_auto`，`checkinPath` → `/api/v1/user/checkin` |
 | 真实签到 | `POST /api/v1/user/checkin` 200，`签到成功`，`streak: 1`，`idempotent: false` |
 | 页面 | 「今日签到 已签到 连续 1 天」；`1 今日已签 / 0 今日失败 / 1 HTTP 自动` |
@@ -266,12 +266,12 @@ I/O 异步且有超时；签到脱离 host 的场景由 `src/cli/checkin.ts` + �
 cURL / localStorage 片段里的 `refresh_token` / `refreshToken` / `auth_token`
 也会被解析（仅 Bearer 站点落库，响应只回传 `hasRefreshToken`）。
 
-### 阶段 2B：MV3 伴侣扩展（2026-12-01）
+### MV3 伴侣扩展（2026-12-01）
 
-**ego 能否加载解压扩展**：不能。ego lite 是 Chromium 内核但未提供
-`--load-extension` 入口，Agent 无法在自动化浏览器里安装解压扩展，因此真实点击
-链路（弹窗按钮 → `chrome.permissions.request` → 采集）只能由用户在 Edge 里
-手工完成；Agent 负责验证后端接收、校验与持久化。
+**ego 能否加载解压扩展**：不能。ego lite 虽是 Chromium 内核，但没有提供
+`--load-extension` 入口，因此真实点击链路（弹窗按钮 → `chrome.permissions.request`
+→ 采集）在 ego 中无法安装解压扩展；该链路改由用户在 Edge 里手工完成，自动化
+只负责验证后端接收、校验与持久化。
 
 | 步骤 | 结果 |
 | --- | --- |
@@ -294,9 +294,9 @@ cURL / localStorage 片段里的 `refresh_token` / `refreshToken` / `auth_token`
 弹窗 → Service Worker → Service 的配对路径返回真实的 `pair_code_expired`（401），
 说明扩展代码路径可到达本机 Service。干净配置下未能复现「连不上本地 Service」，
 追加了「测试连接」按钮、`127.0.0.1`/`localhost` 回退与首条消息重试（v3.6.1），
-让用户自己配置下的失败原因可见。
+使该环境下的失败原因可以直接看到。
 
-**用户侧现象**：Edge 扩展卡片已显示 3.6.1，但点开弹窗仍是旧布局（无「测试连接」）。
+**实际遇到的现象**：Edge 扩展卡片已显示 3.6.1，但点开弹窗仍是旧布局（无「测试连接」）。
 解压扩展的 popup 由 Edge 缓存，改文件后必须在 `edge://extensions` 点「重新加载」
 才会生效；磁盘上的文件本身是新的（同一份 `extension/` 在临时配置里渲染出了新按钮）。
 v3.6.2 起弹窗标题栏显示版本号（`Welfare Hub 伴侣 v3.6.2`），可直接判断加载的是
@@ -304,7 +304,7 @@ v3.6.2 起弹窗标题栏显示版本号（`Welfare Hub 伴侣 v3.6.2`），可�
 信息：`state: ENABLED`，`manifestErrors`/`runtimeErrors`/`installWarnings`/
 `runtimeWarnings` 全为空，橙色「警告」按钮并不代表加载失败。
 
-**未覆盖**：用户本机 Edge 配置里的真实点击链路（需用户手工执行）；扩展未上架
+**未覆盖**：用户本机 Edge 配置里的真实点击链路（需手工执行）；扩展未上架
 商店，也不申请 `tabs` 权限，只能采集当前激活标签页。
 
 ### 正式挂载更新
