@@ -82,6 +82,9 @@ export default {
   `403 host_not_allowed`。
 - 页面 nonce（60 秒、单次）→ `POST /api/session` → 24 小时会话 token。
   master token 绝不写入 HTML，不支持 `?token=`。
+- 会话 token **跨 Service 重启有效**：只把 `sha256(token)` 与过期时间原子写入
+  `sessions.json`（明文 token 绝不落盘），启动时加载并跳过已过期项，校验时对
+  `X-Plugin-Token` 取 sha256 再比对。上限 128 条，超限逐出最旧。
 - 宿主重启插件时，新宿主若发现 4391 已被旧 Service 占用会先 attach；旧宿主退出
   后由新宿主的看门狗重新绑定该端口（每 2 秒探 `/api/health`，连续两次失败才接管，
   端口仍被占用则持续重试）。页面侧轮询 `/api/health`，Service 恢复后自动重载外壳
@@ -94,6 +97,13 @@ export default {
   沙箱页面读取 nonce。
 - 所有响应：`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`、
   `Cache-Control: no-store`。
+- **握手失败日志**：事件 `auth.rejected`（level=`warn`）携带结构化 `fields`：
+  `stage`（`origin` | `nonce` | `token`）、`reason`
+  （`origin_not_allowed` / `missing_nonce` \| `invalid_nonce` \| `expired_nonce` /
+  `missing_token` \| `unknown_token` \| `expired_token`）、`origin`（净化后 ≤120 字符，
+  缺失为 `"(none)"`）。成功签发记 `auth.session_issued`（含 `origin`），启动加载记
+  `session.loaded`（含 `count`）。**任何分支都不记录 token/nonce 原值**，所有字段经
+  `redactDeep`。
 
 ### API 一览
 
@@ -275,6 +285,7 @@ dryRun 只请求适配器的 self 接口，不调用签到接口；它允许在�
 | `browser-profile/` | Edge/Chrome 独立登录 Profile；禁止提交 |
 | `checkin.lock` | 补签文件锁 |
 | `checkin-task.log` | 计划任务日志 |
+| `sessions.json` | 页面会话 token 的 sha256 与过期时间（`{version:1, sessions:{<sha256hex>:<expiryMs>}}`）；无明文 token |
 | `.acl-ok` | 数据目录 ACL 加固标记 |
 
 初始化时用数组参数调用：

@@ -162,7 +162,7 @@ async function doCapture(tab) {
   if (captured.hasRefreshToken) bits.push("刷新令牌");
   if (captured.hasUserId) bits.push("用户 ID");
   if (result.created) {
-    setMsg(`已生成待确认草稿（${bits.join("、")}）。回到插件页补充部署目标并保存。`);
+    setMsg(`已生成草稿（${bits.join("、")}），已按 local_only 建站可用。改「部署目标」：插件页「公益站」标签 → 该站点卡片「编辑」→ 部署目标 → 保存修改。`);
   } else {
     setMsg(`已更新该站凭据（${bits.join("、")}）。`);
   }
@@ -174,7 +174,7 @@ $("revoke").addEventListener("click", async () => {
     setMsg(reply.error || "解除失败", true);
     return;
   }
-  setMsg("已解除本机配对；如需彻底吊销，请在插件页点「吊销扩展令牌」。");
+  setMsg("已解除本机配对；如需彻底吊销，请在插件页「设置」标签点「吊销扩展令牌」。");
   await refresh();
 });
 

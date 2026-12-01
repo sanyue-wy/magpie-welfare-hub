@@ -17,6 +17,8 @@ export interface Paths {
   lock: string;
   taskLog: string;
   aclMarker: string;
+  /** Persistent page-session store (sha256 + expiry only, never plaintext). */
+  sessions: string;
 }
 
 export function resolveDataDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -44,6 +46,7 @@ export function pathsFor(dataDir: string): Paths {
     lock: join(dataDir, "checkin.lock"),
     taskLog: join(dataDir, "checkin-task.log"),
     aclMarker: join(dataDir, ".acl-ok"),
+    sessions: join(dataDir, "sessions.json"),
   };
 }
 

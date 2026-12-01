@@ -66,40 +66,139 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Self-healing after a Magpie host restart
+  // Connection state machine (no automatic reload)
   // ---------------------------------------------------------------------------
-  // The host restarts the plugin process now and then. A restarted Service
-  // invalidates both the single-use page nonce and the session token, and it
-  // may be unreachable for a few seconds while the new process binds. Rather
-  // than dead-ending on "请点刷新", poll the public health route and reload the
-  // shell once the Service answers — that is the only way to get a new nonce.
+  // A restarted Service may be briefly unreachable, or it may reject our session
+  // with 401. A page reload is the ONLY way to mint a fresh single-use nonce, so
+  // we never reload on our own: we surface a connection state and let the user
+  // decide (one click = one reload). Recovery re-sends idempotent GETs only; a
+  // check-in or any other write is never replayed automatically.
+  const CONN = {
+    CONNECTING: "connecting",
+    OK: "ok",
+    RECONNECTING: "reconnecting",
+    DISCONNECTED: "disconnected",
+    FAILED: "failed",
+  };
+  const HEALTH_POLL_START_MS = 750;
+  const HEALTH_POLL_CAP = 40;
+  const HEALTH_POLL_MAX_MS = 5_000;
+  // Best-effort marker so a user-initiated reload (exactly one reconnect click
+  // = one attempt) is recognisable afterwards. Storage may be unavailable — a
+  // real Magpie frame is opaque origin and throws SecurityError on
+  // sessionStorage — and then we cannot prove a recent reload, so we treat it
+  // as "no recent reload" and let enterReconnecting() fall through to the
+  // BOUNDED health poll below. This cannot loop: the poll is a singleton, issues
+  // GETs only, and is capped (HEALTH_POLL_CAP). The reload loop was already
+  // eliminated by construction — the reconnect banner is the ONLY reload entry
+  // point; no automatic call to reload exists anywhere else in this file.
   const RECOVERY_STAMP_KEY = "welfare-recover-at";
   const RECOVERY_RELOAD_GUARD_MS = 15_000;
-  let recoveryTimer = 0;
-  let recovering = false;
+
+  let connState = CONN.CONNECTING;
+  let healthPoll = null; // { tries, timer } while polling /api/health
+
+  function isAuthError(err) {
+    return (
+      !!err &&
+      (err.status === 401 ||
+        err.code === "unauthorized" ||
+        err.code === "invalid_nonce" ||
+        err.code === "session_expired")
+    );
+  }
+  function isUnreachable(err) {
+    return !!err && (err.code === "service_unreachable" || err.status === 0 || err.status === 503);
+  }
 
   function recentlyReloaded() {
     try {
       const at = Number(sessionStorage.getItem(RECOVERY_STAMP_KEY) || 0);
       return Number.isFinite(at) && at > 0 && Date.now() - at < RECOVERY_RELOAD_GUARD_MS;
     } catch {
+      // Storage unreadable (opaque frame): we cannot prove a recent reload, so
+      // don't block recovery — hand it to the bounded singleton poll below,
+      // which is what actually guarantees no loop.
       return false;
     }
   }
+  function markRecoveryIntent() {
+    try {
+      sessionStorage.setItem(RECOVERY_STAMP_KEY, String(Date.now()));
+    } catch {
+      /* in-memory state still prevents loops */
+    }
+  }
 
-  function scheduleRecovery() {
-    if (recovering) return;
-    recovering = true;
+  function setConnState(next) {
+    connState = next;
+    if (next === CONN.OK) setConn("已连接", "ok");
+    else if (next === CONN.RECONNECTING) setConn("服务重连中…", "pending");
+    else if (next === CONN.DISCONNECTED) setConn("会话已断开", "bad");
+    else if (next === CONN.FAILED) setConn("连接失败", "bad");
+    else setConn("连接中…", "pending");
+    if (next === CONN.DISCONNECTED) showSessionBanner("disconnected");
+    else if (next === CONN.FAILED) showSessionBanner("failed");
+    else hideSessionBanner();
+  }
+
+  function showSessionBanner(kind) {
+    const banner = el("session-banner");
+    if (!banner) return;
+    setText("session-banner-text", kind === "failed" ? "无法连接本地服务，点击重试" : "会话已断开，点击重新连接");
+    const btn = el("session-reconnect");
+    if (btn) btn.textContent = kind === "failed" ? "重试" : "重新连接";
+    banner.hidden = false;
+  }
+  function hideSessionBanner() {
+    const banner = el("session-banner");
+    if (banner) banner.hidden = true;
+  }
+
+  function enterReconnecting() {
+    if (connState === CONN.DISCONNECTED) return; // never downgrade a hard disconnect
+    if (connState === CONN.RECONNECTING) return;
     if (recentlyReloaded()) {
-      // A reload just happened and the handshake still fails; do not loop.
-      recovering = false;
-      setConn("鉴权失败", "bad");
+      // The user just reloaded (one reconnect click = one attempt) and it still
+      // fails: surface that instead of spinning silently.
+      stopHealthPoll();
+      setConnState(CONN.FAILED);
       return;
     }
-    setConn("等待本地 Service 重启…", "pending");
-    let tries = 0;
-    const tick = async () => {
-      tries += 1;
+    setConnState(CONN.RECONNECTING);
+    startHealthPoll();
+  }
+  function enterDisconnected() {
+    if (connState === CONN.DISCONNECTED) return;
+    stopHealthPoll();
+    setConnState(CONN.DISCONNECTED);
+  }
+  function enterFailed() {
+    stopHealthPoll();
+    setConnState(CONN.FAILED);
+  }
+
+  function stopHealthPoll() {
+    if (!healthPoll) return;
+    if (healthPoll.timer) clearTimeout(healthPoll.timer);
+    healthPoll = null;
+  }
+
+  function startHealthPoll() {
+    if (healthPoll) return; // singleton: the in-memory anti-loop guard
+    healthPoll = { tries: 0, timer: 0 };
+    function scheduleNext() {
+      if (!healthPoll) return;
+      if (healthPoll.tries >= HEALTH_POLL_CAP) {
+        enterFailed();
+        return;
+      }
+      const delay = Math.min(HEALTH_POLL_START_MS * Math.pow(1.5, healthPoll.tries - 1), HEALTH_POLL_MAX_MS);
+      healthPoll.timer = setTimeout(tick, delay);
+    }
+    async function tick() {
+      if (!healthPoll) return;
+      healthPoll.tries += 1;
       let up = false;
       try {
         const res = await fetch(apiUrl("api/health"), {
@@ -112,21 +211,97 @@
           up = !!(data && data.ok);
         }
       } catch {}
+      if (!healthPoll) return;
       if (up) {
-        try {
-          sessionStorage.setItem(RECOVERY_STAMP_KEY, String(Date.now()));
-        } catch {}
-        location.reload();
+        const verdict = await attemptRecovery();
+        if (!healthPoll) return; // a terminal state already stopped us
+        if (verdict === "down") scheduleNext();
+        else stopHealthPoll();
         return;
       }
-      if (tries >= 40) {
-        recovering = false;
-        setConn("连接失败", "bad");
-        return;
-      }
-      recoveryTimer = setTimeout(tick, 750);
-    };
-    tick();
+      scheduleNext();
+    }
+    healthPoll.timer = setTimeout(tick, HEALTH_POLL_START_MS);
+  }
+
+  // Re-send only idempotent GETs once the Service answers again. Writes are
+  // never replayed. Returns "ok" | "auth" | "down".
+  async function attemptRecovery() {
+    try {
+      if (!API_TOKEN) await openSession();
+      await runActiveIdempotentLoads();
+      if (connState === CONN.OK) return "ok";
+      if (connState === CONN.DISCONNECTED) return "auth";
+      return "down";
+    } catch (err) {
+      return isAuthError(err) ? "auth" : "down";
+    }
+  }
+
+  async function runActiveIdempotentLoads() {
+    // refreshAll (站点列表 / 概览) is the authoritative idempotent GET and also
+    // settles the connection state; run it first.
+    await refreshAll(true);
+    if (connState === CONN.DISCONNECTED || connState === CONN.RECONNECTING) return;
+    // Re-run the loaders of whichever panel is on screen. Per-site balance /
+    // token GETs are user-triggered and are deliberately NOT auto-drained here,
+    // to avoid a thundering herd (and they are never writes).
+    const settingsPanel = el("panel-settings");
+    if (settingsPanel && !settingsPanel.hidden) await loadSettings(true);
+    const logsPanel = el("panel-logs");
+    if (logsPanel && !logsPanel.hidden) await loadLogs();
+  }
+
+  // ---- Dirty-state detection (used to confirm before a user-initiated reload)
+  const DIRTY_DIALOGS = ["add-dialog", "edit-dialog", "token-dialog", "cred-dialog"];
+  const DIRTY_FREE_INPUTS = ["remote-token"];
+
+  function captureFormSnapshot(rootId) {
+    const root = el(rootId);
+    const snap = {};
+    if (!root) return snap;
+    for (const n of root.querySelectorAll("input, select, textarea")) {
+      if (!n.id) continue;
+      snap[n.id] = n.type === "checkbox" ? String(!!n.checked) : String(n.value == null ? "" : n.value);
+    }
+    return snap;
+  }
+  function formSnapshotChanged(snap) {
+    if (!snap) return false;
+    for (const id of Object.keys(snap)) {
+      const n = el(id);
+      if (!n) continue;
+      const cur = n.type === "checkbox" ? String(!!n.checked) : String(n.value == null ? "" : n.value);
+      if (cur !== snap[id]) return true;
+    }
+    return false;
+  }
+  function hasDirtyState() {
+    // Any open entry popup: per contract a reload while one is open must confirm.
+    for (const id of DIRTY_DIALOGS) {
+      const d = el(id);
+      if (d && d.open) return true;
+    }
+    // Free-standing entry fields outside any popup.
+    for (const id of DIRTY_FREE_INPUTS) {
+      const n = el(id);
+      if (n && String(n.value == null ? "" : n.value).trim() !== "") return true;
+    }
+    // Settings edited but not yet saved.
+    return formSnapshotChanged(state.settingsSnapshot);
+  }
+
+  // The ONLY place a reload may happen: a user click on the reconnect banner.
+  async function onReconnectClick() {
+    if (hasDirtyState()) {
+      const ok = await askConfirm(
+        "当前有未保存的输入或打开的弹窗，重新连接会刷新页面并可能丢失这些内容。确定继续？",
+        "重新连接",
+      );
+      if (!ok) return;
+    }
+    markRecoveryIntent();
+    location.reload();
   }
 
   async function requestOnce(path, opts) {
@@ -175,11 +350,12 @@
     if (!API_TOKEN) {
       try {
         await openSession();
-      } catch {
-        // A spent nonce (Service restarted) or a refused connection both need a
-        // fresh shell; heal in the background instead of dead-ending.
-        scheduleRecovery();
-        throw serviceDown("本地 Service 正在重启，页面会自动重新连接");
+      } catch (err) {
+        // A spent/unknown nonce (Service restarted) or a refused connection:
+        // classify for the connection state machine. Never reload here.
+        if (isAuthError(err)) enterDisconnected();
+        else enterReconnecting();
+        throw err;
       }
     }
     const method = (opts.method || "GET").toUpperCase();
@@ -200,15 +376,15 @@
       }
     }
     if (lastErr && lastErr.status === 401) {
-      // The page nonce is single-use, so a fresh session needs a page reload.
-      // Reload automatically once the Service is back up.
-      scheduleRecovery();
-      const err = new Error("本地 Service 已重启，正在自动重新连接…");
+      // The session is gone (or the nonce was spent). Only a user-initiated
+      // reload can mint a fresh nonce, so show the banner and stop.
+      enterDisconnected();
+      const err = new Error("会话已断开，请点击顶部「重新连接」");
       err.code = "session_expired";
       err.status = 401;
       throw err;
     }
-    if (lastErr && lastErr.code === "service_unreachable") scheduleRecovery();
+    if (lastErr && lastErr.code === "service_unreachable") enterReconnecting();
     throw lastErr;
   }
 
@@ -229,6 +405,7 @@
     hasRemoteToken: false,
     clearRemoteToken: false,
     editId: "",
+    settingsSnapshot: null,
   };
 
   const wizard = {
@@ -507,7 +684,9 @@
           handled = false;
         }
       }
-      if (!handled) toast((err && err.message) || "操作失败", true);
+      // An auth failure already surfaced the reconnect banner; don't stack a
+      // second toast on top of it. The banner carries the one instruction.
+      if (!handled && !isAuthError(err)) toast((err && err.message) || "操作失败", true);
     } finally {
       if (btn) {
         delete btn.dataset.busy;
@@ -2035,6 +2214,7 @@
       state.clearRemoteToken = false;
       fillSettings(state.settings);
       updateRemoteTokenState();
+      state.settingsSnapshot = captureFormSnapshot("settings-form");
       state.settingsLoaded = true;
     } catch (err) {
       toast((err && err.message) || "读取设置失败", true);
@@ -2087,6 +2267,7 @@
       setVal("remote-token", "");
       fillSettings(state.settings);
       updateRemoteTokenState();
+      state.settingsSnapshot = captureFormSnapshot("settings-form");
       setText("settings-status", "已保存。");
       toast("设置已保存");
     } catch (err) {
@@ -2191,6 +2372,10 @@
   async function refreshAll(quiet) {
     if (!API_TOKEN) return false;
     if (!quiet) setConn("刷新中…", "pending");
+    // INVARIANT: this only rebuilds the read-only dashboard regions (counts,
+    // warnings, site list, logs). It must never rebuild or close a form inside
+    // an OPEN dialog (add/edit/settings), so a background recovery refresh
+    // preserves the user's unsaved input and any open popup. Keep it that way.
     try {
       const data = await api("api/overview");
       state.overview = data || null;
@@ -2212,7 +2397,7 @@
         })
         .catch(() => {});
       if (state.logsLoaded) renderLogs();
-      setConn("已连接", "ok");
+      setConnState(CONN.OK);
       const sub = el("overview-sub");
       if (sub) {
         const c = state.counts || {};
@@ -2220,13 +2405,17 @@
       }
       return true;
     } catch (err) {
-      const code = err && err.code;
-      if (code === "service_unreachable" || code === "session_expired") {
-        // api() already started the recovery poll; keep the dashboard calm.
-        setConn("等待本地 Service 重启…", "pending");
+      if (isAuthError(err)) {
+        // api() already raised the reconnect banner; just settle the state.
+        enterDisconnected();
         return false;
       }
-      setConn("连接失败", "bad");
+      if (isUnreachable(err)) {
+        // api() already started the health poll; keep the dashboard calm.
+        enterReconnecting();
+        return false;
+      }
+      setConnState(CONN.FAILED);
       if (!quiet) toast((err && err.message) || "无法连接本地 Service", true);
       return false;
     }
@@ -2236,20 +2425,15 @@
     if (!API_TOKEN) {
       try {
         await openSession();
-      } catch {
-        // The Service restarted and the single-use page nonce is spent; the
-        // recovery poll reloads the shell as soon as the Service is back.
-        scheduleRecovery();
-        toast("本地 Service 正在重启，页面会自动重新连接", true);
+      } catch (err) {
+        // The Service is restarting or the nonce is spent; the state machine —
+        // never a reload — handles recovery.
+        if (isAuthError(err)) enterDisconnected();
+        else enterReconnecting();
         return;
       }
     }
-    const ok = await refreshAll();
-    if (!ok) {
-      // api() has already started (or kept) the recovery poll; if it gave up
-      // because a reload just happened, a manual reload is the last resort.
-      if (!recovering) location.reload();
-    }
+    await refreshAll();
   }
 
   // ---------------------------------------------------------------------------
@@ -2262,6 +2446,10 @@
     if (themeBtn) {
       themeBtn.addEventListener("click", () => applyTheme(currentTheme === "dark" ? "light" : "dark"));
     }
+
+    // The reconnect banner is the ONLY reload entry point (user-initiated).
+    const reconnectBtn = el("session-reconnect");
+    if (reconnectBtn) reconnectBtn.addEventListener("click", onReconnectClick);
 
     const refreshBtn = el("refresh");
     if (refreshBtn) refreshBtn.addEventListener("click", () => runAction(refreshBtn, manualRefresh));
@@ -2415,19 +2603,16 @@
   // ---------------------------------------------------------------------------
   async function boot() {
     bindEvents();
-    setConn("连接中…", "pending");
+    setConnState(CONN.CONNECTING);
     renderCounts();
     renderDate();
     try {
       await openSession();
     } catch (err) {
-      // A host restart commonly lands between page load and this handshake.
-      // Wait for the Service to come back and reload for a fresh nonce.
-      scheduleRecovery();
-      if (!recovering) {
-        setConn("鉴权失败", "bad");
-        toast((err && err.message) || "会话握手失败", true);
-      }
+      // A host restart commonly lands between page load and this handshake. We
+      // never reload: classify and let the state machine (or the user) recover.
+      if (isAuthError(err)) enterDisconnected();
+      else enterReconnecting();
       return;
     }
     await refreshAll();

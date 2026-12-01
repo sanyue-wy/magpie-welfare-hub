@@ -1,6 +1,6 @@
 // @bun
 // src/service/app.ts
-import { createHash as createHash2, randomBytes as randomBytes2, timingSafeEqual as timingSafeEqual2 } from "crypto";
+import { createHash as createHash3, randomBytes as randomBytes3, timingSafeEqual as timingSafeEqual2 } from "crypto";
 import { readFile as readFile7, access as access4 } from "fs/promises";
 import { join as join4, resolve, sep } from "path";
 
@@ -87,6 +87,25 @@ function redact(input) {
     text = text.replace(re, replacement);
   return text;
 }
+function redactDeep(value, depth = 0) {
+  if (depth > 8)
+    return "[depth]";
+  if (typeof value === "string")
+    return redact(value);
+  if (Array.isArray(value))
+    return value.map((v) => redactDeep(v, depth + 1));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (/^(apiKey|api_key|key|token|bearerToken|refreshToken|cookie|password|authorization)$/i.test(k)) {
+        out[k] = "***";
+      } else
+        out[k] = redactDeep(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
 function safeStringify(value) {
   try {
     return JSON.stringify(value);
@@ -105,25 +124,26 @@ class Logger {
     this.logPath = logPath;
     this.max = max;
   }
-  info(event, message, siteId) {
-    this.push("info", event, message, siteId);
+  info(event, message, siteId, fields) {
+    this.push("info", event, message, siteId, fields);
   }
-  warn(event, message, siteId) {
-    this.push("warn", event, message, siteId);
+  warn(event, message, siteId, fields) {
+    this.push("warn", event, message, siteId, fields);
   }
-  error(event, message, siteId) {
-    this.push("error", event, message, siteId);
+  error(event, message, siteId, fields) {
+    this.push("error", event, message, siteId, fields);
   }
   recent(limit = 100) {
     return this.ring.slice(-limit).reverse();
   }
-  push(level, event, message, siteId) {
+  push(level, event, message, siteId, fields) {
     const entry = {
       ts: new Date().toISOString(),
       level,
       event,
       message: redact(message),
-      ...siteId ? { siteId } : {}
+      ...siteId ? { siteId } : {},
+      ...fields ? { fields: redactDeep(fields) } : {}
     };
     this.ring.push(entry);
     if (this.ring.length > this.max)
@@ -171,7 +191,8 @@ function pathsFor(dataDir) {
     browserProfile: join(dataDir, "browser-profile"),
     lock: join(dataDir, "checkin.lock"),
     taskLog: join(dataDir, "checkin-task.log"),
-    aclMarker: join(dataDir, ".acl-ok")
+    aclMarker: join(dataDir, ".acl-ok"),
+    sessions: join(dataDir, "sessions.json")
   };
 }
 function currentWindowsUser() {
@@ -3982,12 +4003,94 @@ function safeHost(origin) {
   }
 }
 
-// src/service/extension.ts
-import { createHash, randomBytes, randomInt, timingSafeEqual } from "crypto";
-var PAIR_CODE_TTL_MS = 5 * 60000;
-var MAX_EXTENSION_TOKENS = 8;
+// src/service/session-store.ts
+import { createHash, randomBytes } from "crypto";
+var EMPTY_FILE = { version: 1, sessions: {} };
+var HASH_RE = /^[0-9a-f]{64}$/;
 function hashToken(token) {
   return createHash("sha256").update(token).digest("hex");
+}
+
+class SessionStore {
+  sessions = new Map;
+  path;
+  opts;
+  constructor(path, opts) {
+    this.path = path;
+    this.opts = opts;
+  }
+  get now() {
+    return (this.opts.now ?? Date.now)();
+  }
+  get max() {
+    return this.opts.max ?? 128;
+  }
+  get size() {
+    return this.sessions.size;
+  }
+  async load() {
+    const data = await readJson(this.path, EMPTY_FILE);
+    const at = this.now;
+    const raw = data && typeof data === "object" && data.sessions && typeof data.sessions === "object" ? data.sessions : {};
+    const next = new Map;
+    for (const [hash, expiresAt] of Object.entries(raw)) {
+      if (HASH_RE.test(hash) && typeof expiresAt === "number" && expiresAt > at) {
+        next.set(hash, expiresAt);
+      }
+    }
+    this.sessions = next;
+  }
+  async issue() {
+    const at = this.now;
+    const token = randomBytes(32).toString("base64url");
+    const hash = hashToken(token);
+    const expiresAt = at + this.opts.ttlMs;
+    await withFileLock(this.path, async () => {
+      this.sessions.set(hash, expiresAt);
+      this.prune(at);
+      await this.persist();
+    });
+    return { token, expiresAt };
+  }
+  verify(token) {
+    if (!token)
+      return { ok: false, reason: "missing_token" };
+    const hash = hashToken(token);
+    const expiresAt = this.sessions.get(hash);
+    if (expiresAt === undefined)
+      return { ok: false, reason: "unknown_token" };
+    if (expiresAt <= this.now) {
+      this.sessions.delete(hash);
+      return { ok: false, reason: "expired_token" };
+    }
+    return { ok: true };
+  }
+  prune(at) {
+    for (const [hash, expiresAt] of this.sessions) {
+      if (expiresAt <= at)
+        this.sessions.delete(hash);
+    }
+    while (this.sessions.size > this.max) {
+      const oldest = this.sessions.keys().next().value;
+      if (oldest === undefined)
+        break;
+      this.sessions.delete(oldest);
+    }
+  }
+  async persist() {
+    const sessions = {};
+    for (const [hash, expiresAt] of this.sessions)
+      sessions[hash] = expiresAt;
+    await writeJsonAtomic(this.path, { version: 1, sessions });
+  }
+}
+
+// src/service/extension.ts
+import { createHash as createHash2, randomBytes as randomBytes2, randomInt, timingSafeEqual } from "crypto";
+var PAIR_CODE_TTL_MS = 5 * 60000;
+var MAX_EXTENSION_TOKENS = 8;
+function hashToken2(token) {
+  return createHash2("sha256").update(token).digest("hex");
 }
 function sameHash(a, b) {
   const left = Buffer.from(a, "hex");
@@ -4000,8 +4103,8 @@ function newPairingCode(now) {
   return { code: String(randomInt(0, 1e6)).padStart(6, "0"), expiresAt: now + PAIR_CODE_TTL_MS };
 }
 async function issueExtensionToken(vault, origin, nowIso) {
-  const token = randomBytes(32).toString("base64url");
-  const record = { hash: hashToken(token), origin, createdAt: nowIso };
+  const token = randomBytes2(32).toString("base64url");
+  const record = { hash: hashToken2(token), origin, createdAt: nowIso };
   await vault.update((data) => {
     const list = [...data.extensionTokens ?? []];
     const kept = list.filter((entry) => entry.origin !== origin);
@@ -4014,7 +4117,7 @@ async function issueExtensionToken(vault, origin, nowIso) {
 async function verifyExtensionToken(vault, supplied, origin) {
   if (!supplied)
     return { ok: false, reason: "missing" };
-  const wanted = hashToken(supplied);
+  const wanted = hashToken2(supplied);
   const found = await vault.with((data) => {
     for (const entry of data.extensionTokens ?? []) {
       if (sameHash(entry.hash, wanted))
@@ -4029,7 +4132,7 @@ async function verifyExtensionToken(vault, supplied, origin) {
   return { ok: true };
 }
 async function touchExtensionToken(vault, supplied, nowIso) {
-  const wanted = hashToken(supplied);
+  const wanted = hashToken2(supplied);
   await vault.update((data) => {
     for (const entry of data.extensionTokens ?? []) {
       if (sameHash(entry.hash, wanted))
@@ -4650,7 +4753,11 @@ async function createApp(opts = {}) {
   const port = opts.port ?? 0;
   const hostname = opts.hostname ?? "127.0.0.1";
   const pageNonces = new Map;
-  const sessionTokens = new Map;
+  const sessions = new SessionStore(paths.sessions, { ttlMs: SESSION_TTL_MS, max: 128, now });
+  await sessions.load();
+  logger.info("session.loaded", `\u5DF2\u4ECE\u78C1\u76D8\u52A0\u8F7D ${sessions.size} \u4E2A\u6709\u6548 session`, undefined, {
+    count: sessions.size
+  });
   let pairing = null;
   function prune(map, at, limit) {
     for (const [key, expiresAt] of map)
@@ -4666,32 +4773,19 @@ async function createApp(opts = {}) {
   function issueNonce() {
     const at = now();
     prune(pageNonces, at, 256);
-    const nonce = randomBytes2(32).toString("base64url");
+    const nonce = randomBytes3(32).toString("base64url");
     pageNonces.set(nonce, at + PAGE_NONCE_TTL_MS);
     return nonce;
   }
-  function issueSession() {
-    const at = now();
-    prune(sessionTokens, at, 128);
-    const session = randomBytes2(32).toString("base64url");
-    const expiresAt = at + SESSION_TTL_MS;
-    sessionTokens.set(session, expiresAt);
-    return { token: session, expiresAt };
+  async function issueSession() {
+    return await sessions.issue();
   }
-  function isAuthorized(request) {
+  function authResult(request) {
     const supplied = request.headers.get("x-plugin-token") ?? "";
-    if (!supplied)
-      return false;
-    if (tokensEqual(supplied, token))
-      return true;
-    const expiresAt = sessionTokens.get(supplied);
-    if (!expiresAt)
-      return false;
-    if (expiresAt <= now()) {
-      sessionTokens.delete(supplied);
-      return false;
-    }
-    return true;
+    if (supplied && tokensEqual(supplied, token))
+      return { ok: true };
+    const res = sessions.verify(supplied);
+    return res.ok ? { ok: true } : { ok: false, reason: res.reason };
   }
   const handler = async (request) => {
     try {
@@ -4892,7 +4986,7 @@ async function createApp(opts = {}) {
       const storage = localStorageCredential(capture.localStorage);
       if (!existing) {
         const slug = slugFromOrigin(captureOrigin);
-        const draftId = sites.some((s) => s.id === slug) ? `${slug}-${randomBytes2(2).toString("hex")}` : slug;
+        const draftId = sites.some((s) => s.id === slug) ? `${slug}-${randomBytes3(2).toString("hex")}` : slug;
         const draft = await store.create({
           id: draftId,
           name: new URL(captureOrigin).hostname,
@@ -4958,6 +5052,11 @@ async function createApp(opts = {}) {
     }
     const extensionHandshake = isExtensionOrigin(request.headers.get("origin")) && path.startsWith("/api/extension/");
     if (!extensionHandshake && !originAllowed(request.headers.get("origin"), request, ctx.settings.extension?.allowedOrigin ?? "")) {
+      logger.warn("auth.rejected", "\u8BF7\u6C42 Origin \u4E0D\u88AB\u5141\u8BB8", undefined, {
+        stage: "origin",
+        reason: "origin_not_allowed",
+        origin: sanitizeOrigin(request.headers.get("origin"))
+      });
       return jsonError(403, "origin_not_allowed", "\u53EA\u63A5\u53D7\u540C\u6E90\u3001Origin: null \u6216\u4E0D\u5E26 Origin \u7684\u8BF7\u6C42", undefined, headers);
     }
     if (request.method === "GET" && (path === "/" || path === "/index.html")) {
@@ -4997,22 +5096,42 @@ async function createApp(opts = {}) {
       return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.6.2", protocol: 1 }, headers);
     }
     if (path === "/api/session" && request.method === "POST") {
+      const origin = sanitizeOrigin(request.headers.get("origin"));
       const body = await readBody(request);
       const nonce = typeof body.nonce === "string" ? body.nonce : "";
       const expiresAt = nonce ? pageNonces.get(nonce) : undefined;
-      if (!nonce || expiresAt === undefined || expiresAt <= now()) {
-        if (nonce)
-          pageNonces.delete(nonce);
+      let nonceReason = null;
+      if (!nonce)
+        nonceReason = "missing_nonce";
+      else if (expiresAt === undefined)
+        nonceReason = "invalid_nonce";
+      else if (expiresAt <= now()) {
+        pageNonces.delete(nonce);
+        nonceReason = "expired_nonce";
+      }
+      if (nonceReason) {
+        logger.warn("auth.rejected", "\u9875\u9762 nonce \u63E1\u624B\u5931\u8D25", undefined, {
+          stage: "nonce",
+          reason: nonceReason,
+          origin
+        });
         return jsonError(401, "invalid_nonce", "\u9875\u9762 nonce \u65E0\u6548\u6216\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u5237\u65B0\u9875\u9762", undefined, headers);
       }
       pageNonces.delete(nonce);
-      const session = issueSession();
+      const session = await issueSession();
+      logger.info("auth.session_issued", "\u5DF2\u7B7E\u53D1 session \u4EE4\u724C", undefined, { origin });
       return jsonResponse({ token: session.token, expiresAt: new Date(session.expiresAt).toISOString() }, headers);
     }
     if (EXTENSION_TOKEN_PATHS.has(path)) {
       return await handleExtension(request, path, headers);
     }
-    if (!isAuthorized(request)) {
+    const auth = authResult(request);
+    if (!auth.ok) {
+      logger.warn("auth.rejected", "\u9875\u9762\u4EE4\u724C\u63E1\u624B\u5931\u8D25", undefined, {
+        stage: "token",
+        reason: auth.reason ?? "unknown_token",
+        origin: sanitizeOrigin(request.headers.get("origin"))
+      });
       return jsonError(401, "unauthorized", "\u7F3A\u5C11\u6216\u9519\u8BEF\u7684 X-Plugin-Token", undefined, headers);
     }
     const parts = path.split("/").filter(Boolean);
@@ -5461,7 +5580,7 @@ async function ensureUiToken(vault, logger) {
   let token = "";
   await vault.with(async (data) => {
     if (!data.uiToken || data.uiToken.length < 24) {
-      data.uiToken = randomBytes2(32).toString("base64url");
+      data.uiToken = randomBytes3(32).toString("base64url");
       await vault.write(data);
       logger.info("service.token", "\u5DF2\u751F\u6210\u65B0\u7684 Service \u4EE4\u724C");
     }
@@ -5539,13 +5658,19 @@ function originAllowed(origin, request, extensionOrigin = "") {
     return false;
   }
 }
+function sanitizeOrigin(origin) {
+  if (!origin)
+    return "(none)";
+  const clean = origin.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 120);
+  return clean || "(none)";
+}
 function tokensEqual(supplied, expected) {
   if (!supplied || !expected)
     return false;
   const a = Buffer.from(supplied);
   const b = Buffer.from(expected);
   if (a.length !== b.length) {
-    timingSafeEqual2(createHash2("sha256").update(a).digest(), createHash2("sha256").update(b).digest());
+    timingSafeEqual2(createHash3("sha256").update(a).digest(), createHash3("sha256").update(b).digest());
     return false;
   }
   return timingSafeEqual2(a, b);

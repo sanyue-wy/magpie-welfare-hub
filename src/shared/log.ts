@@ -1,7 +1,7 @@
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { LogEntry } from "./types.ts";
-import { redact } from "./redact.ts";
+import { redact, redactDeep } from "./redact.ts";
 
 export class Logger {
   private ring: LogEntry[] = [];
@@ -12,29 +12,36 @@ export class Logger {
     private readonly max = 300,
   ) {}
 
-  info(event: string, message: string, siteId?: string): void {
-    this.push("info", event, message, siteId);
+  info(event: string, message: string, siteId?: string, fields?: Record<string, unknown>): void {
+    this.push("info", event, message, siteId, fields);
   }
 
-  warn(event: string, message: string, siteId?: string): void {
-    this.push("warn", event, message, siteId);
+  warn(event: string, message: string, siteId?: string, fields?: Record<string, unknown>): void {
+    this.push("warn", event, message, siteId, fields);
   }
 
-  error(event: string, message: string, siteId?: string): void {
-    this.push("error", event, message, siteId);
+  error(event: string, message: string, siteId?: string, fields?: Record<string, unknown>): void {
+    this.push("error", event, message, siteId, fields);
   }
 
   recent(limit = 100): LogEntry[] {
     return this.ring.slice(-limit).reverse();
   }
 
-  private push(level: LogEntry["level"], event: string, message: string, siteId?: string): void {
+  private push(
+    level: LogEntry["level"],
+    event: string,
+    message: string,
+    siteId?: string,
+    fields?: Record<string, unknown>,
+  ): void {
     const entry: LogEntry = {
       ts: new Date().toISOString(),
       level,
       event,
       message: redact(message),
       ...(siteId ? { siteId } : {}),
+      ...(fields ? { fields: redactDeep(fields) as Record<string, unknown> } : {}),
     };
     this.ring.push(entry);
     if (this.ring.length > this.max) this.ring.splice(0, this.ring.length - this.max);

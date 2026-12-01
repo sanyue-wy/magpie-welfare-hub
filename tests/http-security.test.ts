@@ -226,9 +226,26 @@ describe("page shell", () => {
     // false, which silently cancelled every destructive action.
     expect(js).not.toContain("window.confirm");
     expect(js).toContain("askConfirm");
-    // A Magpie host restart kills the Service and spends the page nonce, so the
-    // page must heal itself instead of telling the user to press 刷新.
-    expect(js).toContain("scheduleRecovery");
+    // A Magpie host restart spends the page nonce, but the page must NOT reload
+    // itself: an opaque-origin sandbox iframe (sandbox without allow-same-origin)
+    // can neither read nor write sessionStorage, so the old sessionStorage reload
+    // guard was dead and the self-heal became an unbounded reload loop. Recovery
+    // is now in-place (re-issue idempotent GETs); the ONLY reload in page/ is the
+    // explicit user-click reconnect entry, so no automatic reload may survive.
+    const { readdir, readFile } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const pageDirScan = join(import.meta.dir, "..", "page");
+    const pageScripts = (await readdir(pageDirScan)).filter((f) => f.endsWith(".js"));
+    let reloadSites: string[] = [];
+    for (const f of pageScripts) {
+      const src = await readFile(join(pageDirScan, f), "utf8");
+      const hits = (src.match(/location\.reload/g) || []).length;
+      if (hits > 0) reloadSites.push(`${f}:${hits}`);
+    }
+    expect(reloadSites).toEqual(["app.js:1"]);
+    expect(js).toContain("function onReconnectClick");
+    expect(js.indexOf("location.reload")).toBeGreaterThan(js.indexOf("function onReconnectClick"));
+    expect(js).not.toContain("scheduleRecovery");
     expect(js).toContain("api/health");
     expect(js).not.toContain("请点「刷新」或重新打开页面");
     // The origin rule lives in its own classic script so `bun test` can assert

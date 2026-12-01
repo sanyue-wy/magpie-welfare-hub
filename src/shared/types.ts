@@ -263,6 +263,8 @@ export interface LogEntry {
   event: string;
   message: string;
   siteId?: string;
+  /** Structured, pre-redacted context (e.g. auth.rejected: stage/reason/origin). */
+  fields?: Record<string, unknown>;
 }
 
 export interface ImportReport {

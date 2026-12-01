@@ -357,6 +357,25 @@ code,
 }
 .warnings-list li { margin: 2px 0; }
 
+/* ---------- session reconnect banner ---------- */
+.session-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 16px clamp(16px, 3vw, 34px) 0;
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent);
+  border-left: 4px solid var(--bad);
+  background: var(--bad-soft);
+  color: var(--ink);
+  font-size: 13px;
+}
+.session-banner[hidden] { display: none; }
+.session-banner .btn { white-space: nowrap; }
+
 /* ---------- main layout ---------- */
 main {
   width: min(1180px, 100%);

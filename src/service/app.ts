@@ -42,6 +42,7 @@ import { removeRemote, syncSite, type TunnelHandle } from "./remote.ts";
 import { detectBun } from "./env.ts";
 import { parseCurlOrFetch } from "./curl.ts";
 import { discoverSite } from "./discover.ts";
+import { SessionStore, type SessionReason } from "./session-store.ts";
 import { isBearerSite } from "./adapters/index.ts";
 import { readJwtExpiry } from "../shared/jwt.ts";
 import {
@@ -174,7 +175,15 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
   // carry the long-lived master token. It gets a 60s one-time nonce and trades
   // it for a short-lived session token via POST /api/session.
   const pageNonces = new Map<string, number>();
-  const sessionTokens = new Map<string, number>();
+  // Session tokens survive a Service restart: only their sha256 + expiry are
+  // persisted to sessions.json (never the plaintext token). Load drops any
+  // entries already expired; a missing/corrupt file degrades to an empty set
+  // (all sessions invalidated) rather than throwing.
+  const sessions = new SessionStore(paths.sessions, { ttlMs: SESSION_TTL_MS, max: 128, now });
+  await sessions.load();
+  logger.info("session.loaded", `已从磁盘加载 ${sessions.size} 个有效 session`, undefined, {
+    count: sessions.size,
+  });
   // Pairing code lives only in memory; a restart invalidates an unfinished pair.
   // `tries` caps wrong guesses so a local process cannot brute-force 6 digits.
   let pairing: { code: string; expiresAt: number; tries: number } | null = null;
@@ -196,26 +205,21 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     return nonce;
   }
 
-  function issueSession(): { token: string; expiresAt: number } {
-    const at = now();
-    prune(sessionTokens, at, 128);
-    const session = randomBytes(32).toString("base64url");
-    const expiresAt = at + SESSION_TTL_MS;
-    sessionTokens.set(session, expiresAt);
-    return { token: session, expiresAt };
+  async function issueSession(): Promise<{ token: string; expiresAt: number }> {
+    return await sessions.issue();
   }
 
-  function isAuthorized(request: Request): boolean {
+  /**
+   * Authorise an `X-Plugin-Token`, returning the exact failure reason for
+   * logging. The master UI token is checked first and still via the
+   * constant-time `tokensEqual`; only then is the token treated as a session
+   * (re-hashed and looked up, skipping expired entries).
+   */
+  function authResult(request: Request): { ok: boolean; reason?: SessionReason } {
     const supplied = request.headers.get("x-plugin-token") ?? "";
-    if (!supplied) return false;
-    if (tokensEqual(supplied, token)) return true;
-    const expiresAt = sessionTokens.get(supplied);
-    if (!expiresAt) return false;
-    if (expiresAt <= now()) {
-      sessionTokens.delete(supplied);
-      return false;
-    }
-    return true;
+    if (supplied && tokensEqual(supplied, token)) return { ok: true };
+    const res = sessions.verify(supplied);
+    return res.ok ? { ok: true } : { ok: false, reason: res.reason };
   }
 
   const handler = async (request: Request): Promise<Response> => {
@@ -570,6 +574,11 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       !extensionHandshake &&
       !originAllowed(request.headers.get("origin"), request, ctx.settings.extension?.allowedOrigin ?? "")
     ) {
+      logger.warn("auth.rejected", "请求 Origin 不被允许", undefined, {
+        stage: "origin",
+        reason: "origin_not_allowed",
+        origin: sanitizeOrigin(request.headers.get("origin")),
+      });
       return jsonError(403, "origin_not_allowed", "只接受同源、Origin: null 或不带 Origin 的请求", undefined, headers);
     }
 
@@ -620,15 +629,31 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     // One-time nonce -> short-lived session token. The HTML shell only ever
     // carries the 60s nonce, never the long-lived master token.
     if (path === "/api/session" && request.method === "POST") {
+      const origin = sanitizeOrigin(request.headers.get("origin"));
       const body = await readBody(request);
       const nonce = typeof body.nonce === "string" ? body.nonce : "";
       const expiresAt = nonce ? pageNonces.get(nonce) : undefined;
-      if (!nonce || expiresAt === undefined || expiresAt <= now()) {
-        if (nonce) pageNonces.delete(nonce);
+      // Distinguish missing / unknown / expired so the log reason is precise,
+      // while the HTTP code stays `invalid_nonce` for page compatibility. The
+      // nonce value itself is never logged.
+      let nonceReason: "missing_nonce" | "invalid_nonce" | "expired_nonce" | null = null;
+      if (!nonce) nonceReason = "missing_nonce";
+      else if (expiresAt === undefined) nonceReason = "invalid_nonce";
+      else if (expiresAt <= now()) {
+        pageNonces.delete(nonce);
+        nonceReason = "expired_nonce";
+      }
+      if (nonceReason) {
+        logger.warn("auth.rejected", "页面 nonce 握手失败", undefined, {
+          stage: "nonce",
+          reason: nonceReason,
+          origin,
+        });
         return jsonError(401, "invalid_nonce", "页面 nonce 无效或已过期，请刷新页面", undefined, headers);
       }
       pageNonces.delete(nonce);
-      const session = issueSession();
+      const session = await issueSession();
+      logger.info("auth.session_issued", "已签发 session 令牌", undefined, { origin });
       return jsonResponse(
         { token: session.token, expiresAt: new Date(session.expiresAt).toISOString() },
         headers,
@@ -643,7 +668,13 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       return await handleExtension(request, path, headers);
     }
 
-    if (!isAuthorized(request)) {
+    const auth = authResult(request);
+    if (!auth.ok) {
+      logger.warn("auth.rejected", "页面令牌握手失败", undefined, {
+        stage: "token",
+        reason: auth.reason ?? "unknown_token",
+        origin: sanitizeOrigin(request.headers.get("origin")),
+      });
       return jsonError(401, "unauthorized", "缺少或错误的 X-Plugin-Token", undefined, headers);
     }
 
@@ -1260,6 +1291,17 @@ function originAllowed(origin: string | null, request: Request, extensionOrigin 
   } catch {
     return false;
   }
+}
+
+/**
+ * Make a request Origin safe to log: drop control characters / CRLF (log
+ * injection) and cap the length. An Origin is not a secret, so it is logged
+ * verbatim otherwise; a missing header becomes "(none)".
+ */
+function sanitizeOrigin(origin: string | null): string {
+  if (!origin) return "(none)";
+  const clean = origin.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 120);
+  return clean || "(none)";
 }
 
 function tokensEqual(supplied: string, expected: string): boolean {
