@@ -519,13 +519,13 @@
       if (token.refreshable) {
         return {
           cls: "muted",
-          text: "该站令牌有效期不足 24 小时，调用前会自动刷新，无需处理。",
+          text: "自动续期已就绪：该站令牌有效期不足 24 小时，调用前会自动刷新，无需处理。",
         };
       }
       const when = token.expiresAt ? formatDateTime(token.expiresAt) : "不足 24 小时";
       return {
         cls: "tone-warn-text",
-        text: `该站令牌有效期较短（${when} 到期），不适合 http_auto；建议改为 browser_assist 或 manual_link。`,
+        text: `该站令牌有效期较短（${when} 到期）；用伴侣扩展采集一次即可开启自动续期。`,
       };
     }
     if (token.expiringSoon) {
@@ -1018,6 +1018,7 @@
     );
     if (site.remoteEligible) badges.append(badge("可同步远端", "ok"));
     if (state.providerIds.has(id)) badges.append(badge("本机 Magpie", "ok"));
+    if (site.adapterMissing) badges.append(badge("适配器已移除", "bad"));
 
     card.append(
       h(
@@ -1061,19 +1062,42 @@
       ),
     );
 
-    if (cat && !cat.ok && cat.lastError) {
-      card.append(h("p", { class: "site-note tone-bad-text", text: `目录：${cat.lastError}` }));
-    }
-    if (bal && bal.error) {
-      card.append(h("p", { class: "site-note tone-bad-text", text: `余额：${bal.error}` }));
+    if (site.adapterMissing) {
+      // Fail-closed: the Service returns adapter_missing for balance/catalog,
+      // so show one clear reason instead of repeating the same raw error twice.
+      const suffix = site.adapterId ? `（原适配器：${site.adapterId}）` : "";
+      card.append(
+        h("p", {
+          class: "site-note tone-bad-text",
+          text: "该站点的适配器已被移除，余额 / 签到 / 模型目录暂不可用；可删除站点以清除其凭据。" + suffix,
+        }),
+      );
+    } else {
+      if (cat && !cat.ok && cat.lastError) {
+        card.append(h("p", { class: "site-note tone-bad-text", text: `目录：${cat.lastError}` }));
+      }
+      if (bal && bal.error) {
+        card.append(h("p", { class: "site-note tone-bad-text", text: `余额：${bal.error}` }));
+      }
     }
     const tokenLine = tokenNote(site.token);
     if (tokenLine) {
       card.append(h("p", { class: "site-note " + tokenLine.cls, text: tokenLine.text }));
     }
 
-    card.append(h("div", { class: "actions actions-primary" }, primaryActions(site)));
-    card.append(h("div", { class: "actions actions-more" }, moreActions(site)));
+    if (site.adapterMissing) {
+      // Only deletion: every other action would fail-closed with adapter_missing.
+      card.append(
+        h(
+          "div",
+          { class: "actions actions-primary" },
+          actionButton("删除站点并清除其凭据", "danger", () => doDelete(id)),
+        ),
+      );
+    } else {
+      card.append(h("div", { class: "actions actions-primary" }, primaryActions(site)));
+      card.append(h("div", { class: "actions actions-more" }, moreActions(site)));
+    }
     return card;
   }
 

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile, access } from "node:fs/promises";
+import { readFile, access, unlink } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type {
   CatalogFile,
@@ -11,7 +11,7 @@ import type {
 } from "../shared/types.ts";
 import { ensureDir, readJson } from "../shared/json.ts";
 import { Logger } from "../shared/log.ts";
-import { currentWindowsUser, resolveDataDir, pathsFor, type Paths } from "../shared/paths.ts";
+import { currentWindowsUser, resolveDataDir, pathsFor, refreshLockPath, type Paths } from "../shared/paths.ts";
 import { redact } from "../shared/redact.ts";
 import { Vault, aclAlreadyHardened, hardenDataDir, markAclDone } from "../shared/vault.ts";
 import { readSettings, saveSettings } from "../shared/settings.ts";
@@ -44,6 +44,7 @@ import { parseCurlOrFetch } from "./curl.ts";
 import { discoverSite } from "./discover.ts";
 import { SessionStore, type SessionReason } from "./session-store.ts";
 import { isBearerSite } from "./adapters/index.ts";
+import { captureHintsFor, emptyCaptureHints } from "./capture-hints.ts";
 import { readJwtExpiry } from "../shared/jwt.ts";
 import {
   assertExtensionOrigin,
@@ -78,6 +79,7 @@ const EXTENSION_TOKEN_PATHS = new Set([
   "/api/extension/pair",
   "/api/extension/sites",
   "/api/extension/capture",
+  "/api/extension/capture-hints",
 ]);
 /** Wrong pairing-code guesses before the in-memory code is discarded. */
 const MAX_PAIR_TRIES = 8;
@@ -331,6 +333,9 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
   /** Mark an upstream 401/403 against whichever credential the call used. */
   async function markAuthFailure(siteId: string, err: unknown): Promise<void> {
     if (!(err instanceof ApiError)) return;
+    // Transient upstream trouble (network error, 5xx, or a refresh that could
+    // not be completed) must never flag the site as needing a relogin.
+    if (err.code === "refresh_transient" || (err.detail as any)?.transient === true) return;
     const upstream = Number((err.detail as any)?.status ?? 0);
     if (upstream !== 401 && upstream !== 403) return;
     const credential = await store.credential(siteId);
@@ -450,6 +455,26 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       );
     }
 
+    if (path === "/api/extension/capture-hints" && method === "GET") {
+      const raw = new URL(request.url).searchParams.get("origin") ?? "";
+      if (!raw) {
+        return jsonError(400, "capture_origin_required", "缺少 origin 查询参数", undefined, headers);
+      }
+      let target: string;
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("bad");
+        target = parsed.origin;
+      } catch {
+        return jsonError(400, "capture_origin_invalid", "origin 查询参数无效", undefined, headers);
+      }
+      const sites = await store.list();
+      const known = sites.find((s) => s.origin === target);
+      // Unknown origin: an explicitly empty hint set, so the extension degrades
+      // to its default capture rather than guessing at this site's shape.
+      return jsonResponse(known ? captureHintsFor(known) : emptyCaptureHints(target), headers);
+    }
+
     if (path === "/api/extension/capture" && method === "POST") {
       const body = await readBody(request);
       const capture = normalizeCapture(body);
@@ -468,7 +493,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       const sites = await store.list();
       const existing = sites.find((s) => s.origin === captureOrigin);
       const cookie = cookieHeaderFor({ origin: captureOrigin } as Site, capture.cookies);
-      const storage = localStorageCredential(capture.localStorage);
+      const storage = localStorageCredential(capture.localStorage, capture.sessionStorage);
 
       if (!existing) {
         // Unknown site: only a pending draft. deployTarget is deliberately not
@@ -900,6 +925,9 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
         // pages and made "delete does nothing" hard to diagnose.
         if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
         await store.remove(id);
+        // Remove the per-site refresh lock alongside the credential so a later
+        // reuse of this id cannot inherit a stale lock (best-effort).
+        await unlink(refreshLockPath(paths, id)).catch(() => {});
         return jsonResponse({ ok: true, id }, headers);
       }
       if (sub === "checkin" && parts[4] === undefined && method === "POST") {

@@ -116,9 +116,9 @@ export default {
 | GET | `/api/overview` | 计数、站点视图、迁移/污染警告、最近日志 |
 | GET | `/api/sites` | 站点视图（明文凭据永不返回） |
 | POST | `/api/sites` | 新增站点；`apiKey` / `mgmt` 只写 vault |
-| POST | `/api/sites/discover` | `{url}` 被动识别站点类型/换算率/签到模式（GET `/api/status`；404 时补一次只读 `/setup/status` 识别 xingchiapi） |
+| POST | `/api/sites/discover` | `{url}` 被动识别站点类型/换算率/签到模式。**单快照 + 预算 2**：GET `/api/status` 1 次，仅 404 时补 1 次只读 `/setup/status`；所有适配器 `match(snapshot)` 共享该快照，超预算/不可达 → 安全降级 `custom` + warning |
 | PATCH | `/api/sites/:id` | 修改站点/凭据；`clearApiKey`、`clearMgmt` 可清除 |
-| DELETE | `/api/sites/:id` | 删除站点、vault 凭据与签到记录；不存在返回 `404 site_not_found` |
+| DELETE | `/api/sites/:id` | 删除站点、vault 凭据与签到记录，并 `unlink` 该站的每站刷新锁 `<dataDir>/locks/refresh-<id>.lock`（best-effort）；不存在返回 `404 site_not_found` |
 | POST | `/api/sites/:id/checkin` | `{dryRun?: boolean, note?}`，默认 dryRun=true |
 | POST | `/api/sites/:id/checkin/assist` | `browser_assist`：打开签到页（无调试端口） |
 | POST | `/api/sites/:id/checkin/confirm` | `browser_assist`：读 `/api/user/self` 后记 `manual` |
@@ -160,28 +160,50 @@ MV3 扩展与 Service 的两次握手机制，目的是让网页本身永远无�
 | POST | `/api/extension/revoke` | 页面 token | 删除全部扩展令牌，返回 `{ok, removed}` |
 | POST | `/api/extension/pin` | 页面 token | 预固定 `chrome-extension://<id>`（未配对前也可用），body `{origin}` |
 | GET | `/api/extension/sites` | `X-Extension-Token` | 仅返回 `{id,name,origin}`，绝不含凭据 |
-| POST | `/api/extension/capture` | `X-Extension-Token` | `{origin, cookies[], localStorage{}}`；见下 |
+| GET | `/api/extension/capture-hints?origin=<page-origin>` | `X-Extension-Token` | 返回该 origin 的采集提示 `{origin, storage[], cookies[]}`；未知 origin 返回空集合，缺参 400 `capture_origin_required`，非法 URL 400 `capture_origin_invalid`；见下 |
+| POST | `/api/extension/capture` | `X-Extension-Token` | `{origin, cookies[], localStorage{}, sessionStorage{}}`；见下 |
 
 - **Origin 白名单**：只接受 `settings.extension.allowedOrigin`（`chrome-extension://<32 位 a–p id>`）。
   首个 `/api/extension/pair` 与 `OPTIONS` 预检发生在固定之前，因此这两个请求不经过
   通用 Origin 门禁；其余 `/api/extension/*` 仍需固定 Origin + 有效令牌，页面自身路由
   （pair-code/status/revoke/pin）仍要 `X-Plugin-Token`。其他网页 Origin 一律
   `403 origin_not_allowed`。
-- **capture 语义**：`normalizeCapture` 丢弃畸形 cookie/localStorage 项而非整体拒绝；
+- **capture 语义**：`normalizeCapture` 丢弃畸形 cookie/localStorage/sessionStorage 项而非整体拒绝；
   `cookieHeaderFor` 只保留与站点 host 相同或其后缀的 Cookie（按名去重）；
   `localStorageCredential` 只把 **3 段 JWT** 形状的 `auth_token` 当作 Bearer，
-  并识别 `refresh_token` / `refreshToken` 与 `userId` / `user_id` / `new_api_user`。
+  并识别 `refresh_token` / `refreshToken` 与 `userId` / `user_id` / `new_api_user`；
+  `sessionStorage` 仅补 `localStorage` 未命中的键。
+- **capture-hints 语义**：由适配器 `SiteAdapter.captureHints(site)`（可选）产出的采集提示，
+  经 `GET /api/extension/capture-hints?origin=` 下发，扩展据此定位凭据。载荷：
+  ```json
+  { "origin": "https://xingchiapi.com",
+    "storage": [ { "area": "local", "path": "auth_token", "as": "bearer" },
+                 { "area": "local", "path": "refresh_token", "as": "refresh" } ],
+    "cookies": [ { "name": "<cookie-name>", "httpOnly": true, "as": "cookie" } ] }
+  ```
+  - `area`：`local` | `session`。`path`：点号嵌套 + `[i]` / `[*]`（如 `auth.tokens.refresh`）；
+    `[*]` 取**首个非空匹配**；值本身是 JSON 字符串时会先解析。路径求值见
+    `src/shared/json-path.ts`（扩展须镜像同一文法）。
+  - `as`：扩展据 canonical 映射把解析值改键写入 capture 载荷——`bearer→auth_token`、
+    `refresh→refresh_token`、`userId→userId`；cookie 照常进 `cookies[]`。
+  - `cookies[].httpOnly` 仅为**描述/请求**，服务端无法核验、**不得**据其假设已收到（尽力而为）。
+  - 未知 origin → `200 {origin, storage: [], cookies: []}`，扩展退化为默认采集。
+  - xingchiapi 当前给 `auth_token→bearer`、`refresh_token→refresh`，`cookies: []`（userId/ cookie 未观测，不臆造）。
 - **未登记站点**：只创建待确认草稿（`deployTarget: local_only`、`checkinMode: manual_link`，
   绝不代选部署目标），由用户在插件页手动补全后保存；已登记站点只合并凭据，
   cookie-only 站点不会凭空获得 bearerToken。
 - 撤销令牌后，旧 `X-Extension-Token` 立即失效（哈希已删除），需重新配对。
 
 `SiteView` 另含 `hasRefreshToken?: boolean`：Bearer 站点存有 refreshToken 时为 true，
-卡片据此显示「调用前会自动刷新」。
+卡片据此显示「调用前会自动刷新」。另含 `adapterId: string`（存储中的 `siteType`
+**原样**回显）与 `adapterMissing: boolean`（该 `siteType` 无已注册适配器时为 true；前端
+据此渲染降级卡，且该站的余额/签到/目录一律 `adapter_missing` 失败）。
 
 ### 站点与视图
 
 ```ts
+type AdapterId = string;   // 开放；内建为 new-api|xingchiapi|one-api|veloera|sub2api|custom
+type SiteType = AdapterId; // 旧名别名
 type CheckinMode = "http_auto" | "browser_assist" | "manual_link" | "none";
 type AuthState = "ok" | "unauthenticated" | "needs_relogin" | "apikey_invalid";
 
@@ -191,7 +213,7 @@ interface Site {
   name: string;
   origin: string;        // https（仅回环允许 http）
   baseUrl: string;       // 与 origin 相同或显式覆盖；远端推送须 https 公网
-  siteType: "new-api" | "xingchiapi" | "one-api" | "veloera" | "sub2api" | "custom";
+  siteType: AdapterId;   // 开放字符串：内建六值或任意已注册插件 id（须匹配 ^[a-z0-9][a-z0-9_-]{1,31}$）
   proto: "openai" | "anthropic" | "gemini";
   checkinMode: CheckinMode;   // 创建默认 manual_link
   deployTarget: "local_only" | "remote_only" | "both"; // 创建时必填
@@ -211,6 +233,8 @@ interface SiteView extends Site {
   catalog?: CatalogView;
   checkin?: CheckinView; // status: ok | manual | fail | none
   remoteEligible: boolean;
+  adapterId: string;         // = site.siteType，原样回显
+  adapterMissing: boolean;   // true：无已注册适配器，该站 fail-closed（adapter_missing）
   bearerAuth: boolean;   // 该 siteType 以 Bearer JWT 鉴权（页面提示用）
   token?: TokenExpiryView; // 仅 Bearer 站点
 }
@@ -226,9 +250,21 @@ interface TokenExpiryView {
 ```
 
 `refreshable` 为 true 时，余额/令牌/dryRun/签到等任一 mgmt 调用都会在请求前检查
-`exp`：剩余 ≤ 120 秒就 `POST` 适配器的刷新接口（xingchiapi 为
+`exp`：剩余时间在**预刷新窗口**内就 `POST` 适配器的刷新接口（xingchiapi 为
 `/api/v1/auth/refresh {refresh_token}`），成功后把新的 `bearerToken` /
-`refreshToken` / `expiresAt` 写回 vault；刷新失败才抛 401 `token_expired`。
+`refreshToken` / `expiresAt` 写回 vault。
+
+- **预刷新窗口** = `min(2h, 令牌自身有效期 exp-iat 的一半)`；`iat` 未知时取 2h，故
+  短寿命 JWT 不会每次调用都刷新。
+- **并发**：进程内按 `siteId` single-flight（同站并发只发一次刷新）；跨进程用数据目录下
+  每站锁 `<dataDir>/locks/refresh-<siteId>.lock` 互斥，拿锁后**先重读 vault**，已被另一方
+  刷新则直接复用、不再发请求。锁有界等待约 5s，超时抛 `refresh_transient`。
+- **分类**：刷新响应 `400/401/403` 且确认 vault 仍是旧 token → 落 `needs_relogin` 并抛
+  401 `token_expired{detail:{status,auth:"rejected"}}`；网络错误 / 5xx / 2xx 不可解析 →
+  抛 `refresh_transient{detail:{status,transient:true}}`（**绝不**标掉登）。
+- **幂等 GET 重放**：余额/令牌/dryRun 等幂等 GET 若在刷新后仍 401，仅**重放该 GET 1 次**；
+  签到 **POST 收到 401 绝不自动重发**。
+
 因此 24h 令牌不会让 `http_auto` 断签，页面文案也从「有效期较短」变为
 「调用前会自动刷新，无需处理」。
 
@@ -239,10 +275,26 @@ interface TokenExpiryView {
 
 - `unauthenticated`：没有 mgmt（例如迁移后只有 `sk-`、从未登录的站），
   需要浏览器/cURL 登录；
-- `needs_relogin`：mgmt 请求返回 401，或 Bearer JWT 已过期且无刷新路径；
-  自动补签跳过；capture 或 parse-curl 成功后自动清除；遇 401 不自动重试；
+- `needs_relogin`：mgmt 请求返回 401，或刷新接口**真拒**（400/401/403）且 vault
+  仍是旧 token；自动补签跳过；capture 或 parse-curl 成功后自动清除；遇 401 不自动重试。
+  **瞬时失败（网络错误 / 5xx）绝不置此标志**（抛 `refresh_transient`）；
 - `apikey_invalid`：模型目录返回 401；只影响远端同步，不触发重新登录；
 - `ok`：有可用 mgmt。
+
+### 适配器与发现（adapter）
+
+- **id 开放**：`AdapterId = string`，`Site.siteType` 接受任意匹配
+  `^[a-z0-9][a-z0-9_-]{1,31}$` 的 id；非法字符 400 `invalid_siteType`。存储中的 id
+  **原样保留**（含未被安装的 id），导入模板同理（不回落 `new-api`）。
+- **解析与 fail-closed**：已注册 id → 其适配器；`undefined`/`custom` → 通用 New-API
+  兼容适配器；**未注册 id → 哨兵**，其任何请求/解析方法抛
+  **409 `adapter_missing`**（「适配器已移除」），余额/签到/目录一律失败；该错误**不**参与
+  `needs_relogin`。重装插件（重新注册该 id）后自动恢复。
+- **两层结构**：`families/<family>/`（共享线协议）与 `plugins/<id>/{index.ts,fixture.json,adapter.test.ts}`；
+  注册表 `registry.ts` 为显式 import 清单。
+- **脚手架**：`bun run adapter:new <id>` 生成三件套并登记（返回 New-API 兼容占位 +
+  可通过单测）；`bun run adapter:remove <id>` 反登记并删除。两者幂等、失败回滚、不覆盖既有。
+- **`verified` 门槛**：只给实测且带脱敏 fixture 的适配器置 `true`。详见 `docs/ADAPTER_SOP.md`。
 
 ### 签到模式与门禁
 

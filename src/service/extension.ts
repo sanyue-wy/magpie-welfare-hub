@@ -134,6 +134,7 @@ export interface ExtensionCapture {
   origin: string;
   cookies: ExtensionCookie[];
   localStorage: Record<string, string>;
+  sessionStorage: Record<string, string>;
 }
 
 const MAX_COOKIES = 100;
@@ -181,7 +182,14 @@ export function normalizeCapture(raw: unknown): ExtensionCapture {
       localStorage[key] = value;
     }
   }
-  return { origin, cookies, localStorage };
+  const sessionStorage: Record<string, string> = {};
+  if (body.sessionStorage && typeof body.sessionStorage === "object") {
+    for (const [key, value] of Object.entries(body.sessionStorage as Record<string, unknown>)) {
+      if (typeof value !== "string" || !key || value.length > MAX_VALUE_LEN) continue;
+      sessionStorage[key] = value;
+    }
+  }
+  return { origin, cookies, localStorage, sessionStorage };
 }
 
 /**
@@ -207,21 +215,38 @@ export function cookieHeaderFor(site: Site, cookies: ExtensionCookie[]): string 
 }
 
 /**
- * Pick the localStorage fields the adapters understand. Only JWT-shaped
+ * Pick the storage fields the adapters understand. Only JWT-shaped
  * `auth_token` values are accepted as bearer tokens; anything else is ignored
- * so a site's unrelated storage cannot become a credential.
+ * so a site's unrelated storage cannot become a credential. When the extension
+ * sends `sessionStorage` too, a session value only *fills* a key that
+ * localStorage did not provide.
  */
-export function localStorageCredential(localStorage: Record<string, string>): {
+export function localStorageCredential(
+  localStorage: Record<string, string>,
+  sessionStorage: Record<string, string> = {},
+): {
   bearerToken?: string;
   refreshToken?: string;
   userId?: string;
 } {
+  const pick = (...keys: string[]): string => {
+    for (const key of keys) {
+      const value = localStorage[key]?.trim();
+      if (value) return value;
+    }
+    for (const key of keys) {
+      const value = sessionStorage[key]?.trim();
+      if (value) return value;
+    }
+    return "";
+  };
+
   const out: { bearerToken?: string; refreshToken?: string; userId?: string } = {};
-  const authToken = localStorage.auth_token?.trim();
+  const authToken = pick("auth_token");
   if (authToken && authToken.split(".").length === 3) out.bearerToken = authToken;
-  const refresh = (localStorage.refresh_token ?? localStorage.refreshToken ?? "").trim();
+  const refresh = pick("refresh_token", "refreshToken");
   if (refresh) out.refreshToken = refresh;
-  const userId = (localStorage.userId ?? localStorage.user_id ?? localStorage.new_api_user ?? "").trim();
+  const userId = pick("userId", "user_id", "new_api_user");
   if (userId) out.userId = userId;
   return out;
 }

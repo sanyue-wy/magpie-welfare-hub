@@ -16,7 +16,7 @@ import type {
   VaultData,
 } from "../shared/types.ts";
 import { readJwtExpiry } from "../shared/jwt.ts";
-import { adapterFor } from "./adapters/index.ts";
+import { adapterFor, isAdapterMissing } from "./adapters/index.ts";
 import { readJson, updateJson, writeJsonAtomic } from "../shared/json.ts";
 import { Vault } from "../shared/vault.ts";
 import { dayKey } from "../shared/time.ts";
@@ -25,7 +25,6 @@ import {
   DEPLOY_TARGET_SET,
   ID_RE,
   PROTO_SET,
-  SITE_TYPE_SET,
   isPlainObject,
   normalizeCheckinMode,
   normalizeOrigin,
@@ -286,6 +285,8 @@ export class SiteStore {
         dryRunOkToday: record?.status === "dry" || record?.dryOk === true,
       },
       remoteEligible: false,
+      adapterId: site.siteType,
+      adapterMissing: isAdapterMissing(site.siteType),
       bearerAuth,
       ...(token ? { token } : {}),
       // Drives the card hint: a stored refresh token means the 24h access token
@@ -399,11 +400,13 @@ export class SiteStore {
     }
 
     const proto = pick<Proto>(body.proto ?? existing?.proto ?? "openai", PROTO_SET, "proto");
-    const siteType = pick<SiteType>(
-      body.siteType ?? existing?.siteType ?? "new-api",
-      SITE_TYPE_SET,
-      "siteType",
-    );
+    // `siteType` is an open adapter id: any `ID_RE`-valid string is accepted so
+    // a template can reference a plugin that is not installed yet (it will be
+    // fail-closed until the plugin is registered). Illegal characters still 400.
+    const siteType = String(body.siteType ?? existing?.siteType ?? "new-api").trim();
+    if (!ID_RE.test(siteType)) {
+      throw new ApiError(400, "invalid_siteType", `siteType 取值非法：${siteType}`);
+    }
     const checkinMode = normalizeCheckinMode(
       body.checkinMode ?? existing?.checkinMode ?? "manual_link",
     ) as CheckinMode;
@@ -505,9 +508,11 @@ export class SiteStore {
         continue;
       }
       const proto = PROTO_SET.has(String(raw.proto)) ? (String(raw.proto) as Proto) : "openai";
-      const siteType = SITE_TYPE_SET.has(String(raw.siteType))
-        ? (String(raw.siteType) as SiteType)
-        : "new-api";
+      // Preserve any `ID_RE`-valid id, including one whose adapter is not
+      // installed: the site imports fail-closed and recovers when the plugin is
+      // added, instead of being silently retyped to `new-api`.
+      const rawSiteType = String(raw.siteType ?? "").trim();
+      const siteType = ID_RE.test(rawSiteType) ? rawSiteType : "new-api";
       const deployTarget: DeployTarget = DEPLOY_TARGET_SET.has(String(raw.deployTarget))
         ? (String(raw.deployTarget) as DeployTarget)
         : "local_only";

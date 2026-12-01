@@ -1,7 +1,7 @@
 // @bun
 // src/service/app.ts
 import { createHash as createHash3, randomBytes as randomBytes3, timingSafeEqual as timingSafeEqual2 } from "crypto";
-import { readFile as readFile7, access as access4 } from "fs/promises";
+import { readFile as readFile7, access as access4, unlink as unlink4 } from "fs/promises";
 import { join as join4, resolve, sep } from "path";
 
 // src/shared/json.ts
@@ -79,7 +79,8 @@ var SECRET_PATTERNS = [
   [/\b(New-Api-User\s*[:=]\s*)([^\s,;"']+)/gi, "$1***"],
   [/\b(X-Welfare-Token\s*[:=]\s*)([^\s,;"']+)/gi, "$1***"],
   [/\b(X-Plugin-Token\s*[:=]\s*)([^\s,;"']+)/gi, "$1***"],
-  [/(["'](?:apiKey|api_key|key|token|bearerToken|refreshToken|cookie|password)["']\s*:\s*")([^"]*)(")/gi, "$1***$3"]
+  [/\b(refresh_token|access_token|auth_token|id_token)(\s*[:=]\s*)(["']?)([^\s,;"'&}\]]+)(["']?)/gi, "$1$2***"],
+  [/(["'](?:apiKey|api_key|key|token|bearerToken|accessToken|access_token|auth_token|refreshToken|refresh_token|id_token|cookie|password)["']\s*:\s*")([^"]*)(")/gi, "$1***$3"]
 ];
 function redact(input) {
   let text = typeof input === "string" ? input : safeStringify(input);
@@ -97,7 +98,7 @@ function redactDeep(value, depth = 0) {
   if (value && typeof value === "object") {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (/^(apiKey|api_key|key|token|bearerToken|refreshToken|cookie|password|authorization)$/i.test(k)) {
+      if (/^(apiKey|api_key|key|token|bearerToken|accessToken|access_token|auth_token|refreshToken|refresh_token|id_token|cookie|password|authorization)$/i.test(k)) {
         out[k] = "***";
       } else
         out[k] = redactDeep(v, depth + 1);
@@ -194,6 +195,9 @@ function pathsFor(dataDir) {
     aclMarker: join(dataDir, ".acl-ok"),
     sessions: join(dataDir, "sessions.json")
   };
+}
+function refreshLockPath(paths, siteId) {
+  return join(paths.dataDir, "locks", `refresh-${siteId}.lock`);
 }
 function currentWindowsUser() {
   try {
@@ -882,8 +886,14 @@ function detectSelfCheckin(parsed, today) {
   return dates.some((v) => typeof v === "string" && v.slice(0, 10) === today);
 }
 
-// src/service/adapters/new-api.ts
+// src/service/adapters/families/new-api/index.ts
 var DEFAULT_QUOTA_PER_USD = 500000;
+var NEW_API_MARKERS = [
+  "quota_per_unit",
+  "display_in_currency",
+  "turnstile_check",
+  "checkin_enabled"
+];
 function apiKeyHeaders(site, key) {
   const headers = {
     Accept: "application/json",
@@ -910,8 +920,13 @@ function credentialHeaders(site, cred) {
 }
 var newApiAdapter = {
   id: "new-api",
+  explicitIds: ["new-api", "new_api", "newapi"],
   verified: true,
   bearerAuth: false,
+  match(snapshot) {
+    const data = snapshot.data;
+    return !!data && NEW_API_MARKERS.some((key) => data[key] !== undefined);
+  },
   headers: credentialHeaders,
   selfUrl: (site) => `${site.origin}/api/user/self`,
   parseBalance(site, parsed) {
@@ -953,8 +968,25 @@ var newApiAdapter = {
   statusUrl: (site) => `${site.origin}/api/user/self`,
   checkedInToday: detectSelfCheckin
 };
+function deriveFamily(id, extra = {}) {
+  const { explicitIds = [], match, ...rest } = extra;
+  return { ...newApiAdapter, id, verified: false, explicitIds, match, ...rest };
+}
+function hasOneApiMarkers(snapshot) {
+  const data = snapshot.data;
+  return !!data && (data.version !== undefined || data.start_time !== undefined);
+}
 
-// src/service/adapters/xingchiapi.ts
+// src/service/adapters/families/sub2api/index.ts
+var sub2apiAdapter = deriveFamily("sub2api", {
+  explicitIds: ["sub2api"],
+  match(snapshot) {
+    const data = snapshot.data;
+    return !!data && (data.sub2api === true || data.sub2api_oauth !== undefined);
+  }
+});
+
+// src/service/adapters/plugins/xingchiapi/index.ts
 function envelopeOk(parsed) {
   if (!parsed || typeof parsed !== "object")
     return false;
@@ -971,10 +1003,17 @@ function envelopeReason(parsed) {
 function bearerHeaders(token) {
   return { Accept: "application/json", Authorization: `Bearer ${token}` };
 }
+function hasSetupShape(data) {
+  return !!data && data.needs_setup !== undefined && data.step !== undefined;
+}
 var xingchiapiAdapter = {
   id: "xingchiapi",
+  explicitIds: ["xingchiapi"],
   verified: true,
   bearerAuth: true,
+  match(snapshot) {
+    return hasSetupShape(snapshot.setup) || hasSetupShape(snapshot.data);
+  },
   headers(site, cred) {
     if (cred.kind === "mgmt") {
       const token = cred.mgmt.bearerToken || cred.mgmt.accessToken;
@@ -1047,25 +1086,80 @@ var xingchiapiAdapter = {
         ...Number.isFinite(Number(data?.expires_in)) ? { expiresIn: Number(data.expires_in) } : {}
       };
     }
+  },
+  captureHints() {
+    return {
+      storage: [
+        { area: "local", path: "auth_token", as: "bearer" },
+        { area: "local", path: "refresh_token", as: "refresh" }
+      ],
+      cookies: []
+    };
   }
 };
 
-// src/service/adapters/index.ts
-var REGISTRY = {
-  "new-api": newApiAdapter,
-  xingchiapi: xingchiapiAdapter,
-  "one-api": { ...newApiAdapter, id: "one-api", verified: false },
-  veloera: { ...newApiAdapter, id: "veloera", verified: false },
-  sub2api: { ...newApiAdapter, id: "sub2api", verified: false },
-  custom: { ...newApiAdapter, id: "custom", verified: false }
-};
-function adapterFor(siteType) {
-  return REGISTRY[siteType ?? "custom"] ?? REGISTRY.custom;
+// src/service/adapters/sentinel.ts
+var MISSING_ADAPTER_ID = "@missing";
+function fail() {
+  throw new ApiError(409, "adapter_missing", "\u8BE5\u7AD9\u70B9\u7684\u9002\u914D\u5668\u5DF2\u79FB\u9664\uFF0C\u65E0\u6CD5\u6267\u884C\uFF1B\u8BF7\u5B89\u88C5\u5BF9\u5E94\u63D2\u4EF6\u540E\u91CD\u8BD5");
 }
-function isBearerSite(siteType) {
-  return adapterFor(siteType).bearerAuth;
+var missingAdapter = {
+  id: MISSING_ADAPTER_ID,
+  verified: false,
+  bearerAuth: false,
+  headers: fail,
+  selfUrl: fail,
+  parseBalance: fail,
+  tokensUrl: fail,
+  parseTokens: fail,
+  tokenKeyUrl: fail,
+  parseTokenKey: fail,
+  checkinUrl: fail,
+  parseCheckin: fail,
+  statusUrl: fail,
+  checkedInToday: fail
+};
+function isUnresolvedAdapter(adapter) {
+  return adapter.id === MISSING_ADAPTER_ID;
 }
 
+// src/service/adapters/registry.ts
+var PLUGIN_ADAPTERS = [];
+var oneApiAdapter = deriveFamily("one-api", {
+  explicitIds: ["one-api", "one_api", "oneapi"],
+  match: hasOneApiMarkers
+});
+var veloeraAdapter = deriveFamily("veloera", {
+  explicitIds: ["veloera"],
+  match: (snapshot) => {
+    const data = snapshot.data;
+    return !!data && (data.veloera === true || data.veloera_checkin_enabled !== undefined);
+  }
+});
+var BUILTINS = [
+  xingchiapiAdapter,
+  ...PLUGIN_ADAPTERS,
+  veloeraAdapter,
+  sub2apiAdapter,
+  newApiAdapter,
+  oneApiAdapter
+];
+var customAdapter = deriveFamily("custom");
+var BY_ID = Object.fromEntries([...BUILTINS, customAdapter].map((adapter) => [adapter.id, adapter]));
+function registryAdapters() {
+  return BUILTINS;
+}
+function adapterFor(id) {
+  if (id === undefined || id === "custom")
+    return customAdapter;
+  return Object.hasOwn(BY_ID, id) ? BY_ID[id] : missingAdapter;
+}
+function isAdapterMissing(id) {
+  return isUnresolvedAdapter(adapterFor(id));
+}
+function isBearerSite(id) {
+  return adapterFor(id).bearerAuth;
+}
 // src/service/store.ts
 class ApiError extends Error {
   status;
@@ -1287,6 +1381,8 @@ class SiteStore {
         dryRunOkToday: record?.status === "dry" || record?.dryOk === true
       },
       remoteEligible: false,
+      adapterId: site.siteType,
+      adapterMissing: isAdapterMissing(site.siteType),
       bearerAuth,
       ...token ? { token } : {},
       ...bearerAuth && credentials.mgmt?.refreshToken ? { hasRefreshToken: true } : {}
@@ -1379,7 +1475,10 @@ class SiteStore {
       throw new ApiError(400, "invalid_base_url", `baseUrl \u65E0\u6548\uFF1A${baseParsed.issue ?? "\u7F3A\u5C11 baseUrl"}`);
     }
     const proto = pick(body.proto ?? existing?.proto ?? "openai", PROTO_SET, "proto");
-    const siteType = pick(body.siteType ?? existing?.siteType ?? "new-api", SITE_TYPE_SET, "siteType");
+    const siteType = String(body.siteType ?? existing?.siteType ?? "new-api").trim();
+    if (!ID_RE.test(siteType)) {
+      throw new ApiError(400, "invalid_siteType", `siteType \u53D6\u503C\u975E\u6CD5\uFF1A${siteType}`);
+    }
     const checkinMode = normalizeCheckinMode(body.checkinMode ?? existing?.checkinMode ?? "manual_link");
     const deployTarget = pick(body.deployTarget ?? existing?.deployTarget ?? "local_only", DEPLOY_TARGET_SET, "deployTarget");
     const remoteIdRaw = body.remoteId ?? existing?.remoteId ?? REMOTE_ID_MAP[id] ?? id;
@@ -1480,7 +1579,8 @@ class SiteStore {
         continue;
       }
       const proto = PROTO_SET.has(String(raw.proto)) ? String(raw.proto) : "openai";
-      const siteType = SITE_TYPE_SET.has(String(raw.siteType)) ? String(raw.siteType) : "new-api";
+      const rawSiteType = String(raw.siteType ?? "").trim();
+      const siteType = ID_RE.test(rawSiteType) ? rawSiteType : "new-api";
       const deployTarget = DEPLOY_TARGET_SET.has(String(raw.deployTarget)) ? String(raw.deployTarget) : "local_only";
       if (deployTarget === "both") {
         report.skipped.push(`${id}: deployTarget=both \u987B\u4EBA\u5DE5\u786E\u8BA4\uFF0C\u5BFC\u5165\u4E0D\u81EA\u52A8\u91C7\u7528`);
@@ -1771,10 +1871,18 @@ function parseJsonBody(body) {
     return null;
   }
 }
-
 // src/service/checkin.ts
-var REFRESH_BEFORE_MS = 120000;
-async function freshCredential(ctx, site, cred) {
+var REFRESH_BEFORE_MS = 2 * 60 * 60 * 1000;
+var REFRESH_LOCK_WAIT_MS = 5000;
+var REFRESH_LOCK_STALE_MS = 60000;
+var refreshInFlight = new Map;
+function refreshWindowMs(token, now) {
+  const { lifetimeSec } = readJwtExpiry(token, now);
+  if (lifetimeSec && lifetimeSec > 0)
+    return Math.min(REFRESH_BEFORE_MS, lifetimeSec * 1000 / 2);
+  return REFRESH_BEFORE_MS;
+}
+async function freshCredential(ctx, site, cred, force = false) {
   if (cred.kind !== "mgmt")
     return cred;
   const adapter = adapterFor(site.siteType);
@@ -1783,42 +1891,109 @@ async function freshCredential(ctx, site, cred) {
   const token = mgmt.bearerToken || mgmt.accessToken;
   if (!refresh || !mgmt.refreshToken || !token)
     return cred;
-  const { remainingSec } = readJwtExpiry(token, ctx.now());
-  if (remainingSec === null || remainingSec * 1000 > REFRESH_BEFORE_MS)
-    return cred;
-  const outcome = await httpRequest(refresh.url(site), {
-    fetchImpl: ctx.fetchImpl,
-    method: "POST",
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: refresh.body(mgmt.refreshToken)
-  });
-  const parsed = parseJsonBody(outcome.body);
-  const next = outcome.ok ? refresh.parse(parsed) : null;
-  if (!next) {
-    ctx.logger.warn("auth.refresh", `\u7AD9\u70B9 ${site.id} \u4EE4\u724C\u5237\u65B0\u5931\u8D25\uFF0C\u9700\u8981\u91CD\u65B0\u767B\u5F55`, site.id);
-    throw new ApiError(401, "token_expired", "\u7AD9\u70B9\u4EE4\u724C\u5DF2\u8FC7\u671F\uFF0C\u4E14\u5237\u65B0\u5931\u8D25\uFF1B\u8BF7\u91CD\u65B0\u767B\u5F55\u6216\u7C98\u8D34\u65B0\u7684 cURL", {
-      status: outcome.status
-    });
+  if (!force) {
+    const { remainingSec } = readJwtExpiry(token, ctx.now());
+    if (remainingSec === null || remainingSec * 1000 > refreshWindowMs(token, ctx.now()))
+      return cred;
   }
-  const expiresAt = readJwtExpiry(next.bearerToken, ctx.now()).expMs;
-  await ctx.store.update(site.id, {
-    mgmt: {
-      bearerToken: next.bearerToken,
-      refreshToken: next.refreshToken ?? mgmt.refreshToken,
-      ...expiresAt ? { expiresAt } : {}
-    }
-  });
-  ctx.logger.info("auth.refresh", `\u7AD9\u70B9 ${site.id} \u5DF2\u5237\u65B0 Bearer \u4EE4\u724C`, site.id);
+  const key = `${ctx.paths.dataDir}::${site.id}`;
+  let pending = refreshInFlight.get(key);
+  if (!pending) {
+    pending = doRefresh(ctx, site, refresh, mgmt).finally(() => refreshInFlight.delete(key));
+    refreshInFlight.set(key, pending);
+  }
+  const next = await pending;
   return {
     kind: "mgmt",
     mgmt: {
       ...mgmt,
       bearerToken: next.bearerToken,
       refreshToken: next.refreshToken ?? mgmt.refreshToken,
-      ...expiresAt ? { expiresAt } : {}
+      ...next.expiresAt ? { expiresAt: next.expiresAt } : {}
     }
   };
+}
+async function doRefresh(ctx, site, refresh, mgmt) {
+  const lock = await acquireRefreshLock(ctx, site.id);
+  try {
+    const reused = await reuseIfRefreshed(ctx, site, mgmt);
+    if (reused)
+      return reused;
+    const outcome = await httpRequest(refresh.url(site), {
+      fetchImpl: ctx.fetchImpl,
+      method: "POST",
+      timeoutMs: ctx.settings.checkinTimeoutMs,
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: refresh.body(mgmt.refreshToken)
+    });
+    const parsed = parseJsonBody(outcome.body);
+    const next = outcome.ok ? refresh.parse(parsed) : null;
+    if (!next) {
+      const status = outcome.status;
+      if (status === 400 || status === 401 || status === 403) {
+        const again = await reuseIfRefreshed(ctx, site, mgmt);
+        if (again)
+          return again;
+        await ctx.store.markAuth(site.id, "needs_relogin").catch(() => {});
+        ctx.logger.warn("auth.refresh", `\u7AD9\u70B9 ${site.id} \u4EE4\u724C\u5237\u65B0\u88AB\u62D2\uFF08HTTP ${status}\uFF09\uFF0C\u9700\u91CD\u65B0\u767B\u5F55`, site.id);
+        throw new ApiError(401, "token_expired", "\u7AD9\u70B9\u4EE4\u724C\u5DF2\u8FC7\u671F\uFF0C\u4E14\u5237\u65B0\u5931\u8D25\uFF1B\u8BF7\u91CD\u65B0\u767B\u5F55\u6216\u7C98\u8D34\u65B0\u7684 cURL", {
+          status,
+          auth: "rejected"
+        });
+      }
+      ctx.logger.warn("auth.refresh", `\u7AD9\u70B9 ${site.id} \u4EE4\u724C\u5237\u65B0\u6682\u65F6\u5931\u8D25\uFF08HTTP ${status}\uFF09`, site.id);
+      throw new ApiError(status === 0 ? 503 : 502, "refresh_transient", "\u7AD9\u70B9\u4EE4\u724C\u5237\u65B0\u6682\u65F6\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5", { status, transient: true });
+    }
+    const expiresAt = readJwtExpiry(next.bearerToken, ctx.now()).expMs;
+    const refreshToken = next.refreshToken ?? mgmt.refreshToken;
+    await ctx.store.update(site.id, {
+      mgmt: {
+        bearerToken: next.bearerToken,
+        refreshToken,
+        ...expiresAt ? { expiresAt } : {}
+      }
+    });
+    ctx.logger.info("auth.refresh", `\u7AD9\u70B9 ${site.id} \u5DF2\u5237\u65B0 Bearer \u4EE4\u724C`, site.id);
+    return {
+      bearerToken: next.bearerToken,
+      ...refreshToken ? { refreshToken } : {},
+      ...expiresAt ? { expiresAt } : {}
+    };
+  } finally {
+    await lock.release();
+  }
+}
+async function reuseIfRefreshed(ctx, site, mgmt) {
+  const current = await ctx.store.credential(site.id).catch(() => null);
+  const fresh = current?.mgmt;
+  const oldToken = mgmt.bearerToken || mgmt.accessToken;
+  const newToken = fresh?.bearerToken || fresh?.accessToken;
+  if (!newToken || newToken === oldToken)
+    return null;
+  return {
+    bearerToken: newToken,
+    ...fresh?.refreshToken ? { refreshToken: fresh.refreshToken } : {},
+    ...fresh?.expiresAt ? { expiresAt: fresh.expiresAt } : {}
+  };
+}
+async function acquireRefreshLock(ctx, siteId) {
+  const path = refreshLockPath(ctx.paths, siteId);
+  const deadline = ctx.now() + REFRESH_LOCK_WAIT_MS;
+  const maxAttempts = Math.ceil(REFRESH_LOCK_WAIT_MS / 150) + 1;
+  for (let attempt = 1;; attempt++) {
+    const handle = await acquireCheckinLock(path, { now: ctx.now, staleMs: REFRESH_LOCK_STALE_MS });
+    if (handle)
+      return handle;
+    if (ctx.now() >= deadline || attempt >= maxAttempts) {
+      throw new ApiError(503, "refresh_transient", "\u53E6\u4E00\u4E2A\u8FDB\u7A0B\u6B63\u5728\u5237\u65B0\u8BE5\u7AD9\u70B9\u4EE4\u724C\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5", {
+        transient: true
+      });
+    }
+    await sleep(150);
+  }
+}
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 async function fetchSelf(ctx, site, cred) {
   const adapter = adapterFor(site.siteType);
@@ -1831,7 +2006,11 @@ async function fetchSelf(ctx, site, cred) {
 }
 async function getBalance(ctx, site, cred) {
   cred = await freshCredential(ctx, site, cred);
-  const { outcome, json } = await fetchSelf(ctx, site, cred);
+  let { outcome, json } = await fetchSelf(ctx, site, cred);
+  if (outcome.status === 401) {
+    cred = await freshCredential(ctx, site, cred, true);
+    ({ outcome, json } = await fetchSelf(ctx, site, cred));
+  }
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
     throw new ApiError(502, "balance_failed", diag ?? `\u4F59\u989D\u63A5\u53E3\u8FD4\u56DE ${outcome.status}`, {
@@ -1849,11 +2028,16 @@ async function getBalance(ctx, site, cred) {
 async function getTokens(ctx, site, cred) {
   cred = await freshCredential(ctx, site, cred);
   const adapter = adapterFor(site.siteType);
-  const outcome = await httpRequest(adapter.tokensUrl(site), {
+  const send = (c) => httpRequest(adapter.tokensUrl(site), {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, cred)
+    headers: adapter.headers(site, c)
   });
+  let outcome = await send(cred);
+  if (outcome.status === 401) {
+    cred = await freshCredential(ctx, site, cred, true);
+    outcome = await send(cred);
+  }
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
     throw new ApiError(502, "tokens_failed", diag ?? `Token \u63A5\u53E3\u8FD4\u56DE ${outcome.status}`, {
@@ -1867,11 +2051,16 @@ async function getTokenKey(ctx, site, cred, tokenId) {
     throw new ApiError(400, "token_id_invalid", "tokenId \u5FC5\u987B\u662F\u6570\u5B57");
   cred = await freshCredential(ctx, site, cred);
   const adapter = adapterFor(site.siteType);
-  const outcome = await httpRequest(adapter.tokenKeyUrl(site, tokenId), {
+  const send = (c) => httpRequest(adapter.tokenKeyUrl(site, tokenId), {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, cred)
+    headers: adapter.headers(site, c)
   });
+  let outcome = await send(cred);
+  if (outcome.status === 401) {
+    cred = await freshCredential(ctx, site, cred, true);
+    outcome = await send(cred);
+  }
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
     throw new ApiError(502, "token_key_failed", diag ?? `Token \u8BE6\u60C5\u63A5\u53E3\u8FD4\u56DE ${outcome.status}`, {
@@ -1888,7 +2077,11 @@ async function dryRunSite(ctx, site) {
 }
 async function dryRunWithCredential(ctx, site, cred) {
   cred = await freshCredential(ctx, site, cred);
-  const { outcome } = await fetchSelf(ctx, site, cred);
+  let { outcome } = await fetchSelf(ctx, site, cred);
+  if (outcome.status === 401) {
+    cred = await freshCredential(ctx, site, cred, true);
+    ({ outcome } = await fetchSelf(ctx, site, cred));
+  }
   const diag = diagnostic(outcome);
   const today = dayKey(ctx.now());
   if (!outcome.ok || diag) {
@@ -3749,15 +3942,17 @@ var DEFAULT_CHECKIN_PATHS = {
   sub2api: "/api/user/checkin",
   custom: "/api/user/sign_in"
 };
+var FALLBACK_CHECKIN_PATH = "/api/user/sign_in";
 var MAX_NAME_LENGTH = 80;
 var MAX_PAGE_LENGTH = 200;
 var MAX_BODY_BYTES = 1048576;
-var NEW_API_MARKERS = ["quota_per_unit", "display_in_currency", "turnstile_check", "checkin_enabled"];
+var DISCOVERY_BUDGET = 2;
 async function discoverSite(ctx, rawOrigin) {
   const origin = validateOrigin(rawOrigin);
   await assertPublicResolution(origin, ctx.resolveHost ?? defaultResolve);
   const base = defaultDiscovery(origin);
   const warnings = base.warnings;
+  const snapshot = { origin, status: "unreachable", httpStatus: 0, data: null, setup: null };
   const outcome = await httpRequest(`${origin}/api/status`, {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings?.checkinTimeoutMs ?? 15000,
@@ -3772,20 +3967,28 @@ async function discoverSite(ctx, rawOrigin) {
     timedOut: false,
     error: String(err?.message ?? err)
   }));
+  snapshot.httpStatus = outcome.status;
   if (!outcome.ok) {
     if (outcome.status === 404) {
-      const probe = await probeSetupStatus(ctx, origin);
-      if (probe) {
-        warnings.push(`${origin}/api/status \u4E0D\u5B58\u5728\uFF0C\u5DF2\u6309 /setup/status \u8BC6\u522B\u4E3A xingchiapi`);
-        return {
-          ...defaultDiscovery(origin),
-          siteType: "xingchiapi",
-          checkinMode: "manual_link",
-          checkinPath: DEFAULT_CHECKIN_PATHS.xingchiapi,
-          checkinPage: "/dashboard",
-          warnings
-        };
-      }
+      snapshot.status = "missing";
+      if (DISCOVERY_BUDGET >= 2)
+        snapshot.setup = await probeSetupStatus(ctx, origin);
+    } else if (outcome.redirected) {
+      snapshot.status = "redirected";
+    } else if (outcome.status !== 0) {
+      snapshot.status = "unparseable";
+    }
+    const detected = detect(snapshot);
+    if (detected === "xingchiapi") {
+      warnings.push(`${origin}/api/status \u4E0D\u5B58\u5728\uFF0C\u5DF2\u6309 /setup/status \u8BC6\u522B\u4E3A xingchiapi`);
+      return {
+        ...defaultDiscovery(origin),
+        siteType: "xingchiapi",
+        checkinMode: "manual_link",
+        checkinPath: DEFAULT_CHECKIN_PATHS.xingchiapi,
+        checkinPage: "/dashboard",
+        warnings
+      };
     }
     if (outcome.status === 0) {
       warnings.push(outcome.timedOut ? `\u8BBF\u95EE ${origin}/api/status \u8D85\u65F6\uFF0C\u5DF2\u6309 custom \u5904\u7406` : `\u65E0\u6CD5\u8BBF\u95EE ${origin}/api/status\uFF0C\u5DF2\u6309 custom \u5904\u7406`);
@@ -3796,13 +3999,15 @@ async function discoverSite(ctx, rawOrigin) {
     }
     return base;
   }
-  const parsed = parseJsonBody(outcome.body);
-  const data = extractStatusData(parsed);
+  const data = extractStatusData(parseJsonBody(outcome.body));
   if (!data) {
+    snapshot.status = "unparseable";
     warnings.push(`${origin}/api/status \u672A\u8FD4\u56DE\u53EF\u8BC6\u522B\u7684 JSON\uFF08\u53EF\u80FD\u662F HTML \u6216\u767B\u5F55\u9875\uFF09\uFF0C\u5DF2\u6309 custom \u5904\u7406`);
     return base;
   }
-  const siteType = detectSiteType(data);
+  snapshot.status = "ok";
+  snapshot.data = data;
+  const siteType = detect(snapshot);
   if (siteType === "custom") {
     warnings.push("\u672A\u80FD\u4ECE /api/status \u8BC6\u522B\u7AD9\u70B9\u7C7B\u578B\uFF0C\u5DF2\u6309 custom \u5904\u7406");
   }
@@ -3815,7 +4020,7 @@ async function discoverSite(ctx, rawOrigin) {
     proto: detectProto(data),
     quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? DEFAULT_QUOTA_PER_USD2,
     checkinMode,
-    checkinPath: DEFAULT_CHECKIN_PATHS[siteType],
+    checkinPath: DEFAULT_CHECKIN_PATHS[siteType] ?? FALLBACK_CHECKIN_PATH,
     checkinPage: siteType === "xingchiapi" ? "/dashboard" : sanitizeCheckinPage(data.checkin_page),
     loginMethods: detectLoginMethods(data),
     turnstile,
@@ -3889,28 +4094,20 @@ function extractStatusData(parsed) {
     return parsed.data;
   return parsed;
 }
-function detectSiteType(data) {
+function detect(snapshot) {
+  const adapters = registryAdapters();
+  const data = snapshot.data ?? {};
   const explicit = lowerString(data.site_type ?? data.siteType ?? data.system_type ?? data.backend_type);
-  if (explicit === "xingchiapi")
-    return "xingchiapi";
-  if (explicit === "veloera")
-    return "veloera";
-  if (explicit === "sub2api")
-    return "sub2api";
-  if (explicit === "one-api" || explicit === "one_api" || explicit === "oneapi")
-    return "one-api";
-  if (explicit === "new-api" || explicit === "new_api" || explicit === "newapi")
-    return "new-api";
-  if (data.needs_setup !== undefined && data.step !== undefined)
-    return "xingchiapi";
-  if (data.veloera === true || data.veloera_checkin_enabled !== undefined)
-    return "veloera";
-  if (data.sub2api === true || data.sub2api_oauth !== undefined)
-    return "sub2api";
-  if (NEW_API_MARKERS.some((key) => data[key] !== undefined))
-    return "new-api";
-  if (data.version !== undefined || data.start_time !== undefined)
-    return "one-api";
+  if (explicit) {
+    for (const adapter of adapters) {
+      if (adapter.explicitIds?.includes(explicit))
+        return adapter.id;
+    }
+  }
+  for (const adapter of adapters) {
+    if (adapter.match?.(snapshot))
+      return adapter.id;
+  }
   return "custom";
 }
 function detectProto(data) {
@@ -4085,6 +4282,15 @@ class SessionStore {
   }
 }
 
+// src/service/capture-hints.ts
+function captureHintsFor(site) {
+  const hints = adapterFor(site.siteType).captureHints?.(site) ?? { storage: [], cookies: [] };
+  return { origin: site.origin, storage: hints.storage, cookies: hints.cookies };
+}
+function emptyCaptureHints(origin) {
+  return { origin, storage: [], cookies: [] };
+}
+
 // src/service/extension.ts
 import { createHash as createHash2, randomBytes as randomBytes2, randomInt, timingSafeEqual } from "crypto";
 var PAIR_CODE_TTL_MS = 5 * 60000;
@@ -4194,7 +4400,15 @@ function normalizeCapture(raw) {
       localStorage[key] = value;
     }
   }
-  return { origin, cookies, localStorage };
+  const sessionStorage = {};
+  if (body.sessionStorage && typeof body.sessionStorage === "object") {
+    for (const [key, value] of Object.entries(body.sessionStorage)) {
+      if (typeof value !== "string" || !key || value.length > MAX_VALUE_LEN)
+        continue;
+      sessionStorage[key] = value;
+    }
+  }
+  return { origin, cookies, localStorage, sessionStorage };
 }
 function cookieHeaderFor(site, cookies) {
   let host = "";
@@ -4215,15 +4429,28 @@ function cookieHeaderFor(site, cookies) {
   }
   return pairs.join("; ");
 }
-function localStorageCredential(localStorage) {
+function localStorageCredential(localStorage, sessionStorage = {}) {
+  const pick = (...keys) => {
+    for (const key of keys) {
+      const value = localStorage[key]?.trim();
+      if (value)
+        return value;
+    }
+    for (const key of keys) {
+      const value = sessionStorage[key]?.trim();
+      if (value)
+        return value;
+    }
+    return "";
+  };
   const out = {};
-  const authToken = localStorage.auth_token?.trim();
+  const authToken = pick("auth_token");
   if (authToken && authToken.split(".").length === 3)
     out.bearerToken = authToken;
-  const refresh = (localStorage.refresh_token ?? localStorage.refreshToken ?? "").trim();
+  const refresh = pick("refresh_token", "refreshToken");
   if (refresh)
     out.refreshToken = refresh;
-  const userId = (localStorage.userId ?? localStorage.user_id ?? localStorage.new_api_user ?? "").trim();
+  const userId = pick("userId", "user_id", "new_api_user");
   if (userId)
     out.userId = userId;
   return out;
@@ -4371,7 +4598,9 @@ var AUTH_COOKIE_NAMES = {
   custom: ["session"]
 };
 function authCookieNames(siteType) {
-  return AUTH_COOKIE_NAMES[siteType ?? "custom"] ?? AUTH_COOKIE_NAMES.custom;
+  if (siteType === undefined)
+    return AUTH_COOKIE_NAMES.custom;
+  return Object.hasOwn(AUTH_COOKIE_NAMES, siteType) ? AUTH_COOKIE_NAMES[siteType] : [];
 }
 var LOCK_GRACE_MS = 3000;
 var LOCK_RETRY_MS = 300;
@@ -4700,7 +4929,8 @@ var SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 var EXTENSION_TOKEN_PATHS = new Set([
   "/api/extension/pair",
   "/api/extension/sites",
-  "/api/extension/capture"
+  "/api/extension/capture",
+  "/api/extension/capture-hints"
 ]);
 var MAX_PAIR_TRIES = 8;
 async function createApp(opts = {}) {
@@ -4874,6 +5104,8 @@ async function createApp(opts = {}) {
   async function markAuthFailure(siteId, err) {
     if (!(err instanceof ApiError))
       return;
+    if (err.code === "refresh_transient" || err.detail?.transient === true)
+      return;
     const upstream = Number(err.detail?.status ?? 0);
     if (upstream !== 401 && upstream !== 403)
       return;
@@ -4965,6 +5197,24 @@ async function createApp(opts = {}) {
       const sites = await store.list();
       return jsonResponse({ sites: sites.map((s) => ({ id: s.id, name: s.name, origin: s.origin })) }, headers);
     }
+    if (path === "/api/extension/capture-hints" && method === "GET") {
+      const raw = new URL(request.url).searchParams.get("origin") ?? "";
+      if (!raw) {
+        return jsonError(400, "capture_origin_required", "\u7F3A\u5C11 origin \u67E5\u8BE2\u53C2\u6570", undefined, headers);
+      }
+      let target;
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+          throw new Error("bad");
+        target = parsed.origin;
+      } catch {
+        return jsonError(400, "capture_origin_invalid", "origin \u67E5\u8BE2\u53C2\u6570\u65E0\u6548", undefined, headers);
+      }
+      const sites = await store.list();
+      const known = sites.find((s) => s.origin === target);
+      return jsonResponse(known ? captureHintsFor(known) : emptyCaptureHints(target), headers);
+    }
     if (path === "/api/extension/capture" && method === "POST") {
       const body = await readBody(request);
       const capture = normalizeCapture(body);
@@ -4983,7 +5233,7 @@ async function createApp(opts = {}) {
       const sites = await store.list();
       const existing = sites.find((s) => s.origin === captureOrigin);
       const cookie = cookieHeaderFor({ origin: captureOrigin }, capture.cookies);
-      const storage = localStorageCredential(capture.localStorage);
+      const storage = localStorageCredential(capture.localStorage, capture.sessionStorage);
       if (!existing) {
         const slug = slugFromOrigin(captureOrigin);
         const draftId = sites.some((s) => s.id === slug) ? `${slug}-${randomBytes3(2).toString("hex")}` : slug;
@@ -5299,6 +5549,7 @@ async function createApp(opts = {}) {
         if (!site)
           return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
         await store.remove(id);
+        await unlink4(refreshLockPath(paths, id)).catch(() => {});
         return jsonResponse({ ok: true, id }, headers);
       }
       if (sub === "checkin" && parts[4] === undefined && method === "POST") {

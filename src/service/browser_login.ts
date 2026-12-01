@@ -224,7 +224,7 @@ interface CookieRow {
  * Login cookies per backend. A host that only has `cf_clearance` (or similar
  * anti-bot cookies) is *not* logged in, even though it has rows in the store.
  */
-const AUTH_COOKIE_NAMES: Record<SiteType, string[]> = {
+const AUTH_COOKIE_NAMES: Record<string, string[]> = {
   "new-api": ["session"],
   xingchiapi: [],
   "one-api": ["session"],
@@ -234,7 +234,9 @@ const AUTH_COOKIE_NAMES: Record<SiteType, string[]> = {
 };
 
 export function authCookieNames(siteType: SiteType | undefined): string[] {
-  return AUTH_COOKIE_NAMES[siteType ?? "custom"] ?? AUTH_COOKIE_NAMES.custom;
+  if (siteType === undefined) return AUTH_COOKIE_NAMES.custom;
+  // An unregistered id (fail-closed sentinel) contributes no cookie names.
+  return Object.hasOwn(AUTH_COOKIE_NAMES, siteType) ? AUTH_COOKIE_NAMES[siteType] : [];
 }
 
 const LOCK_GRACE_MS = 3_000;

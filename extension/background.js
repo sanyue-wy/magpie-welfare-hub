@@ -142,17 +142,108 @@ async function readCookies(url) {
   return cookies.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path }));
 }
 
-/** Read localStorage from the active tab, narrowly and defensively. */
-async function readLocalStorage(tabId) {
+/** Canonical vault keys the Service understands, keyed by a hint's `as`. */
+const AS_KEY = { bearer: "auth_token", refresh: "refresh_token", userId: "userId" };
+
+/**
+ * Legacy flat keys. Used verbatim when the Service has no hints for an origin,
+ * so a site that predates captureHints (or one the Service is still booting
+ * for) is captured exactly as before.
+ */
+const LEGACY_KEYS = [
+  "auth_token",
+  "refresh_token",
+  "refreshToken",
+  "userId",
+  "user_id",
+  "new_api_user",
+];
+
+/**
+ * Ask the Service which nested storage paths and cookies this origin needs.
+ * `storage[].path` may be dotted and index arrays (`[0]` / `[*]`). An origin
+ * with no hints, or any failure (Service down, unknown origin, bad response),
+ * returns null so capture falls back to the legacy flat keys: a site must never
+ * become uncapturable just because the hints endpoint is unavailable.
+ */
+async function readCaptureHints(origin) {
+  try {
+    const data = await callService(
+      `/api/extension/capture-hints?origin=${encodeURIComponent(origin)}`,
+    );
+    const storage = Array.isArray(data.storage) ? data.storage : [];
+    const cookies = Array.isArray(data.cookies) ? data.cookies : [];
+    if (!storage.length && !cookies.length) return null;
+    return { storage, cookies };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read hinted paths from one Storage area of the active tab. The injected
+ * function is self-contained (it may not close over anything). It walks a
+ * dotted/indexed path, JSON-parsing string intermediates; `[*]` takes the first
+ * non-empty element. Each value lands under its canonical key so the Service's
+ * normalizeCapture stays unchanged. Everything is best-effort: a page that
+ * blocks injection or a storage area that throws simply yields nothing.
+ */
+async function readStorage(tabId, area, hints) {
   const [{ result } = {}] = await chrome.scripting.executeScript({
     target: { tabId },
-    func: () => {
+    args: [{ area, hints }],
+    func: (cfg) => {
       const out = {};
-      const keys = ["auth_token", "refresh_token", "refreshToken", "userId", "user_id", "new_api_user"];
+      const parsePath = (path) => {
+        const segs = [];
+        const re = /([^.\[\]]+)|\[(\d+|\*)\]/g;
+        let m;
+        while ((m = re.exec(path))) {
+          if (m[1] !== undefined) segs.push(m[1]);
+          else segs.push(m[2] === "*" ? "*" : Number(m[2]));
+        }
+        return segs;
+      };
+      const walk = (store, path) => {
+        const segs = parsePath(path);
+        if (!segs.length) return null;
+        const raw = store.getItem(String(segs[0]));
+        if (raw === null || raw === undefined) return null;
+        if (segs.length === 1) return raw;
+        let node;
+        try {
+          node = JSON.parse(raw);
+        } catch {
+          return null;
+        }
+        for (let i = 1; i < segs.length; i++) {
+          if (typeof node === "string") {
+            try {
+              node = JSON.parse(node);
+            } catch {
+              return null;
+            }
+          }
+          const seg = segs[i];
+          if (seg === "*") {
+            if (!Array.isArray(node)) return null;
+            node = node.find((el) => el !== null && el !== undefined && el !== "");
+          } else if (typeof seg === "number") {
+            node = Array.isArray(node) ? node[seg] : undefined;
+          } else {
+            node = node && typeof node === "object" ? node[seg] : undefined;
+          }
+          if (node === null || node === undefined) return null;
+        }
+        if (typeof node === "string") return node;
+        if (typeof node === "number" || typeof node === "boolean") return String(node);
+        return null;
+      };
       try {
-        for (const key of keys) {
-          const value = window.localStorage.getItem(key);
-          if (typeof value === "string" && value.length <= 8192) out[key] = value;
+        const store = cfg.area === "session" ? window.sessionStorage : window.localStorage;
+        for (const hint of cfg.hints) {
+          const value = walk(store, hint.path);
+          if (typeof value === "string" && value.length <= 8192) out[hint.key] = value;
         }
       } catch {
         // A storage-blocked page simply yields nothing; the cookie path remains.
@@ -171,16 +262,50 @@ async function capture({ tabId, url }) {
   }
   const granted = await chrome.permissions.contains({ origins: [originPattern(u.origin)] });
   if (!granted) throw new Error("缺少该站点的访问权限，请在弹窗里点「授权并采集」");
-  const cookies = await readCookies(url);
+
+  // Hints first: the Service knows which nested paths and cookies this origin
+  // needs. `null` means it had none, so we use the legacy flat-key plan below.
+  const hints = await readCaptureHints(u.origin);
+  const hintsFor = (area) =>
+    (hints ? hints.storage : [])
+      .filter((h) => h && typeof h.path === "string" && (h.area || "local") === area)
+      .map((h) => ({ path: h.path, key: AS_KEY[h.as] || h.path }));
+
+  const localHints = hintsFor("local");
+  const sessionHints = hintsFor("session");
+  const localPlan = localHints.length ? localHints : LEGACY_KEYS.map((k) => ({ path: k, key: k }));
+
+  // Cookies include HttpOnly ones (chrome.cookies reads their real values); the
+  // hinted names narrow the set, otherwise the whole jar goes as before.
+  let cookies = [];
+  try {
+    cookies = await readCookies(url);
+    if (hints && hints.cookies.length) {
+      const wanted = new Set(hints.cookies.map((c) => c && c.name).filter(Boolean));
+      cookies = cookies.filter((c) => wanted.has(c.name));
+    }
+  } catch {
+    // A cookie read can fail on odd tab states; storage capture may still work.
+  }
+
   let localStorage = {};
   try {
-    localStorage = await readLocalStorage(tabId);
+    localStorage = await readStorage(tabId, "local", localPlan);
   } catch {
     // Some pages forbid script injection; capture the cookies we already have.
   }
+  let sessionStorage = {};
+  if (sessionHints.length) {
+    try {
+      sessionStorage = await readStorage(tabId, "session", sessionHints);
+    } catch {
+      // sessionStorage is best-effort; the local results stand on their own.
+    }
+  }
+
   return callService("/api/extension/capture", {
     method: "POST",
-    body: { origin: u.origin, cookies, localStorage },
+    body: { origin: u.origin, cookies, localStorage, sessionStorage },
   });
 }
 

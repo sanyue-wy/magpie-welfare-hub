@@ -1,4 +1,4 @@
-import type { Paths } from "../shared/paths.ts";
+import { refreshLockPath, type Paths } from "../shared/paths.ts";
 import type {
   CheckinSource,
   MgmtCredential,
@@ -15,7 +15,7 @@ import { ApiError, SiteStore } from "./store.ts";
 import { Logger } from "../shared/log.ts";
 import type { Settings } from "../shared/types.ts";
 import { adapterFor } from "./adapters/index.ts";
-import type { AuthCredential } from "./adapters/types.ts";
+import type { AuthCredential, RefreshPlan } from "./adapters/types.ts";
 
 export type { AuthCredential } from "./adapters/types.ts";
 export {
@@ -45,19 +45,45 @@ export interface CheckinResult {
   httpStatus?: number;
 }
 
-/** Expiry window below which a stored JWT is refreshed before it is used. */
-const REFRESH_BEFORE_MS = 120_000;
+/** Upper bound on the proactive refresh window. */
+const REFRESH_BEFORE_MS = 2 * 60 * 60 * 1000;
+/** How long a refresh waits for another process to release the per-site lock. */
+const REFRESH_LOCK_WAIT_MS = 5_000;
+/** A holder that has not refreshed within this long is treated as crashed. */
+const REFRESH_LOCK_STALE_MS = 60_000;
+
+interface RefreshResult {
+  bearerToken: string;
+  refreshToken?: string;
+  expiresAt?: number;
+}
+
+/** In-process single-flight: one refresh per site, shared by concurrent callers. */
+const refreshInFlight = new Map<string, Promise<RefreshResult>>();
+
+/**
+ * Window within which a JWT is proactively refreshed: the smaller of 2h and
+ * half the token's own lifetime, so a genuinely short-lived token is not
+ * refreshed on every call.
+ */
+function refreshWindowMs(token: string, now: number): number {
+  const { lifetimeSec } = readJwtExpiry(token, now);
+  if (lifetimeSec && lifetimeSec > 0) return Math.min(REFRESH_BEFORE_MS, (lifetimeSec * 1000) / 2);
+  return REFRESH_BEFORE_MS;
+}
 
 /**
  * Refresh an expired/soon-expiring Bearer JWT when the adapter has a verified
  * refresh endpoint and a refresh token is stored. A plain access token (not a
  * JWT, or without `exp`) is left untouched, so New-API sites never change
- * behaviour. A 401 is never retried: the refresh happens before the request.
+ * behaviour. `force` skips the expiry check and is how an idempotent GET
+ * replays once after a 401.
  */
 async function freshCredential(
   ctx: CheckinContext,
   site: Site,
   cred: AuthCredential,
+  force = false,
 ): Promise<AuthCredential> {
   if (cred.kind !== "mgmt") return cred;
   const adapter = adapterFor(site.siteType);
@@ -65,42 +91,144 @@ async function freshCredential(
   const mgmt = cred.mgmt;
   const token = mgmt.bearerToken || mgmt.accessToken;
   if (!refresh || !mgmt.refreshToken || !token) return cred;
-  const { remainingSec } = readJwtExpiry(token, ctx.now());
-  if (remainingSec === null || remainingSec * 1000 > REFRESH_BEFORE_MS) return cred;
-
-  const outcome = await httpRequest(refresh.url(site), {
-    fetchImpl: ctx.fetchImpl,
-    method: "POST",
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: refresh.body(mgmt.refreshToken),
-  });
-  const parsed = parseJsonBody(outcome.body);
-  const next = outcome.ok ? refresh.parse(parsed) : null;
-  if (!next) {
-    ctx.logger.warn("auth.refresh", `站点 ${site.id} 令牌刷新失败，需要重新登录`, site.id);
-    throw new ApiError(401, "token_expired", "站点令牌已过期，且刷新失败；请重新登录或粘贴新的 cURL", {
-      status: outcome.status,
-    });
+  if (!force) {
+    const { remainingSec } = readJwtExpiry(token, ctx.now());
+    if (remainingSec === null || remainingSec * 1000 > refreshWindowMs(token, ctx.now())) return cred;
   }
-  const expiresAt = readJwtExpiry(next.bearerToken, ctx.now()).expMs;
-  await ctx.store.update(site.id, {
-    mgmt: {
-      bearerToken: next.bearerToken,
-      refreshToken: next.refreshToken ?? mgmt.refreshToken,
-      ...(expiresAt ? { expiresAt } : {}),
-    },
-  });
-  ctx.logger.info("auth.refresh", `站点 ${site.id} 已刷新 Bearer 令牌`, site.id);
+
+  const key = `${ctx.paths.dataDir}::${site.id}`;
+  let pending = refreshInFlight.get(key);
+  if (!pending) {
+    pending = doRefresh(ctx, site, refresh, mgmt).finally(() => refreshInFlight.delete(key));
+    refreshInFlight.set(key, pending);
+  }
+  const next = await pending;
   return {
     kind: "mgmt",
     mgmt: {
       ...mgmt,
       bearerToken: next.bearerToken,
       refreshToken: next.refreshToken ?? mgmt.refreshToken,
-      ...(expiresAt ? { expiresAt } : {}),
+      ...(next.expiresAt ? { expiresAt: next.expiresAt } : {}),
     },
   };
+}
+
+/**
+ * The actual refresh, guarded by the per-site cross-process lock. After taking
+ * the lock the vault is re-read: if another process already refreshed, reuse
+ * that token and send nothing.
+ */
+async function doRefresh(
+  ctx: CheckinContext,
+  site: Site,
+  refresh: RefreshPlan,
+  mgmt: MgmtCredential,
+): Promise<RefreshResult> {
+  const lock = await acquireRefreshLock(ctx, site.id);
+  try {
+    const reused = await reuseIfRefreshed(ctx, site, mgmt);
+    if (reused) return reused;
+
+    const outcome = await httpRequest(refresh.url(site), {
+      fetchImpl: ctx.fetchImpl,
+      method: "POST",
+      timeoutMs: ctx.settings.checkinTimeoutMs,
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: refresh.body(mgmt.refreshToken!),
+    });
+    const parsed = parseJsonBody(outcome.body);
+    const next = outcome.ok ? refresh.parse(parsed) : null;
+
+    if (!next) {
+      const status = outcome.status;
+      if (status === 400 || status === 401 || status === 403) {
+        // Definitive rejection. Confirm the vault still holds the old token
+        // before flagging: a concurrent process may have refreshed already.
+        const again = await reuseIfRefreshed(ctx, site, mgmt);
+        if (again) return again;
+        await ctx.store.markAuth(site.id, "needs_relogin").catch(() => {});
+        ctx.logger.warn("auth.refresh", `站点 ${site.id} 令牌刷新被拒（HTTP ${status}），需重新登录`, site.id);
+        throw new ApiError(401, "token_expired", "站点令牌已过期，且刷新失败；请重新登录或粘贴新的 cURL", {
+          status,
+          auth: "rejected",
+        });
+      }
+      // Transient: network failure (status 0), 5xx, or a 2xx we could not parse.
+      // Never mark the site as needing a relogin for these.
+      ctx.logger.warn("auth.refresh", `站点 ${site.id} 令牌刷新暂时失败（HTTP ${status}）`, site.id);
+      throw new ApiError(
+        status === 0 ? 503 : 502,
+        "refresh_transient",
+        "站点令牌刷新暂时失败，请稍后重试",
+        { status, transient: true },
+      );
+    }
+
+    const expiresAt = readJwtExpiry(next.bearerToken, ctx.now()).expMs;
+    const refreshToken = next.refreshToken ?? mgmt.refreshToken;
+    await ctx.store.update(site.id, {
+      mgmt: {
+        bearerToken: next.bearerToken,
+        refreshToken,
+        ...(expiresAt ? { expiresAt } : {}),
+      },
+    });
+    ctx.logger.info("auth.refresh", `站点 ${site.id} 已刷新 Bearer 令牌`, site.id);
+    return {
+      bearerToken: next.bearerToken,
+      ...(refreshToken ? { refreshToken } : {}),
+      ...(expiresAt ? { expiresAt } : {}),
+    };
+  } finally {
+    await lock.release();
+  }
+}
+
+/** Reuse the vault's token when another process already replaced ours. */
+async function reuseIfRefreshed(
+  ctx: CheckinContext,
+  site: Site,
+  mgmt: MgmtCredential,
+): Promise<RefreshResult | null> {
+  const current = await ctx.store.credential(site.id).catch(() => null);
+  const fresh = current?.mgmt;
+  const oldToken = mgmt.bearerToken || mgmt.accessToken;
+  const newToken = fresh?.bearerToken || fresh?.accessToken;
+  if (!newToken || newToken === oldToken) return null;
+  return {
+    bearerToken: newToken,
+    ...(fresh?.refreshToken ? { refreshToken: fresh.refreshToken } : {}),
+    ...(fresh?.expiresAt ? { expiresAt: fresh.expiresAt } : {}),
+  };
+}
+
+/**
+ * Acquire the per-site refresh lock, waiting briefly for a live holder. If it
+ * is still held after the bound, fail with a transient error rather than racing
+ * a second refresh.
+ */
+async function acquireRefreshLock(
+  ctx: CheckinContext,
+  siteId: string,
+): Promise<{ release(): Promise<void> }> {
+  const path = refreshLockPath(ctx.paths, siteId);
+  const deadline = ctx.now() + REFRESH_LOCK_WAIT_MS;
+  const maxAttempts = Math.ceil(REFRESH_LOCK_WAIT_MS / 150) + 1;
+  for (let attempt = 1; ; attempt++) {
+    const handle = await acquireCheckinLock(path, { now: ctx.now, staleMs: REFRESH_LOCK_STALE_MS });
+    if (handle) return handle;
+    if (ctx.now() >= deadline || attempt >= maxAttempts) {
+      throw new ApiError(503, "refresh_transient", "另一个进程正在刷新该站点令牌，请稍后重试", {
+        transient: true,
+      });
+    }
+    await sleep(150);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** Read the adapter's self/balance endpoint; also the dryRun probe. */
@@ -116,7 +244,12 @@ export async function fetchSelf(ctx: CheckinContext, site: Site, cred: AuthCrede
 
 export async function getBalance(ctx: CheckinContext, site: Site, cred: AuthCredential) {
   cred = await freshCredential(ctx, site, cred);
-  const { outcome, json } = await fetchSelf(ctx, site, cred);
+  let { outcome, json } = await fetchSelf(ctx, site, cred);
+  if (outcome.status === 401) {
+    // Idempotent GET: after a forced refresh, replay it exactly once.
+    cred = await freshCredential(ctx, site, cred, true);
+    ({ outcome, json } = await fetchSelf(ctx, site, cred));
+  }
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
     throw new ApiError(502, "balance_failed", diag ?? `余额接口返回 ${outcome.status}`, {
@@ -135,11 +268,18 @@ export async function getBalance(ctx: CheckinContext, site: Site, cred: AuthCred
 export async function getTokens(ctx: CheckinContext, site: Site, cred: AuthCredential) {
   cred = await freshCredential(ctx, site, cred);
   const adapter = adapterFor(site.siteType);
-  const outcome = await httpRequest(adapter.tokensUrl(site), {
-    fetchImpl: ctx.fetchImpl,
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, cred),
-  });
+  const send = (c: AuthCredential) =>
+    httpRequest(adapter.tokensUrl(site), {
+      fetchImpl: ctx.fetchImpl,
+      timeoutMs: ctx.settings.checkinTimeoutMs,
+      headers: adapter.headers(site, c),
+    });
+  let outcome = await send(cred);
+  if (outcome.status === 401) {
+    // Idempotent GET: after a forced refresh, replay it exactly once.
+    cred = await freshCredential(ctx, site, cred, true);
+    outcome = await send(cred);
+  }
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
     throw new ApiError(502, "tokens_failed", diag ?? `Token 接口返回 ${outcome.status}`, {
@@ -162,11 +302,18 @@ export async function getTokenKey(
   if (!/^\d+$/.test(tokenId)) throw new ApiError(400, "token_id_invalid", "tokenId 必须是数字");
   cred = await freshCredential(ctx, site, cred);
   const adapter = adapterFor(site.siteType);
-  const outcome = await httpRequest(adapter.tokenKeyUrl(site, tokenId), {
-    fetchImpl: ctx.fetchImpl,
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, cred),
-  });
+  const send = (c: AuthCredential) =>
+    httpRequest(adapter.tokenKeyUrl(site, tokenId), {
+      fetchImpl: ctx.fetchImpl,
+      timeoutMs: ctx.settings.checkinTimeoutMs,
+      headers: adapter.headers(site, c),
+    });
+  let outcome = await send(cred);
+  if (outcome.status === 401) {
+    // Idempotent GET: after a forced refresh, replay it exactly once.
+    cred = await freshCredential(ctx, site, cred, true);
+    outcome = await send(cred);
+  }
   const diag = diagnostic(outcome);
   if (!outcome.ok || diag) {
     throw new ApiError(502, "token_key_failed", diag ?? `Token 详情接口返回 ${outcome.status}`, {
@@ -188,7 +335,12 @@ export async function dryRunWithCredential(
   cred: AuthCredential,
 ): Promise<CheckinResult> {
   cred = await freshCredential(ctx, site, cred);
-  const { outcome } = await fetchSelf(ctx, site, cred);
+  let { outcome } = await fetchSelf(ctx, site, cred);
+  if (outcome.status === 401) {
+    // Idempotent GET: after a forced refresh, replay it exactly once.
+    cred = await freshCredential(ctx, site, cred, true);
+    ({ outcome } = await fetchSelf(ctx, site, cred));
+  }
   const diag = diagnostic(outcome);
   const today = dayKey(ctx.now());
   if (!outcome.ok || diag) {

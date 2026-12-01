@@ -1,7 +1,9 @@
 import { lookup as dnsLookup } from "node:dns/promises";
-import type { CheckinMode, Proto, SiteDiscovery, SiteType } from "../shared/types.ts";
+import type { AdapterId, CheckinMode, Proto, SiteDiscovery } from "../shared/types.ts";
 import { isPlainObject, isPrivateAddress, isPrivateHost, parseHttpUrl } from "../shared/validate.ts";
 import { httpRequest, parseJsonBody } from "../shared/http.ts";
+import type { DiscoverySnapshot } from "./adapters/types.ts";
+import { registryAdapters } from "./adapters/index.ts";
 import { ApiError } from "./store.ts";
 
 export interface ResolvedAddress {
@@ -20,11 +22,11 @@ const DEFAULT_QUOTA_PER_USD = 500_000;
 const DEFAULT_CHECKIN_PAGE = "/console/personal";
 
 /**
- * Central table of default check-in endpoints by site type. New-API/one-api
+ * Central table of default check-in endpoints by adapter id. New-API/one-api
  * share /api/user/sign_in; other backends are best-effort and can be
- * overridden per site.
+ * overridden per site. Unknown ids fall back to the New-API path.
  */
-const DEFAULT_CHECKIN_PATHS: Record<SiteType, string> = {
+const DEFAULT_CHECKIN_PATHS: Record<string, string> = {
   "new-api": "/api/user/sign_in",
   xingchiapi: "/api/v1/user/checkin",
   "one-api": "/api/user/sign_in",
@@ -32,12 +34,12 @@ const DEFAULT_CHECKIN_PATHS: Record<SiteType, string> = {
   sub2api: "/api/user/checkin",
   custom: "/api/user/sign_in",
 };
+const FALLBACK_CHECKIN_PATH = "/api/user/sign_in";
 const MAX_NAME_LENGTH = 80;
 const MAX_PAGE_LENGTH = 200;
 const MAX_BODY_BYTES = 1_048_576;
-
-/** Fields whose presence anywhere in the status payload marks a New-API backend. */
-const NEW_API_MARKERS = ["quota_per_unit", "display_in_currency", "turnstile_check", "checkin_enabled"];
+/** Total read-only probes allowed for one discovery (S3-D6): /api/status + /setup/status. */
+const DISCOVERY_BUDGET = 2;
 
 /**
  * Passively fingerprint a welfare site from its public `/api/status` endpoint.
@@ -57,6 +59,10 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
   const base = defaultDiscovery(origin);
   const warnings = base.warnings;
 
+  // One shared snapshot for every adapter's `match`, bounded to DISCOVERY_BUDGET
+  // read-only GETs (S3-D6). No adapter issues its own probe.
+  const snapshot: DiscoverySnapshot = { origin, status: "unreachable", httpStatus: 0, data: null, setup: null };
+
   const outcome = await httpRequest(`${origin}/api/status`, {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings?.checkinTimeoutMs ?? 15_000,
@@ -71,24 +77,32 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
     timedOut: false,
     error: String(err?.message ?? err),
   }));
+  snapshot.httpStatus = outcome.status;
 
   if (!outcome.ok) {
     // A backend that has no New-API `/api/status` at all (404) may still be
-    // identifiable from its public bootstrap endpoint. This is one extra
-    // read-only GET, sent only in that case.
+    // identifiable from its public bootstrap endpoint. This is the budget's
+    // one extra read-only GET, sent only in that case.
     if (outcome.status === 404) {
-      const probe = await probeSetupStatus(ctx, origin);
-      if (probe) {
-        warnings.push(`${origin}/api/status 不存在，已按 /setup/status 识别为 xingchiapi`);
-        return {
-          ...defaultDiscovery(origin),
-          siteType: "xingchiapi",
-          checkinMode: "manual_link",
-          checkinPath: DEFAULT_CHECKIN_PATHS.xingchiapi,
-          checkinPage: "/dashboard",
-          warnings,
-        };
-      }
+      snapshot.status = "missing";
+      if (DISCOVERY_BUDGET >= 2) snapshot.setup = await probeSetupStatus(ctx, origin);
+    } else if (outcome.redirected) {
+      snapshot.status = "redirected";
+    } else if (outcome.status !== 0) {
+      snapshot.status = "unparseable";
+    }
+
+    const detected = detect(snapshot);
+    if (detected === "xingchiapi") {
+      warnings.push(`${origin}/api/status 不存在，已按 /setup/status 识别为 xingchiapi`);
+      return {
+        ...defaultDiscovery(origin),
+        siteType: "xingchiapi",
+        checkinMode: "manual_link",
+        checkinPath: DEFAULT_CHECKIN_PATHS.xingchiapi,
+        checkinPage: "/dashboard",
+        warnings,
+      };
     }
     if (outcome.status === 0) {
       warnings.push(
@@ -104,14 +118,16 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
     return base;
   }
 
-  const parsed = parseJsonBody(outcome.body);
-  const data = extractStatusData(parsed);
+  const data = extractStatusData(parseJsonBody(outcome.body));
   if (!data) {
+    snapshot.status = "unparseable";
     warnings.push(`${origin}/api/status 未返回可识别的 JSON（可能是 HTML 或登录页），已按 custom 处理`);
     return base;
   }
+  snapshot.status = "ok";
+  snapshot.data = data;
 
-  const siteType = detectSiteType(data);
+  const siteType = detect(snapshot);
   if (siteType === "custom") {
     warnings.push("未能从 /api/status 识别站点类型，已按 custom 处理");
   }
@@ -126,7 +142,7 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
     proto: detectProto(data),
     quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? DEFAULT_QUOTA_PER_USD,
     checkinMode,
-    checkinPath: DEFAULT_CHECKIN_PATHS[siteType],
+    checkinPath: DEFAULT_CHECKIN_PATHS[siteType] ?? FALLBACK_CHECKIN_PATH,
     checkinPage:
       siteType === "xingchiapi"
         ? "/dashboard"
@@ -223,27 +239,26 @@ function extractStatusData(parsed: unknown): Record<string, unknown> | null {
   return parsed;
 }
 
-function detectSiteType(data: Record<string, unknown>): SiteType {
+/**
+ * Resolve the backend id from the shared snapshot. An explicit self-report
+ * (`site_type` etc.) wins over marker fingerprints; among markers the registry
+ * order decides. Every registered adapter's `match` sees the same snapshot, so
+ * no adapter triggers a probe of its own.
+ */
+function detect(snapshot: DiscoverySnapshot): AdapterId {
+  const adapters = registryAdapters();
+  const data = snapshot.data ?? {};
   const explicit = lowerString(
     data.site_type ?? data.siteType ?? data.system_type ?? data.backend_type,
   );
-  if (explicit === "xingchiapi") return "xingchiapi";
-  if (explicit === "veloera") return "veloera";
-  if (explicit === "sub2api") return "sub2api";
-  if (explicit === "one-api" || explicit === "one_api" || explicit === "oneapi") return "one-api";
-  if (explicit === "new-api" || explicit === "new_api" || explicit === "newapi") return "new-api";
-
-  // `/api/v1` + `/setup/status {needs_setup, step}` is the observed marker for
-  // the Bearer-JWT backend; the shape was captured passively in ego.
-  if (data.needs_setup !== undefined && data.step !== undefined) return "xingchiapi";
-  if (data.veloera === true || data.veloera_checkin_enabled !== undefined) return "veloera";
-  if (data.sub2api === true || data.sub2api_oauth !== undefined) return "sub2api";
-
-  if (NEW_API_MARKERS.some((key) => data[key] !== undefined)) return "new-api";
-
-  // Older One-API status payloads expose a small set of generic fields.
-  if (data.version !== undefined || data.start_time !== undefined) return "one-api";
-
+  if (explicit) {
+    for (const adapter of adapters) {
+      if (adapter.explicitIds?.includes(explicit)) return adapter.id;
+    }
+  }
+  for (const adapter of adapters) {
+    if (adapter.match?.(snapshot)) return adapter.id;
+  }
   return "custom";
 }
 

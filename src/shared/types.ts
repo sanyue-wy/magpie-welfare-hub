@@ -1,5 +1,12 @@
 export type Proto = "openai" | "anthropic" | "gemini";
-export type SiteType = "new-api" | "xingchiapi" | "one-api" | "veloera" | "sub2api" | "custom";
+/**
+ * Adapter id: an open string. The historical six values (new-api / xingchiapi /
+ * one-api / veloera / sub2api / custom) are still the built-ins, but plugins may
+ * register any `ID_RE`-valid id. `SiteType` is the legacy alias for the same
+ * type, kept so existing imports keep compiling.
+ */
+export type AdapterId = string;
+export type SiteType = AdapterId;
 export type CheckinMode = "http_auto" | "browser_assist" | "manual_link" | "none";
 export type DeployTarget = "local_only" | "remote_only" | "both";
 
@@ -38,6 +45,10 @@ export interface SiteView extends Site {
   catalog?: CatalogView;
   checkin?: CheckinView;
   remoteEligible: boolean;
+  /** The stored adapter id (`site.siteType`), echoed for the page. */
+  adapterId: string;
+  /** True when the stored siteType has no registered adapter (fail-closed). */
+  adapterMissing: boolean;
   /** True when this site type authenticates with a Bearer JWT (page hint). */
   bearerAuth: boolean;
   /** Present for Bearer-JWT sites; drives the expiry hint on the card. */

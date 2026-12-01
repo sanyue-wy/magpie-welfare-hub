@@ -50,6 +50,15 @@ export function pathsFor(dataDir: string): Paths {
   };
 }
 
+/**
+ * Per-site refresh lock. Mutually excludes the Service and the scheduled CLI so
+ * only one process refreshes a given site's token at a time. Derived from
+ * `dataDir` so the `Paths` interface stays unchanged.
+ */
+export function refreshLockPath(paths: Paths, siteId: string): string {
+  return join(paths.dataDir, "locks", `refresh-${siteId}.lock`);
+}
+
 export function currentWindowsUser(): string {
   try {
     const info = userInfo();
