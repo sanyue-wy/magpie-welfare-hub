@@ -1,5 +1,5 @@
 import type { HttpOutcome, Site, TokenSummary } from "../../../../shared/types.ts";
-import type { AuthCredential, BalanceNumbers, CheckinVerdict, DiscoverySnapshot, SiteAdapter } from "../../types.ts";
+import type { AuthCredential, BalanceNumbers, CaptureHints, CheckinVerdict, DiscoverySnapshot, SiteAdapter } from "../../types.ts";
 import {
   apiSaysFailed,
   detectSelfCheckin,
@@ -51,7 +51,7 @@ export function credentialHeaders(site: Site, cred: AuthCredential): Record<stri
 export const newApiAdapter: SiteAdapter = {
   id: "new-api",
   explicitIds: ["new-api", "new_api", "newapi"],
-  verified: true,
+  verified: { balance: true, checkin: "verified" },
   bearerAuth: false,
 
   match(snapshot: DiscoverySnapshot): boolean {
@@ -110,6 +110,18 @@ export const newApiAdapter: SiteAdapter = {
   statusUrl: (site) => `${site.origin}/api/user/self`,
 
   checkedInToday: detectSelfCheckin,
+
+  /**
+   * New-API keeps the numeric user id at `localStorage.user.id` (also sent as
+   * the `New-Api-User` header) and a session cookie named `session`. No bare
+   * `token` key is hinted — only the observed shapes.
+   */
+  captureHints(): CaptureHints {
+    return {
+      storage: [{ area: "local", path: "user.id", as: "userId" }],
+      cookies: [{ name: "session", httpOnly: true, as: "cookie" }],
+    };
+  },
 };
 
 /**
@@ -117,12 +129,20 @@ export const newApiAdapter: SiteAdapter = {
  *
  * Used for id browsers (one-api / veloera / sub2api) and `custom`: their
  * endpoints were never verified here, so they inherit New-API's and stay
- * `verified: false`. This is deliberately *not* the fail-closed sentinel —
- * these ids are explicitly registered and remain resolvable.
+ * `{ balance: false, checkin: "pending" }`. This is deliberately *not* the
+ * fail-closed sentinel — these ids are explicitly registered and remain
+ * resolvable.
  */
 export function deriveFamily(id: string, extra: Partial<SiteAdapter> = {}): SiteAdapter {
   const { explicitIds = [], match, ...rest } = extra;
-  return { ...newApiAdapter, id, verified: false, explicitIds, match, ...rest };
+  return {
+    ...newApiAdapter,
+    id,
+    verified: { balance: false, checkin: "pending" },
+    explicitIds,
+    match,
+    ...rest,
+  };
 }
 
 /** Older One-API status payloads expose a small set of generic fields. */

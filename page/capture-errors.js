@@ -49,6 +49,50 @@
     };
   }
 
+  // ---------------------------------------------------------------------------
+  // Transport / Service error classification and proxy display (pure)
+  // ---------------------------------------------------------------------------
+  // Mirrors the locked front-end contract for `/api/*` responses:
+  //   - local Service unreachable: status 0, or any 5xx that carries NO local
+  //     error.code (e.g. a Magpie-proxy non-JSON 502/503);
+  //   - upstream failure: HTTP 502 + upstream_unreachable / upstream_timeout /
+  //     refresh_transient — NEVER classified as "unreachable";
+  //   - refresh lock timeout: HTTP 409 + refresh_busy — NEVER "unreachable".
+  // A 5xx that does carry a local code (e.g. balance_failed) is "other": the
+  // Service answered, so it is never a local reconnect.
+  var UPSTREAM_CODES = {
+    upstream_unreachable: true,
+    upstream_timeout: true,
+    refresh_transient: true,
+  };
+
+  function apiErrorKind(status, code) {
+    var s = Number(status);
+    var c = code == null ? "" : String(code);
+    if (c === "service_unreachable" || s === 0 || (s >= 500 && !c)) return "unreachable";
+    if (s === 502 && UPSTREAM_CODES[c]) return "upstream";
+    if (s === 409 && c === "refresh_busy") return "refresh_busy";
+    return "other";
+  }
+
+  // Reduce any proxy value (a full URL, `user:pass@host:port`, or a bare
+  // `host:port`) to just `host:port`. `URL.host` never contains userinfo, so an
+  // account/password pasted into a proxy field can never reach the DOM, a log
+  // or a request body through this helper. Invalid input yields "".
+  function proxyDisplay(value) {
+    var raw = String(value == null ? "" : value).trim();
+    if (!raw) return "";
+    var url;
+    try {
+      url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : "http://" + raw);
+    } catch (err) {
+      return "";
+    }
+    return url.host || "";
+  }
+
   root.welfareCaptureHint = captureErrorHint;
   root.welfareCaptureMessages = MESSAGES;
+  root.welfareApiErrorKind = apiErrorKind;
+  root.welfareProxyDisplay = proxyDisplay;
 })(typeof globalThis !== "undefined" ? globalThis : this);

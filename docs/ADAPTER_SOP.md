@@ -21,6 +21,14 @@ src/service/adapters/
   `newApiAdapter` 与 `deriveFamily(id, extra)`；占位 id 由 `deriveFamily` 派生。
 - **plugin**：单一后端，自带脱敏 `fixture.json` 与 `adapter.test.ts`。
 
+### 为什么 `new-api-session` 是独立 family
+
+`families/new-api-session`（New-API 的 Cookie 会话 fork）展开 `newApiAdapter` 后覆盖鉴权链，
+**不要**把它合并回 `new-api` 或改成 `new-api` 上的开关：三处差异各自会改变请求行为——刷新触发
+条件不同（Cookie、无 refresh token，且首次可能还没有 Bearer）、`checkinPath` 默认值不同
+（`/api/user/checkin` vs `/api/user/sign_in`）、签到状态端点不同（`GET /api/user/checkin?month=`）。
+若让经典 New-API 站也去 `POST /api/user/auth/refresh`，会得到 404。两者仅共享余额/令牌等线协议。
+
 ## 2. 注册与解析
 
 - 注册：`registry.ts` 里具名 import + 加入 `BUILTINS`（或生成式插件加入
@@ -66,7 +74,9 @@ src/service/adapters/
 ## 6. `verified` 门槛（S3-D7）
 
 `verified: true` 只给**对真实站点实测过线协议**、且随插件提交了**脱敏 fixture**
-的适配器。当前：`new-api`、`xingchiapi` 为 `true`；其余占位保持 `false`。新增真站
+的适配器。当前：`new-api`、`xingchiapi` 为 `true`；`new-api-session` 与 `toter` 仅
+balance 已实测、checkin 仍 `pending`（签到动作未在真实站点执行过）；其余占位保持
+`false`。新增真站
 适配器时，先把观测到的请求/响应按脱敏规则（去除 token/key/cookie 原值）落成
 `fixture.json`，再在 `adapter.test.ts` 里断言解析形状，最后才置 `verified: true`。
 

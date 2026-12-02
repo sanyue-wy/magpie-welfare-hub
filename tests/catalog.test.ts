@@ -27,7 +27,9 @@ async function ctxFor(fetchImpl: typeof fetch) {
     now: () => Date.parse("2026-03-01T00:00:00Z"),
     fetchImpl,
     settings: DEFAULT_SETTINGS,
-    store: null as any,
+    // `fetchModels` -> `proxyForSite` reads the vault for per-site proxy auth;
+    // an empty vault means "no override" and the request goes direct.
+    store: { readVault: async () => undefined } as any,
   };
 }
 

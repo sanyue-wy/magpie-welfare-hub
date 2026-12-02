@@ -2,7 +2,33 @@
 
 本文件只记录各版本做了什么。
 
-## v3.6.2（当前，2026-12-01）
+## v3.7.0（当前，2026-12-02）
+
+底座加固 + 四个公益站接入自动签到链路。
+
+- **采集改为「真草稿」**：扩展采集未登记站点时不再直接建站，而是生成待确认草稿
+  （含每个字段的来源路径）。草稿元数据在 `drafts.json`，凭据值在 vault；用户在
+  页面上确认后才建站，且可在确认时改站点类型。
+- **错误码拆分**：上游失败统一为 **502** `upstream_unreachable` /
+  `upstream_timeout` / `refresh_transient`，`detail` 含目标主机、上游原始状态码与
+  是否走代理；刷新锁竞争为 **409** `refresh_busy`。此前的 503 会被误读成「本地挂了」。
+- **持久化出站代理**：`settings.proxyUrl` / 站点级 `proxyUrl` 只存 `host:port`，
+  `user:pass` 单独存 vault，日志/错误/UI 只见 `host:port`；回环地址强制直连。
+- **两级验证**：`SiteView.verify = { balance, checkin }`，`http_auto` 只授予
+  签到信封已实测且无 Turnstile 的适配器。
+- **新适配器 `new-api-session`**（family）：New-API 的 Cookie 会话 fork
+  （us-3.nianhuaapi.com / chuan.sylu.cc / alilexiwalker.dpdns.org）。鉴权链为
+  Cookie → `POST /api/user/auth/refresh`（无 body）→ Bearer；签到
+  `GET /api/user/checkin?month=` 查状态、`POST /api/user/checkin` 执行。
+- **新适配器 `toter`**（plugin）：go.toter.me 自定义 Next.js 后端，纯 Cookie 会话；
+  `GET /api/auth/me` 取余额与 `hasSignedInToday`，`POST /api/user/signin` 签到。
+- **修复 `Vault.normalizeV2()` 白名单**：此前每次 vault 写入都会静默丢弃
+  `proxyAuth` 与 `drafts`，导致代理凭据消失、草稿确认后凭据为空。
+- `bun run check` 的 `check` 脚本补上 `--timeout=20000`，DPAPI 测试不再假失败。
+
+`bun run check` 为 **324 pass / 0 fail**，`built dist/plugin.js`。
+
+## v3.6.2（2026-12-01）
 
 弹窗标题栏显示扩展版本号（`Welfare Hub 伴侣 v3.6.2`）。解压加载的扩展会一直
 使用缓存的 popup，直到在 `edge://extensions` 上点一次「重新加载」；此前用户

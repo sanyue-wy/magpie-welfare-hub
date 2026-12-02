@@ -113,7 +113,7 @@ describe("proactive Bearer refresh", () => {
 });
 
 describe("refresh failure classification (transient vs. definitive)", () => {
-  test("a 5xx from the refresh endpoint is transient: no needs_relogin", async () => {
+  test("a 5xx from the refresh endpoint is transient: 502 upstream_unreachable, no needs_relogin", async () => {
     upstream = await mockServer((req) => {
       const p = new URL(req.url).pathname;
       if (p === "/api/v1/auth/refresh") return json({ code: 500, message: "boom" }, 500);
@@ -125,13 +125,16 @@ describe("refresh failure classification (transient vs. definitive)", () => {
 
     const r = await api(t.app, "/api/sites/xc1/balance");
     expect(r.status).toBe(502);
-    expect(r.json.error.code).toBe("refresh_transient");
+    expect(r.json.error.code).toBe("upstream_unreachable");
+    // Locked detail shape: the raw upstream status, host and proxy (none here).
+    expect(r.json.error.detail).toMatchObject({ status: 500, viaProxy: null });
+    expect(typeof r.json.error.detail.host).toBe("string");
     const view = (await api(t.app, "/api/sites")).json.sites.find((s: any) => s.id === "xc1");
     expect(view.authStatus).toBeUndefined();
     expect(view.authState).toBe("ok");
   }, 20_000);
 
-  test("a network error on the refresh endpoint is transient: no needs_relogin", async () => {
+  test("a network error on the refresh endpoint is transient: 502 upstream_unreachable, no needs_relogin", async () => {
     upstream = await mockServer((req) => {
       const p = new URL(req.url).pathname;
       if (p === "/api/v1/auth/me") return json({ code: 0, data: { balance: 1 } });
@@ -146,8 +149,10 @@ describe("refresh failure classification (transient vs. definitive)", () => {
     await siteWith(t.app, "xc1", jwt({ sub: "1", exp: nowSec() + 30 }), "rt-1");
 
     const r = await api(t.app, "/api/sites/xc1/balance");
-    expect(r.status).toBe(503);
-    expect(r.json.error.code).toBe("refresh_transient");
+    expect(r.status).toBe(502);
+    expect(r.json.error.code).toBe("upstream_unreachable");
+    // A request that never got a response reports status 0.
+    expect(r.json.error.detail).toMatchObject({ status: 0, viaProxy: null });
     const view = (await api(t.app, "/api/sites")).json.sites.find((s: any) => s.id === "xc1");
     expect(view.authStatus).toBeUndefined();
   }, 20_000);
@@ -190,7 +195,7 @@ describe("refresh failure classification (transient vs. definitive)", () => {
 });
 
 describe("per-site cross-process refresh lock", () => {
-  test("a held refresh lock fails the call transiently instead of racing a 2nd refresh", async () => {
+  test("a held refresh lock fails with 409 refresh_busy instead of racing a 2nd refresh", async () => {
     const base = nowSec() * 1000;
     let n = 0;
     const now = () => base + n++ * 500; // advance fast enough to bound the 5s wait
@@ -214,8 +219,10 @@ describe("per-site cross-process refresh lock", () => {
     expect(held).not.toBeNull();
     try {
       const r = await api(t.app, "/api/sites/xc1/balance");
-      expect(r.status).toBe(503);
-      expect(r.json.error.code).toBe("refresh_transient");
+      // Contract: a refresh already in progress is a conflict, not a gateway error.
+      expect(r.status).toBe(409);
+      expect(r.json.error.code).toBe("refresh_busy");
+      expect(r.json.error.detail).toEqual({ retryable: true });
       expect(refreshCalls(upstream).length).toBe(0);
       const view = (await api(t.app, "/api/sites")).json.sites.find((s: any) => s.id === "xc1");
       expect(view.authStatus).toBeUndefined();

@@ -22,7 +22,7 @@ function fail(): never {
 
 export const missingAdapter: SiteAdapter = {
   id: MISSING_ADAPTER_ID,
-  verified: false,
+  verified: { balance: false, checkin: "pending" },
   bearerAuth: false,
   headers: fail,
   selfUrl: fail,

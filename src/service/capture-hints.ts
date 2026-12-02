@@ -20,7 +20,28 @@ export function captureHintsFor(site: Site): ResolvedCaptureHints {
   return { origin: site.origin, storage: hints.storage, cookies: hints.cookies };
 }
 
-/** Unknown origin: the extension degrades to its default capture. */
+/** No hints at all; the extension degrades to its own defaults. */
 export function emptyCaptureHints(origin: string): ResolvedCaptureHints {
   return { origin, storage: [], cookies: [] };
+}
+
+/**
+ * Narrowed generic fallback for an origin with no registered adapter (locked
+ * contract). Only the canonical slots every New-API-compatible site was seen to
+ * use are hinted; a bare `token` key is deliberately **never** hinted. Accepts
+ * the same `path` grammar as an adapter hint, so the extension resolves it
+ * identically.
+ */
+export function genericCaptureHints(origin: string): ResolvedCaptureHints {
+  return {
+    origin,
+    storage: [
+      { area: "local", path: "user.id", as: "userId" },
+      { area: "local", path: "auth_token", as: "bearer" },
+      { area: "local", path: "refresh_token", as: "refresh" },
+      { area: "local", path: "refreshToken", as: "refresh" },
+      { area: "local", path: "userId", as: "userId" },
+    ],
+    cookies: [],
+  };
 }

@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import type { ExtensionToken, Site, VaultData } from "../shared/types.ts";
 import type { Vault } from "../shared/vault.ts";
+import { readPath } from "../shared/json-path.ts";
 import { ApiError } from "./store.ts";
 
 /**
@@ -221,33 +222,108 @@ export function cookieHeaderFor(site: Site, cookies: ExtensionCookie[]): string 
  * sends `sessionStorage` too, a session value only *fills* a key that
  * localStorage did not provide.
  */
-export function localStorageCredential(
-  localStorage: Record<string, string>,
-  sessionStorage: Record<string, string> = {},
-): {
+/** One extraction rule: which storage path re-keys to which canonical slot. */
+export interface CaptureExtractRule {
+  area: "local" | "session";
+  path: string;
+  as: string;
+}
+
+/** Canonical slots this function understands, keyed by the re-keyed storage key. */
+const CANONICAL_KEYS: Record<"bearer" | "refresh" | "userId", string[]> = {
+  bearer: ["auth_token"],
+  refresh: ["refresh_token", "refreshToken"],
+  userId: ["userId", "user_id", "new_api_user"],
+};
+
+type CanonicalSlot = "bearer" | "refresh" | "userId";
+
+function slotOf(as: string): CanonicalSlot | null {
+  return as === "bearer" || as === "refresh" || as === "userId" ? as : null;
+}
+
+export interface LocalStorageCredential {
   bearerToken?: string;
   refreshToken?: string;
   userId?: string;
-} {
-  const pick = (...keys: string[]): string => {
-    for (const key of keys) {
-      const value = localStorage[key]?.trim();
-      if (value) return value;
+  /** canonical slot -> where the value came from (`local:user.id` etc.). */
+  sources: Record<string, { area: "local" | "session"; path: string }>;
+}
+
+interface StorageScope {
+  area: "local" | "session";
+  map: Record<string, string>;
+}
+
+function readRule(scope: StorageScope, rule: CaptureExtractRule, slot: CanonicalSlot): { value: string; path: string } {
+  // The declared path first (raw storage shape), then the canonical key the
+  // extension re-keys to (already-resolved payloads).
+  const viaPath = readPath(scope.map, rule.path);
+  if (typeof viaPath === "string" && viaPath.trim()) return { value: viaPath.trim(), path: rule.path };
+  if (typeof viaPath === "number") return { value: String(viaPath), path: rule.path };
+  for (const key of CANONICAL_KEYS[slot]) {
+    const value = scope.map[key]?.trim();
+    // The value was re-keyed by the extension from the declared page path.
+    if (value) return { value, path: rule.path };
+  }
+  return { value: "", path: rule.path };
+}
+
+/**
+ * Pick the storage fields carrying the credential. Accepts the adapter-declared
+ * extraction rules (`rules`) so a site whose keys are not the canonical names
+ * is still read; without rules it falls back to the historical canonical keys.
+ * Only JWT-shaped `auth_token` values become a bearer token. `sources` records
+ * where each value was found, so a draft can show per-field provenance.
+ */
+export function localStorageCredential(
+  localStorage: Record<string, string>,
+  sessionStorage: Record<string, string> = {},
+  rules?: CaptureExtractRule[],
+): LocalStorageCredential {
+  const scopes: StorageScope[] = [
+    { area: "local", map: localStorage },
+    { area: "session", map: sessionStorage },
+  ];
+
+  // Derive the effective rule list per canonical slot. Explicit rules are tried
+  // before the canonical-key fallback; local storage before session.
+  const out: LocalStorageCredential = { sources: {} };
+  const set = (slot: CanonicalSlot, value: string, path: string, area: "local" | "session") => {
+    if (slot === "bearer") {
+      if (!value || value.split(".").length !== 3) return;
+      out.bearerToken = value;
+    } else if (slot === "refresh") {
+      out.refreshToken = value;
+    } else {
+      out.userId = value;
     }
-    for (const key of keys) {
-      const value = sessionStorage[key]?.trim();
-      if (value) return value;
-    }
-    return "";
+    out.sources[slot] = { area, path };
   };
 
-  const out: { bearerToken?: string; refreshToken?: string; userId?: string } = {};
-  const authToken = pick("auth_token");
-  if (authToken && authToken.split(".").length === 3) out.bearerToken = authToken;
-  const refresh = pick("refresh_token", "refreshToken");
-  if (refresh) out.refreshToken = refresh;
-  const userId = pick("userId", "user_id", "new_api_user");
-  if (userId) out.userId = userId;
+  for (const slot of ["bearer", "refresh", "userId"] as CanonicalSlot[]) {
+    const slotRules = (rules ?? []).filter((r) => slotOf(r.as) === slot);
+    done: for (const scope of scopes) {
+      for (const rule of slotRules.filter((r) => r.area === scope.area)) {
+        const { value, path } = readRule(scope, rule, slot);
+        if (value) {
+          set(slot, value, path, scope.area);
+          break done;
+        }
+      }
+    }
+    if (out.sources[slot]) continue;
+    // No rules (or none matched): historical canonical-key lookup.
+    legacy: for (const scope of scopes) {
+      for (const key of CANONICAL_KEYS[slot]) {
+        const value = scope.map[key]?.trim();
+        if (value) {
+          set(slot, value, key, scope.area);
+          break legacy;
+        }
+      }
+    }
+  }
   return out;
 }
 

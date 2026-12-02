@@ -42,6 +42,14 @@ export interface CheckinVerdict {
 /** Storage area a capture hint reads from. */
 export type CaptureArea = "local" | "session";
 
+/** Two-axis adapter verification (see `SiteAdapter.verified`). */
+export interface AdapterVerification {
+  /** Balance / self wire protocol confirmed on a real site. */
+  balance: boolean;
+  /** Check-in envelope confirmed (`"verified"`) or awaiting the first real one (`"pending"`). */
+  checkin: "verified" | "pending";
+}
+
 /**
  * Where one credential field lives on the page. `path` uses the grammar in
  * `src/shared/json-path.ts` (dot keys, `[n]`, `[*]`). `as` names the canonical
@@ -72,8 +80,23 @@ export interface CaptureHints {
 /** Verified refresh endpoint contract; only adapters that observed one define it. */
 export interface RefreshPlan {
   url(site: Site): string;
-  body(refreshToken: string): string;
-  parse(parsed: unknown): { bearerToken: string; refreshToken?: string; expiresIn?: number } | null;
+  /**
+   * Request body. Optional: a cookie-authenticated refresh (`usesCookie`) sends
+   * no body at all. A token-based refresh returns the JSON body to POST.
+   */
+  body?(refreshToken: string): string | undefined;
+  /**
+   * True when the refresh is authenticated by the stored `mgmt.cookie` alone
+   * (no refresh token), so it is attempted whenever a cookie is present.
+   */
+  usesCookie?: boolean;
+  parse(parsed: unknown): {
+    bearerToken: string;
+    refreshToken?: string;
+    expiresIn?: number;
+    /** Absolute expiry (epoch ms) when the backend reports one directly. */
+    expiresAt?: number;
+  } | null;
 }
 
 /**
@@ -90,8 +113,14 @@ export interface SiteAdapter {
    * explicit self-report always wins over another backend's markers.
    */
   readonly explicitIds?: readonly string[];
-  /** False for registration placeholders (one-api / veloera / sub2api / custom). */
-  readonly verified: boolean;
+  /**
+   * Two-axis verification. `balance` is true only once the balance / self wire
+   * protocol was confirmed on a real site; `checkin` is `"verified"` only once
+   * the check-in envelope was observed (otherwise `"pending"`, awaiting the
+   * first real check-in). Registration placeholders are
+   * `{ balance: false, checkin: "pending" }`.
+   */
+  readonly verified: AdapterVerification;
   /** True when this backend authenticates management calls with a Bearer JWT. */
   readonly bearerAuth: boolean;
   headers(site: Site, cred: AuthCredential): Record<string, string>;
@@ -100,13 +129,34 @@ export interface SiteAdapter {
   parseBalance(site: Site, parsed: unknown): BalanceNumbers;
   tokensUrl(site: Site): string;
   parseTokens(site: Site, parsed: unknown): TokenSummary[];
+  /**
+   * True when the backend has no token-list endpoint at all. `getTokens` then
+   * returns `[]` without any HTTP call, so `tokensUrl`/`tokenKeyUrl` are never
+   * used (and must not be invented).
+   */
+  noTokenList?: boolean;
   tokenKeyUrl(site: Site, tokenId: string): string;
   parseTokenKey(parsed: unknown, tokenId: string): string | null;
   checkinUrl(site: Site): string;
+  /**
+   * Default `checkinPath` for a new site of this type when the user supplies
+   * none. Omitted by adapters that keep the historical New-API default
+   * (`/api/user/sign_in`).
+   */
+  defaultCheckinPath?: string;
   parseCheckin(parsed: unknown, outcome: HttpOutcome): CheckinVerdict;
   /** Endpoint that answers "checked in today?"; may equal selfUrl. */
   statusUrl(site: Site): string;
   checkedInToday(parsed: unknown, today: string): boolean;
+  /**
+   * Dedicated check-in status endpoint for backends whose "today" flag is not
+   * on `selfUrl`. When present it takes precedence over `statusUrl` /
+   * `checkedInToday` in `confirmBrowserCheckin`.
+   */
+  checkinStatus?: {
+    url(site: Site, now: number): string;
+    parse(parsed: unknown): boolean;
+  };
   refresh?: RefreshPlan;
   /**
    * Which storage keys / cookies carry this site's credential, so the Service

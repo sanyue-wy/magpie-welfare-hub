@@ -46,7 +46,7 @@ function hasSetupShape(data: Record<string, unknown> | null | undefined): boolea
 export const xingchiapiAdapter: SiteAdapter = {
   id: "xingchiapi",
   explicitIds: ["xingchiapi"],
-  verified: true,
+  verified: { balance: true, checkin: "verified" },
   bearerAuth: true,
 
   /**

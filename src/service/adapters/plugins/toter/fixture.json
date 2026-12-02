@@ -1,0 +1,35 @@
+{
+  "_note": "Sanitized wire shapes for the toter (go.toter.me) plugin, sampled read-only on 2026-12-02. Field names and JSON types only; every identifier, token and key is placeholdered.",
+  "_provenance": {
+    "auth_me": "Observed: read-only GET /api/auth/me on the live site while logged in.",
+    "signin_ok": "DERIVED, NOT OBSERVED: read out of the site's own client bundle (`l('/user/signin',{method:'POST'})`); the live POST was never executed from here, so this envelope is unconfirmed and must not justify checkin \"verified\".",
+    "signin_already": "DERIVED, NOT OBSERVED: the message wording was never captured; the adapter matches /already|已签到/ as a best-effort guard."
+  },
+  "auth_me": {
+    "success": true,
+    "data": {
+      "id": "<id>",
+      "username": "<string>",
+      "quota": 0,
+      "permanentQuota": 0,
+      "dailyQuota": 0,
+      "apiKey": "sk-<redacted-secret-value>",
+      "apiBaseUrl": "<string>",
+      "hasSignedInToday": false,
+      "isVip": false,
+      "isAdmin": false,
+      "inviteCount": 0,
+      "createdAt": "<string>"
+    }
+  },
+  "signin_ok": {
+    "success": true,
+    "message": "<string>",
+    "data": null
+  },
+  "signin_already": {
+    "success": false,
+    "message": "今日已签到",
+    "data": null
+  }
+}

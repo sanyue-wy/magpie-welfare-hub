@@ -19,6 +19,8 @@ export interface Paths {
   aclMarker: string;
   /** Persistent page-session store (sha256 + expiry only, never plaintext). */
   sessions: string;
+  /** Captured-but-unconfirmed drafts (metadata only; credentials live in the vault). */
+  drafts: string;
 }
 
 export function resolveDataDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -47,6 +49,7 @@ export function pathsFor(dataDir: string): Paths {
     taskLog: join(dataDir, "checkin-task.log"),
     aclMarker: join(dataDir, ".acl-ok"),
     sessions: join(dataDir, "sessions.json"),
+    drafts: join(dataDir, "drafts.json"),
   };
 }
 

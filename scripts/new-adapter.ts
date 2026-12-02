@@ -5,7 +5,7 @@
  * Creates the three-piece plugin (`index.ts` / `fixture.json` / `adapter.test.ts`)
  * under `src/service/adapters/plugins/<id>/` and registers it inside the marker
  * block of `registry.ts`. The generated plugin is a New-API-compatible
- * placeholder (`verified: false`) plus a passing unit test, so `bun test` stays
+ * placeholder (unverified on both axes) plus a passing unit test, so `bun test` stays
  * green immediately after scaffolding.
  *
  * Idempotent and safe: it refuses to overwrite an existing plugin or a
@@ -57,9 +57,10 @@ import { deriveFamily } from "../../families/new-api/index.ts";
 /**
  * \`${id}\` adapter — scaffolded by \`bun run adapter:new ${id}\`.
  *
- * This starts as a New-API-compatible placeholder (\`verified: false\`). Replace
- * the body with this backend's verified wire contract and add a sanitized
- * fixture before flipping \`verified\` to true. See docs/ADAPTER_SOP.md.
+ * This starts as a New-API-compatible placeholder
+ * (\`verified: { balance: false, checkin: "pending" }\`). Replace the body with
+ * this backend's verified wire contract and add a sanitized fixture before
+ * flipping each axis to verified. See docs/ADAPTER_SOP.md §6.
  */
 export const ${varName}: SiteAdapter = deriveFamily("${id}", {
   explicitIds: ["${id}"],
@@ -106,7 +107,7 @@ function site(overrides: Partial<Site> = {}): Site {
 describe("${id} adapter", () => {
   test("is registered under its id and not yet verified", () => {
     expect(${varName}.id).toBe("${id}");
-    expect(${varName}.verified).toBe(false);
+    expect(${varName}.verified).toEqual({ balance: false, checkin: "pending" });
   });
 
   test("keeps the New-API-compatible placeholder contract", () => {

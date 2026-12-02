@@ -1,0 +1,84 @@
+{
+  "_note": "Sanitized wire shapes for the new-api-session family (New-API cookie-session forks: us-3.nianhuaapi.com / chuan.sylu.cc / alilexiwalker.dpdns.org), sampled 2026-12-02. Field names and JSON types only; every identifier, token and key is placeholdered.",
+  "_provenance": {
+    "auth_refresh": "Observed: passive XHR capture of the site's own POST /api/user/auth/refresh on all three sites; response shapes identical.",
+    "checkin_status": "Observed: read-only GET /api/user/checkin?month=2026-12 against all three sites (logged in); response shapes identical.",
+    "checkin_ok": "DERIVED, NOT OBSERVED: read out of the site's own JS bundle — the client treats a check-in as successful when `success === true && data` is present and displays `data.quota_awarded`. The live POST was never executed from here, so this envelope is unconfirmed. Do not mark checkin \"verified\" on the strength of this file.",
+    "checkin_already": "DERIVED, NOT OBSERVED: the client renders the localized \"Already checked in today\" / \"今日已签到\" string from its i18n table; the exact server envelope carrying it was never captured. Treated as a message match, not a confirmed shape."
+  },
+  "auth_refresh": {
+    "success": true,
+    "message": "",
+    "data": {
+      "access_token": "<header>.<payload>.<signature>",
+      "access_expires_at": 1800000000,
+      "token_type": "Bearer",
+      "session": {
+        "sid": "<string>",
+        "current": true,
+        "login_method": "<string>",
+        "ip": "<string>",
+        "user_agent": "<string>",
+        "created_at": 1800000000,
+        "last_active_at": 1800000000,
+        "expires_at": 1800000000
+      },
+      "user": {
+        "id": 0,
+        "username": "<string>",
+        "display_name": "<string>",
+        "quota": 0,
+        "used_quota": 0,
+        "group": "<string>",
+        "aff_code": "<string>",
+        "aff_count": 0,
+        "aff_quota": 0,
+        "aff_history_quota": 0,
+        "role": 0,
+        "status": 0
+      }
+    }
+  },
+  "checkin_status_not_yet": {
+    "success": true,
+    "message": "",
+    "data": {
+      "enabled": true,
+      "min_quota": 5000000,
+      "max_quota": 50000000,
+      "stats": {
+        "checked_in_today": false,
+        "checkin_count": 0,
+        "total_checkins": 1,
+        "total_quota": 10000000,
+        "records": []
+      }
+    }
+  },
+  "checkin_status_done": {
+    "success": true,
+    "message": "",
+    "data": {
+      "enabled": true,
+      "min_quota": 5000000,
+      "max_quota": 50000000,
+      "stats": {
+        "checked_in_today": true,
+        "checkin_count": 1,
+        "total_checkins": 2,
+        "total_quota": 40642599,
+        "records": [{ "checkin_date": "2026-12-02", "quota_awarded": 22083702 }]
+      }
+    }
+  },
+  "checkin_ok_derived": {
+    "success": true,
+    "message": "",
+    "data": { "quota_awarded": 0 }
+  },
+  "checkin_already_derived": {
+    "success": false,
+    "message": "今日已签到",
+    "data": null
+  }
+}

@@ -42,10 +42,10 @@ function jwt(payload: Record<string, unknown>): string {
 
 describe("adapter registry", () => {
   test("only new-api and xingchiapi are verified; other types are slots", () => {
-    expect(adapterFor("new-api").verified).toBe(true);
-    expect(adapterFor("xingchiapi").verified).toBe(true);
+    expect(adapterFor("new-api").verified).toEqual({ balance: true, checkin: "verified" });
+    expect(adapterFor("xingchiapi").verified).toEqual({ balance: true, checkin: "verified" });
     for (const t of ["one-api", "veloera", "sub2api", "custom"] as const) {
-      expect(adapterFor(t).verified).toBe(false);
+      expect(adapterFor(t).verified).toEqual({ balance: false, checkin: "pending" });
       // A slot reuses the New-API contract unchanged, so behaviour is identical
       // to before the adapter layer existed.
       expect(adapterFor(t).selfUrl(site({ siteType: t }))).toBe("https://example.com/api/user/self");

@@ -41,3 +41,43 @@ describe("localStorageCredential session merge", () => {
     expect(out.userId).toBe("42");
   });
 });
+
+describe("localStorageCredential extraction rules", () => {
+  const jwtToken = jwt({ exp: 9_999_999_999 });
+
+  test("resolves a nested path and records its source", () => {
+    const out = localStorageCredential(
+      { user: JSON.stringify({ id: 42 }) },
+      {},
+      [{ area: "local", path: "user.id", as: "userId" }],
+    );
+    expect(out.userId).toBe("42");
+    expect(out.sources.userId).toEqual({ area: "local", path: "user.id" });
+  });
+
+  test("falls back to the re-keyed canonical value the extension wrote", () => {
+    const out = localStorageCredential(
+      { userId: "42", auth_token: jwtToken },
+      {},
+      [{ area: "local", path: "user.id", as: "userId" }],
+    );
+    expect(out.userId).toBe("42");
+    expect(out.sources.userId).toEqual({ area: "local", path: "user.id" });
+  });
+
+  test("cookie-only + userId is a legal mgmt (no bearer required)", () => {
+    const out = localStorageCredential(
+      { userId: "42" },
+      {},
+      [{ area: "local", path: "user.id", as: "userId" }],
+    );
+    expect(out.bearerToken).toBeUndefined();
+    expect(out.userId).toBe("42");
+  });
+
+  test("non-JWT auth_token never becomes a bearer token", () => {
+    const out = localStorageCredential({ auth_token: "plain" }, {}, []);
+    expect(out.bearerToken).toBeUndefined();
+    expect(out.sources.bearer).toBeUndefined();
+  });
+});

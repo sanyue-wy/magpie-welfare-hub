@@ -1,5 +1,6 @@
 import type { HttpOutcome } from "./types.ts";
 import { redact } from "./redact.ts";
+import { effectiveProxy, proxyLabel } from "./proxy.ts";
 
 export interface HttpOptions {
   timeoutMs?: number;
@@ -8,9 +9,31 @@ export interface HttpOptions {
   body?: string;
   fetchImpl?: typeof fetch;
   maxBodyBytes?: number;
+  /**
+   * Effective proxy for this request (`host:port` or a full credential-bearing
+   * URL). Empty/undefined falls back to `HTTPS_PROXY` / `HTTP_PROXY`; loopback
+   * targets are always sent direct.
+   */
+  proxyUrl?: string | null;
 }
 
 const CHALLENGE_MARKERS = ["var arg1=", "CF_APP_WAF", "Just a moment", "cf-challenge", "challenge-platform"];
+
+/** `host:port` -> the `{host, port}` shape echoed on `HttpOutcome.viaProxy`. */
+function proxyParts(label: string): { host: string; port: number } | undefined {
+  const m = /^(.+):(\d+)$/.exec(label.trim());
+  if (!m) return undefined;
+  const port = Number(m[2]);
+  return Number.isFinite(port) ? { host: m[1], port } : undefined;
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
 
 /**
  * One outbound request. Never follows redirects, never touches cookies, and
@@ -20,15 +43,22 @@ export async function httpRequest(url: string, opts: HttpOptions = {}): Promise<
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 15_000;
   const maxBodyBytes = opts.maxBodyBytes ?? 1_048_576;
+  const host = hostOf(url);
+  const proxy = host ? effectiveProxy({ targetHost: host, globalHostPort: opts.proxyUrl ?? "" }) : null;
+  const viaProxy = proxy ? proxyParts(proxy.label) : undefined;
+
+  const init: RequestInit & { proxy?: string } = {
+    method: opts.method ?? "GET",
+    headers: opts.headers,
+    body: opts.body,
+    redirect: "manual",
+    signal: AbortSignal.timeout(timeoutMs),
+  };
+  if (proxy) init.proxy = proxy.url;
+
   let res: Response;
   try {
-    res = await fetchImpl(url, {
-      method: opts.method ?? "GET",
-      headers: opts.headers,
-      body: opts.body,
-      redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    res = await fetchImpl(url, init as RequestInit);
   } catch (err: any) {
     const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
     return {
@@ -39,6 +69,7 @@ export async function httpRequest(url: string, opts: HttpOptions = {}): Promise<
       redirected: false,
       timedOut,
       error: timedOut ? `请求超时（${timeoutMs}ms）` : redact(err?.message ?? String(err)),
+      ...(viaProxy ? { viaProxy } : {}),
     };
   }
 
@@ -78,7 +109,17 @@ export async function httpRequest(url: string, opts: HttpOptions = {}): Promise<
   }
 
   const challenge = CHALLENGE_MARKERS.find((m) => body.includes(m));
-  return { status, ok: status >= 200 && status < 300, body, headers, redirected, location, challenge, error };
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    body,
+    headers,
+    redirected,
+    location,
+    challenge,
+    error,
+    ...(viaProxy ? { viaProxy } : {}),
+  };
 }
 
 export function diagnostic(outcome: HttpOutcome): string | null {

@@ -161,8 +161,10 @@ async function doCapture(tab) {
   if (captured.hasBearer) bits.push("Bearer 令牌");
   if (captured.hasRefreshToken) bits.push("刷新令牌");
   if (captured.hasUserId) bits.push("用户 ID");
-  if (result.created) {
-    setMsg(`已生成草稿（${bits.join("、")}），已按 local_only 建站可用。改「部署目标」：插件页「公益站」标签 → 该站点卡片「编辑」→ 部署目标 → 保存修改。`);
+  if (result.created || result.draft) {
+    // Unknown/unregistered origin: the Service now returns a *draft* the user
+    // confirms on the page — nothing is committed here.
+    setMsg(`已生成待确认草稿（${bits.join("、")}）。请在公益站中心页面顶部「查看草稿」确认入库。`);
   } else {
     setMsg(`已更新该站凭据（${bits.join("、")}）。`);
   }

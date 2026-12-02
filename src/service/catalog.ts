@@ -5,7 +5,7 @@ import { updateJson, writeJsonAtomic } from "../shared/json.ts";
 import { diagnostic, httpRequest, parseJsonBody } from "../shared/http.ts";
 import { redact } from "../shared/redact.ts";
 import { ApiError } from "./store.ts";
-import type { CheckinContext } from "./checkin.ts";
+import { proxyForSite, type CheckinContext } from "./checkin.ts";
 import type { BalanceSummary } from "../shared/types.ts";
 
 export function catalogHeaders(proto: Proto, key: string): Record<string, string> {
@@ -43,11 +43,13 @@ export async function fetchModels(
   const urls = modelsUrl(site.proto, site.baseUrl);
   let lastDiag = "";
   let lastStatus = 0;
+  const proxyUrl = await proxyForSite(ctx, site);
   for (const url of urls) {
     const outcome = await httpRequest(url, {
       fetchImpl: ctx.fetchImpl,
       timeoutMs: ctx.settings.checkinTimeoutMs,
       headers: catalogHeaders(site.proto, key),
+      proxyUrl,
     });
     lastStatus = outcome.status;
     const diag = diagnostic(outcome);

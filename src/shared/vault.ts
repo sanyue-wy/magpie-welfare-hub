@@ -249,6 +249,11 @@ export class Vault {
       uiToken: typeof data.uiToken === "string" ? data.uiToken : undefined,
       migratedAt: data.migratedAt,
       ...(extensionTokens && extensionTokens.length ? { extensionTokens } : {}),
+      // Proxy credentials and pending-draft credentials also live in the vault.
+      // Keeping them here is required: this whitelist is what gets written back,
+      // so dropping them would erase both on the next vault update.
+      ...(data.proxyAuth && typeof data.proxyAuth === "object" ? { proxyAuth: data.proxyAuth } : {}),
+      ...(data.drafts && typeof data.drafts === "object" ? { drafts: data.drafts } : {}),
     };
   }
 
@@ -294,6 +299,8 @@ function clearSecrets(data: VaultData): void {
   }
   delete data.remoteToken;
   delete data.uiToken;
+  delete data.proxyAuth;
+  delete data.drafts;
 }
 
 /**

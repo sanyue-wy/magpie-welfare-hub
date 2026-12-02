@@ -4,7 +4,9 @@ import {
   MISSING_ADAPTER_ID,
   adapterFor,
   isAdapterMissing,
+  isBalanceVerified,
   isBearerSite,
+  isCheckinVerified,
   registryAdapters,
 } from "./registry.ts";
 
@@ -67,19 +69,26 @@ describe("adapterFor: explicit custom vs unresolved sentinel", () => {
 
 describe("placeholders stay resolvable (never the sentinel)", () => {
   for (const id of ["one-api", "veloera", "sub2api"]) {
-    test(`${id} keeps the New-API contract with verified:false`, () => {
+    test(`${id} keeps the New-API contract, unverified on both axes`, () => {
       const adapter = adapterFor(id);
       expect(isAdapterMissing(id)).toBe(false);
-      expect(adapter.verified).toBe(false);
+      expect(adapter.verified).toEqual({ balance: false, checkin: "pending" });
       expect(adapter.selfUrl(site({ siteType: id }))).toBe("https://example.com/api/user/self");
     });
   }
 });
 
 describe("built-in resolvability and bearer flag", () => {
-  test("new-api and xingchiapi are verified", () => {
-    expect(adapterFor("new-api").verified).toBe(true);
-    expect(adapterFor("xingchiapi").verified).toBe(true);
+  test("new-api and xingchiapi are verified on both axes", () => {
+    expect(adapterFor("new-api").verified).toEqual({ balance: true, checkin: "verified" });
+    expect(adapterFor("xingchiapi").verified).toEqual({ balance: true, checkin: "verified" });
+  });
+
+  test("isCheckinVerified only for observed check-in contracts", () => {
+    expect(isCheckinVerified(adapterFor("new-api"))).toBe(true);
+    expect(isCheckinVerified(adapterFor("xingchiapi"))).toBe(true);
+    expect(isCheckinVerified(adapterFor("sub2api"))).toBe(false);
+    expect(isBalanceVerified(adapterFor("one-api"))).toBe(false);
   });
 
   test("isBearerSite is safe for known, unknown and undefined ids", () => {

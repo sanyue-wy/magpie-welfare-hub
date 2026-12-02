@@ -1,7 +1,9 @@
 import type { AdapterId } from "../../shared/types.ts";
 import type { SiteAdapter } from "./types.ts";
 import { newApiAdapter, deriveFamily, hasOneApiMarkers } from "./families/new-api/index.ts";
+import { newApiSessionAdapter } from "./families/new-api-session/index.ts";
 import { sub2apiAdapter } from "./families/sub2api/index.ts";
+import { toterAdapter } from "./plugins/toter/index.ts";
 import { xingchiapiAdapter } from "./plugins/xingchiapi/index.ts";
 import { missingAdapter, MISSING_ADAPTER_ID, isUnresolvedAdapter } from "./sentinel.ts";
 
@@ -15,8 +17,8 @@ import { missingAdapter, MISSING_ADAPTER_ID, isUnresolvedAdapter } from "./senti
  * marker block below and `scripts/remove-adapter.ts` takes them back out.
  *
  * `one-api` / `veloera` / `sub2api` / `custom` are registration placeholders
- * that reuse the New-API contract unchanged (`verified: false`); they remain
- * resolvable and are *not* the fail-closed sentinel.
+ * that reuse the New-API contract unchanged (`{ balance: false, checkin:
+ * "pending" }`); they remain resolvable and are *not* the fail-closed sentinel.
  */
 
 /* adapter:registry:start */
@@ -40,7 +42,10 @@ const veloeraAdapter = deriveFamily("veloera", {
 /** Registry order doubles as discovery order (see `discover.ts`). */
 const BUILTINS: SiteAdapter[] = [
   xingchiapiAdapter,
+  toterAdapter,
   ...PLUGIN_ADAPTERS,
+  // Before `newApiAdapter`: the explicit id must win for these forks.
+  newApiSessionAdapter,
   veloeraAdapter,
   sub2apiAdapter,
   newApiAdapter,
@@ -85,6 +90,16 @@ export function isAdapterMissing(id: AdapterId | undefined): boolean {
 /** True when this site type is known to authenticate management calls with a Bearer JWT. */
 export function isBearerSite(id: AdapterId | undefined): boolean {
   return adapterFor(id).bearerAuth;
+}
+
+/** Balance / self wire protocol has been confirmed for this adapter. */
+export function isBalanceVerified(adapter: SiteAdapter): boolean {
+  return adapter.verified.balance;
+}
+
+/** Check-in envelope has been confirmed for this adapter (not merely pending). */
+export function isCheckinVerified(adapter: SiteAdapter): boolean {
+  return adapter.verified.checkin === "verified";
 }
 
 export { newApiAdapter, xingchiapiAdapter, sub2apiAdapter, deriveFamily };

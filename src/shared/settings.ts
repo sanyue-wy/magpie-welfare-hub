@@ -1,6 +1,7 @@
 import type { Settings } from "./types.ts";
 import { readJson, updateJson } from "./json.ts";
 import { clampNumber, isPlainObject } from "./validate.ts";
+import { splitProxy } from "./proxy.ts";
 
 export const DEFAULT_SETTINGS: Settings = {
   checkinTimeoutMs: 15_000,
@@ -9,6 +10,7 @@ export const DEFAULT_SETTINGS: Settings = {
     kind: "auto",
     executablePath: "",
   },
+  proxyUrl: "",
   remote: {
     sshHost: "LightsailUS",
     localPort: 13_431,
@@ -62,6 +64,7 @@ export function mergeSettings(base: Settings, patch: unknown): Settings {
     extension: {
       allowedOrigin: extensionOrigin(String(extension.allowedOrigin ?? base.extension.allowedOrigin)),
     },
+    proxyUrl: proxyUrlOr(p.proxyUrl, base.proxyUrl ?? ""),
     remote: {
       sshHost: stringOr(remote.sshHost, base.remote.sshHost),
       localPort: clampNumber(remote.localPort ?? base.remote.localPort, base.remote.localPort, 1, 65_535),
@@ -80,6 +83,18 @@ export function mergeSettings(base: Settings, patch: unknown): Settings {
 
 function stringOr(v: unknown, fallback: string): string {
   return typeof v === "string" && v.trim() ? v.trim() : fallback;
+}
+
+/**
+ * Accept a proxy URL and keep only its `host:port`. Credentials (`user:pass@`)
+ * are stripped here — they must be written to the vault, never settings.
+ */
+function proxyUrlOr(v: unknown, fallback: string): string {
+  if (typeof v !== "string") return fallback;
+  const trimmed = v.trim();
+  if (!trimmed) return "";
+  const split = splitProxy(trimmed);
+  return split.sanitized ?? fallback;
 }
 
 /**

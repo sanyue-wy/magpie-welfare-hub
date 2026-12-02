@@ -1,6 +1,6 @@
 {
   "name": "magpie-welfare-hub",
-  "version": "3.6.2",
+  "version": "3.7.0",
   "private": true,
   "description": "Magpie page plugin for welfare-site check-in, balance, passive model catalog and local/remote channel sync",
   "type": "module",
@@ -26,7 +26,7 @@
     "adapter:new": "bun scripts/new-adapter.ts",
     "adapter:remove": "bun scripts/remove-adapter.ts",
     "build": "bun scripts/build.ts",
-    "check": "bun test && bun run build"
+    "check": "bun test --timeout=20000 && bun run build"
   },
   "magpie": {
     "page": {

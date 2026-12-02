@@ -146,17 +146,22 @@ async function readCookies(url) {
 const AS_KEY = { bearer: "auth_token", refresh: "refresh_token", userId: "userId" };
 
 /**
- * Legacy flat keys. Used verbatim when the Service has no hints for an origin,
- * so a site that predates captureHints (or one the Service is still booting
- * for) is captured exactly as before.
+ * Narrowed fallback capture plan, used only when the Service has no capture
+ * hints for an origin (an unregistered site) or the hints endpoint is
+ * unreachable. Each entry reads `path` from the page storage and re-keys it to
+ * the canonical name the Service's `localStorageCredential` understands,
+ * exactly like a hinted path does.
+ *
+ * Deliberately narrow and kept in sync with the Service's `emptyCaptureHints`:
+ * it must NOT include a bare `token` (a site's unrelated storage must never be
+ * turned into a credential), and `user.id` is read but mapped to `userId`.
  */
-const LEGACY_KEYS = [
-  "auth_token",
-  "refresh_token",
-  "refreshToken",
-  "userId",
-  "user_id",
-  "new_api_user",
+const LEGACY_PLAN = [
+  { path: "user.id", as: "userId" },
+  { path: "auth_token", as: "bearer" },
+  { path: "refresh_token", as: "refresh" },
+  { path: "refreshToken", as: "refresh" },
+  { path: "userId", as: "userId" },
 ];
 
 /**
@@ -264,7 +269,8 @@ async function capture({ tabId, url }) {
   if (!granted) throw new Error("缺少该站点的访问权限，请在弹窗里点「授权并采集」");
 
   // Hints first: the Service knows which nested paths and cookies this origin
-  // needs. `null` means it had none, so we use the legacy flat-key plan below.
+  // needs. `null` means it had none (an unregistered site), so we fall back to
+  // the narrowed LEGACY_PLAN below.
   const hints = await readCaptureHints(u.origin);
   const hintsFor = (area) =>
     (hints ? hints.storage : [])
@@ -273,7 +279,9 @@ async function capture({ tabId, url }) {
 
   const localHints = hintsFor("local");
   const sessionHints = hintsFor("session");
-  const localPlan = localHints.length ? localHints : LEGACY_KEYS.map((k) => ({ path: k, key: k }));
+  const localPlan = localHints.length
+    ? localHints
+    : LEGACY_PLAN.map((h) => ({ path: h.path, key: AS_KEY[h.as] || h.path }));
 
   // Cookies include HttpOnly ones (chrome.cookies reads their real values); the
   // hinted names narrow the set, otherwise the whole jar goes as before.
@@ -282,7 +290,10 @@ async function capture({ tabId, url }) {
     cookies = await readCookies(url);
     if (hints && hints.cookies.length) {
       const wanted = new Set(hints.cookies.map((c) => c && c.name).filter(Boolean));
-      cookies = cookies.filter((c) => wanted.has(c.name));
+      const narrowed = cookies.filter((c) => wanted.has(c.name));
+      // A whitelist that matches nothing means the hint is stale or wrong; the
+      // full same-origin jar is strictly more useful than an empty capture.
+      cookies = narrowed.length ? narrowed : cookies;
     }
   } catch {
     // A cookie read can fail on odd tab states; storage capture may still work.

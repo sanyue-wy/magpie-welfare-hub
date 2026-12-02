@@ -111,7 +111,7 @@ export default {
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | 无鉴权健康检查；返回插件 `version`（当前 `3.6.2`） |
+| GET | `/api/health` | 无鉴权健康检查；返回插件 `version`（当前 `3.7.0`） |
 | POST | `/api/session` | 无鉴权；一次性 nonce 换会话令牌 |
 | GET | `/api/overview` | 计数、站点视图、迁移/污染警告、最近日志 |
 | GET | `/api/sites` | 站点视图（明文凭据永不返回） |
@@ -295,6 +295,41 @@ interface TokenExpiryView {
 - **脚手架**：`bun run adapter:new <id>` 生成三件套并登记（返回 New-API 兼容占位 +
   可通过单测）；`bun run adapter:remove <id>` 反登记并删除。两者幂等、失败回滚、不覆盖既有。
 - **`verified` 门槛**：只给实测且带脱敏 fixture 的适配器置 `true`。详见 `docs/ADAPTER_SOP.md`。
+
+#### 已实测的适配器
+
+**`new-api-session`（family，2026-12-02 被动观察 us-3.nianhuaapi.com / chuan.sylu.cc /
+alilexiwalker.dpdns.org 三站，响应完全一致）** — 线协议与经典 New-API 相同，只有鉴权链不同：
+
+1. 凭据只有 Cookie 会话（`new_api_has_session` + 一个 HttpOnly session cookie），**无
+   `localStorage`**；仅带 Cookie 请求 `GET /api/user/self` 返回 **401**。
+2. `POST /api/user/auth/refresh`，**无请求体**、纯 Cookie 鉴权，返回
+   `data.access_token`（JWT）与 `data.access_expires_at`（**绝对 Unix 秒**，不是
+   `expires_in`）。此后所有请求改用 `Authorization: Bearer <access_token>`。
+3. 签到状态：`GET /api/user/checkin?month=YYYY-MM` → `data.stats.checked_in_today`。
+4. 签到动作：`POST /api/user/checkin`（可选 `?turnstile=<token>`），无 body。
+5. `verified: { balance: true, checkin: "pending" }`：余额经 refresh→Bearer→`/api/user/self` 200
+   实测；签到**动作**端点来自站点自身 bundle、但从未执行过，响应信封未确认。**不实现
+   `match`**（`match: () => false`）
+   ——被动快照无法区分这些 fork，站点类型在建站时显式写入。
+6. 会话 cookie 的**真实名称尚未确认**（JS 只能读到 `new_api_has_session` 这个标记，
+   HttpOnly 会话 cookie 的名称不可从页面 JS 获取）。扩展把 hint 的 cookie 名单当作
+   **白名单**，猜一个名字会静默过滤掉真正的凭据，故 `captureHints` 两个数组都留空
+   （`storage: []`, `cookies: []`）：扩展回落到**完整同源 cookie jar**；`cookieHeaderFor`
+   已剔除异域 cookie 并按名去重，采集整罐在此安全。`new_api_has_session` 也不列入
+   （它是标记而非凭据）。
+
+**`toter`（plugin，`go.toter.me`，2026-12-02 只读采样）** — 自建 Next.js 后端，非 New-API
+（`/api/user/self` 为 404），Cookie 鉴权、无 Bearer：
+
+- `GET /api/auth/me` → `{success, data:{id, username, quota, permanentQuota, dailyQuota,
+  apiKey, hasSignedInToday, ...}}`；余额取 `quota`（`quotaPerUsd` 建站时校准）。
+- `POST /api/user/signin` 为签到动作；该动作从未执行过，故 `verified.checkin` 保持
+  `"pending"`，`verified.balance: true`。
+- **无 token 列表端点**：`noTokenList: true`，`getTokens` 在发起任何请求前直接返回 `[]`
+  （不臆造 URL，也不会把 404 报成 `tokens_failed`）。
+- 会话 cookie 名称**尚未确认**，`captureHints` 留空（`storage: []`, `cookies: []`），
+  由扩展回落自身默认值。
 
 ### 签到模式与门禁
 

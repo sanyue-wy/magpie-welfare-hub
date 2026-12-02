@@ -18,6 +18,7 @@ import type {
 import { readJwtExpiry } from "../shared/jwt.ts";
 import { adapterFor, isAdapterMissing } from "./adapters/index.ts";
 import { readJson, updateJson, writeJsonAtomic } from "../shared/json.ts";
+import { splitProxy } from "../shared/proxy.ts";
 import { Vault } from "../shared/vault.ts";
 import { dayKey } from "../shared/time.ts";
 import {
@@ -269,13 +270,18 @@ export class SiteStore {
     );
     const hasApiKey = !!credentials.apiKey;
     const token = tokenExpiryView(site, credentials.mgmt, this.deps.now());
-    const bearerAuth = adapterFor(site.siteType).bearerAuth;
+    const adapter = adapterFor(site.siteType);
+    const bearerAuth = adapter.bearerAuth;
     return {
       ...site,
       hasKey: hasMgmt || hasApiKey,
       hasMgmt,
       hasApiKey,
       authState: authStateOf(site, hasMgmt, hasApiKey, token),
+      verify: {
+        balance: adapter.verified.balance ? "verified" : "pending",
+        checkin: adapter.verified.checkin,
+      },
       checkin: {
         today,
         status,
@@ -289,9 +295,14 @@ export class SiteStore {
       adapterMissing: isAdapterMissing(site.siteType),
       bearerAuth,
       ...(token ? { token } : {}),
-      // Drives the card hint: a stored refresh token means the 24h access token
-      // is renewed before use, so the page should not nag about expiry.
-      ...(bearerAuth && credentials.mgmt?.refreshToken ? { hasRefreshToken: true } : {}),
+      // Drives the card hint: a stored refresh token (or, for cookie-auth
+      // refresh, the session cookie) means the access token is renewed before
+      // use, so the page should not nag about expiry. Stays a separate hint from
+      // `token.refreshable` because it is also shown without a token present.
+      ...(bearerAuth &&
+      (credentials.mgmt?.refreshToken || (adapter.refresh?.usesCookie && credentials.mgmt?.cookie))
+        ? { hasRefreshToken: true }
+        : {}),
     };
   }
 
@@ -407,6 +418,14 @@ export class SiteStore {
     if (!ID_RE.test(siteType)) {
       throw new ApiError(400, "invalid_siteType", `siteType 取值非法：${siteType}`);
     }
+    // Per-site proxy override: keep only `host:port` (credentials go to the
+    // vault via the settings route). An explicit empty string clears it.
+    const proxyRaw = body.proxyUrl ?? existing?.proxyUrl;
+    const proxyUrl =
+      proxyRaw === undefined || proxyRaw === null || String(proxyRaw).trim() === ""
+        ? undefined
+        : splitProxy(String(proxyRaw).trim()).sanitized;
+
     const checkinMode = normalizeCheckinMode(
       body.checkinMode ?? existing?.checkinMode ?? "manual_link",
     ) as CheckinMode;
@@ -425,7 +444,18 @@ export class SiteStore {
     const quotaPerUsd = numberOr(body.quotaPerUsd ?? existing?.quotaPerUsd, 500_000);
     if (!(quotaPerUsd > 0)) throw new ApiError(400, "invalid_quota", "quotaPerUsd 必须为正数");
 
-    const checkinPath = sanitizePath(body.checkinPath ?? existing?.checkinPath ?? "/api/user/sign_in");
+    // The default endpoint belongs to the adapter, not this file: reading it
+    // off the sentinel must not throw (only plain property reads are safe there).
+    const adapterDefaultPath = (() => {
+      try {
+        return adapterFor(siteType).defaultCheckinPath;
+      } catch {
+        return undefined;
+      }
+    })();
+    const checkinPath = sanitizePath(
+      body.checkinPath ?? existing?.checkinPath ?? adapterDefaultPath ?? "/api/user/sign_in",
+    );
     const checkinPage = sanitizePath(body.checkinPage ?? existing?.checkinPage ?? "/console/personal");
     const userIdRaw = body.userId ?? existing?.userId;
     const userId =
@@ -448,6 +478,7 @@ export class SiteStore {
       checkinPath,
       checkinPage,
       ...(userId ? { userId } : {}),
+      ...(proxyUrl ? { proxyUrl } : {}),
       ...(existing?.authStatus ? { authStatus: existing.authStatus } : {}),
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
@@ -644,7 +675,13 @@ function tokenExpiryView(
     shortLived,
     expiringSoon:
       !shortLived && remainingSec !== null && remainingSec > 0 && remainingSec < EXPIRING_SOON_SEC,
-    refreshable: !!(adapter.refresh && mgmt.refreshToken),
+    // "Refreshable" = the adapter has a refresh path this credential can use.
+    // A cookie-authenticated refresh (New-API session forks) needs no refresh
+    // token; without this, an expired access token was wrongly `needs_relogin`.
+    refreshable: !!(
+      adapter.refresh &&
+      (mgmt.refreshToken || (adapter.refresh.usesCookie && mgmt.cookie))
+    ),
   };
 }
 

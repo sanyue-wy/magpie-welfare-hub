@@ -3,7 +3,7 @@ import type { AdapterId, CheckinMode, Proto, SiteDiscovery } from "../shared/typ
 import { isPlainObject, isPrivateAddress, isPrivateHost, parseHttpUrl } from "../shared/validate.ts";
 import { httpRequest, parseJsonBody } from "../shared/http.ts";
 import type { DiscoverySnapshot } from "./adapters/types.ts";
-import { registryAdapters } from "./adapters/index.ts";
+import { adapterFor, isCheckinVerified, registryAdapters } from "./adapters/index.ts";
 import { ApiError } from "./store.ts";
 
 export interface ResolvedAddress {
@@ -14,6 +14,8 @@ export interface ResolvedAddress {
 export interface DiscoverContext {
   fetchImpl: typeof fetch;
   settings: { checkinTimeoutMs: number };
+  /** Global outbound proxy (`host:port` or credential-bearing URL); empty = env. */
+  proxyUrl?: string | null;
   /** Test seam; production uses the system resolver. */
   resolveHost?: (hostname: string) => Promise<ResolvedAddress[]>;
 }
@@ -35,6 +37,18 @@ const DEFAULT_CHECKIN_PATHS: Record<string, string> = {
   custom: "/api/user/sign_in",
 };
 const FALLBACK_CHECKIN_PATH = "/api/user/sign_in";
+
+/**
+ * An adapter's declared default check-in path, read defensively: the sentinel
+ * adapter only allows plain property reads, and an unknown id must not throw.
+ */
+function adapterDefaultCheckinPath(siteType: string): string | undefined {
+  try {
+    return adapterFor(siteType).defaultCheckinPath;
+  } catch {
+    return undefined;
+  }
+}
 const MAX_NAME_LENGTH = 80;
 const MAX_PAGE_LENGTH = 200;
 const MAX_BODY_BYTES = 1_048_576;
@@ -68,6 +82,7 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
     timeoutMs: ctx.settings?.checkinTimeoutMs ?? 15_000,
     maxBodyBytes: MAX_BODY_BYTES,
     headers: { Accept: "application/json" },
+    proxyUrl: ctx.proxyUrl ?? "",
   }).catch((err: any) => ({
     status: 0,
     ok: false,
@@ -98,7 +113,9 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
       return {
         ...defaultDiscovery(origin),
         siteType: "xingchiapi",
-        checkinMode: "manual_link",
+        // xingchiapi's check-in contract is verified; a newly discovered site
+        // defaults to HTTP auto-sign (no Turnstile on this branch).
+        checkinMode: isCheckinVerified(adapterFor("xingchiapi")) ? "http_auto" : "manual_link",
         checkinPath: DEFAULT_CHECKIN_PATHS.xingchiapi,
         checkinPage: "/dashboard",
         warnings,
@@ -133,7 +150,12 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
   }
 
   const turnstile = data.turnstile_check === true;
-  const checkinMode = detectCheckinMode(data.checkin_enabled, turnstile);
+  // Only a check-in-verified adapter (and no Turnstile) earns the http_auto
+  // default for a *newly discovered* site; an unobserved check-in contract
+  // stays manual_link. Existing sites are never touched here.
+  const rawMode = detectCheckinMode(data.checkin_enabled, turnstile);
+  const checkinMode: CheckinMode =
+    rawMode === "http_auto" && !isCheckinVerified(adapterFor(siteType)) ? "manual_link" : rawMode;
 
   const discovery: SiteDiscovery = {
     origin,
@@ -142,7 +164,8 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
     proto: detectProto(data),
     quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? DEFAULT_QUOTA_PER_USD,
     checkinMode,
-    checkinPath: DEFAULT_CHECKIN_PATHS[siteType] ?? FALLBACK_CHECKIN_PATH,
+    // The adapter owns its default endpoint; the table stays for legacy ids.
+    checkinPath: adapterDefaultCheckinPath(siteType) ?? DEFAULT_CHECKIN_PATHS[siteType] ?? FALLBACK_CHECKIN_PATH,
     checkinPage:
       siteType === "xingchiapi"
         ? "/dashboard"
@@ -209,6 +232,7 @@ async function probeSetupStatus(
     timeoutMs: ctx.settings?.checkinTimeoutMs ?? 15_000,
     maxBodyBytes: MAX_BODY_BYTES,
     headers: { Accept: "application/json" },
+    proxyUrl: ctx.proxyUrl ?? "",
   }).catch(() => null);
   if (!outcome || !outcome.ok) return null;
   const data = extractStatusData(parseJsonBody(outcome.body));

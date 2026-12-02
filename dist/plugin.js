@@ -193,7 +193,8 @@ function pathsFor(dataDir) {
     lock: join(dataDir, "checkin.lock"),
     taskLog: join(dataDir, "checkin-task.log"),
     aclMarker: join(dataDir, ".acl-ok"),
-    sessions: join(dataDir, "sessions.json")
+    sessions: join(dataDir, "sessions.json"),
+    drafts: join(dataDir, "drafts.json")
   };
 }
 function refreshLockPath(paths, siteId) {
@@ -515,7 +516,9 @@ class Vault {
       remoteToken: typeof data.remoteToken === "string" ? data.remoteToken : undefined,
       uiToken: typeof data.uiToken === "string" ? data.uiToken : undefined,
       migratedAt: data.migratedAt,
-      ...extensionTokens && extensionTokens.length ? { extensionTokens } : {}
+      ...extensionTokens && extensionTokens.length ? { extensionTokens } : {},
+      ...data.proxyAuth && typeof data.proxyAuth === "object" ? { proxyAuth: data.proxyAuth } : {},
+      ...data.drafts && typeof data.drafts === "object" ? { drafts: data.drafts } : {}
     };
   }
   async runPowerShell(script, stdin) {
@@ -555,6 +558,8 @@ function clearSecrets(data) {
   }
   delete data.remoteToken;
   delete data.uiToken;
+  delete data.proxyAuth;
+  delete data.drafts;
 }
 async function hardenDataDir(dataDir, user) {
   if (!isWindows())
@@ -694,6 +699,89 @@ function normalizeCheckinMode(raw, fallback = "manual_link") {
   return CHECKIN_MODE_SET.has(value) ? value : fallback;
 }
 
+// src/shared/proxy.ts
+function normalize(raw) {
+  const s = raw.trim();
+  if (!s)
+    return "";
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `http://${s}`;
+}
+function proxyLabel(raw) {
+  const norm = normalize(raw);
+  if (!norm)
+    return "";
+  try {
+    const url = new URL(norm);
+    const port = url.port || (url.protocol === "https:" ? "443" : "80");
+    return `${url.hostname}:${port}`;
+  } catch {
+    return redact(String(raw));
+  }
+}
+function splitProxy(raw) {
+  const norm = normalize(raw);
+  if (!norm)
+    return {};
+  let url;
+  try {
+    url = new URL(norm);
+  } catch {
+    return { issue: "\u4EE3\u7406 URL \u4E0D\u5408\u6CD5" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:")
+    return { issue: "\u4EE3\u7406\u53EA\u652F\u6301 http/https" };
+  if (!url.hostname)
+    return { issue: "\u4EE3\u7406 URL \u7F3A\u5C11\u4E3B\u673A\u540D" };
+  const port = url.port || (url.protocol === "https:" ? "443" : "80");
+  const sanitized = `${url.protocol}//${url.hostname}:${port}`;
+  const credentials = url.username || url.password ? `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}` : undefined;
+  return { sanitized, ...credentials ? { credentials } : {} };
+}
+function buildProxyUrl(hostPort, credentials) {
+  const norm = normalize(hostPort);
+  if (!norm)
+    return null;
+  let url;
+  try {
+    url = new URL(norm);
+  } catch {
+    return null;
+  }
+  const cred = (credentials ?? "").trim();
+  if (cred) {
+    const idx = cred.indexOf(":");
+    const user = idx >= 0 ? cred.slice(0, idx) : cred;
+    const pass = idx >= 0 ? cred.slice(idx + 1) : "";
+    url.username = encodeURIComponent(user);
+    url.password = encodeURIComponent(pass);
+  }
+  return url.toString();
+}
+function isDirectHost(hostname) {
+  return isLoopbackHost(hostname);
+}
+function envProxy(env = {}) {
+  return (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || "").trim();
+}
+function effectiveProxy(opts) {
+  if (!opts.targetHost || isDirectHost(opts.targetHost))
+    return null;
+  const site = (opts.siteHostPort ?? "").trim();
+  if (site) {
+    const url = buildProxyUrl(site, opts.siteCredentials);
+    return url ? { url, label: proxyLabel(site) } : null;
+  }
+  const global = (opts.globalHostPort ?? "").trim();
+  if (global) {
+    const url = buildProxyUrl(global, opts.globalCredentials);
+    return url ? { url, label: proxyLabel(global) } : null;
+  }
+  const raw = envProxy(opts.env ?? (typeof process !== "undefined" ? process.env : {}));
+  if (raw)
+    return { url: normalize(raw), label: proxyLabel(raw) };
+  return null;
+}
+
 // src/shared/settings.ts
 var DEFAULT_SETTINGS = {
   checkinTimeoutMs: 15000,
@@ -702,6 +790,7 @@ var DEFAULT_SETTINGS = {
     kind: "auto",
     executablePath: ""
   },
+  proxyUrl: "",
   remote: {
     sshHost: "LightsailUS",
     localPort: 13431,
@@ -743,6 +832,7 @@ function mergeSettings(base, patch) {
     extension: {
       allowedOrigin: extensionOrigin(String(extension.allowedOrigin ?? base.extension.allowedOrigin))
     },
+    proxyUrl: proxyUrlOr(p.proxyUrl, base.proxyUrl ?? ""),
     remote: {
       sshHost: stringOr(remote.sshHost, base.remote.sshHost),
       localPort: clampNumber(remote.localPort ?? base.remote.localPort, base.remote.localPort, 1, 65535),
@@ -755,6 +845,15 @@ function mergeSettings(base, patch) {
 }
 function stringOr(v, fallback) {
   return typeof v === "string" && v.trim() ? v.trim() : fallback;
+}
+function proxyUrlOr(v, fallback) {
+  if (typeof v !== "string")
+    return fallback;
+  const trimmed = v.trim();
+  if (!trimmed)
+    return "";
+  const split = splitProxy(trimmed);
+  return split.sanitized ?? fallback;
 }
 function extensionOrigin(raw) {
   const value = raw.trim();
@@ -921,7 +1020,7 @@ function credentialHeaders(site, cred) {
 var newApiAdapter = {
   id: "new-api",
   explicitIds: ["new-api", "new_api", "newapi"],
-  verified: true,
+  verified: { balance: true, checkin: "verified" },
   bearerAuth: false,
   match(snapshot) {
     const data = snapshot.data;
@@ -966,16 +1065,82 @@ var newApiAdapter = {
     return { ok: true, message: "\u7B7E\u5230\u6210\u529F" };
   },
   statusUrl: (site) => `${site.origin}/api/user/self`,
-  checkedInToday: detectSelfCheckin
+  checkedInToday: detectSelfCheckin,
+  captureHints() {
+    return {
+      storage: [{ area: "local", path: "user.id", as: "userId" }],
+      cookies: [{ name: "session", httpOnly: true, as: "cookie" }]
+    };
+  }
 };
 function deriveFamily(id, extra = {}) {
   const { explicitIds = [], match, ...rest } = extra;
-  return { ...newApiAdapter, id, verified: false, explicitIds, match, ...rest };
+  return {
+    ...newApiAdapter,
+    id,
+    verified: { balance: false, checkin: "pending" },
+    explicitIds,
+    match,
+    ...rest
+  };
 }
 function hasOneApiMarkers(snapshot) {
   const data = snapshot.data;
   return !!data && (data.version !== undefined || data.start_time !== undefined);
 }
+
+// src/service/adapters/families/new-api-session/index.ts
+function monthKey(now) {
+  return dayKey(now).slice(0, 7);
+}
+function isJwt(value) {
+  return value.split(".").length === 3;
+}
+var newApiSessionAdapter = {
+  ...newApiAdapter,
+  id: "new-api-session",
+  explicitIds: ["new-api-session", "new_api_session"],
+  verified: { balance: true, checkin: "pending" },
+  bearerAuth: true,
+  match: () => false,
+  refresh: {
+    usesCookie: true,
+    url: (site) => `${site.origin}/api/user/auth/refresh`,
+    body: () => {
+      return;
+    },
+    parse(parsed) {
+      const data = extractData(parsed);
+      const token = String(data?.access_token ?? "").trim();
+      if (!token || !isJwt(token))
+        return null;
+      const expiresSec = Number(data?.access_expires_at);
+      return {
+        bearerToken: token,
+        ...Number.isFinite(expiresSec) && expiresSec > 0 ? { expiresAt: expiresSec * 1000 } : {}
+      };
+    }
+  },
+  defaultCheckinPath: "/api/user/checkin",
+  checkinUrl: (site) => `${site.origin}/api/user/checkin`,
+  parseCheckin(parsed, _outcome) {
+    const message = messageOf(parsed, "");
+    if (/already checked in|already signed|\u5DF2\u7B7E\u5230|\u5DF2\u7ECF\u7B7E\u5230/i.test(message)) {
+      return { ok: true, message, alreadyDone: true };
+    }
+    const failure = apiSaysFailed(parsed);
+    if (failure)
+      return { ok: false, message: failure };
+    return { ok: true, message: "\u7B7E\u5230\u6210\u529F" };
+  },
+  checkinStatus: {
+    url: (site, now) => `${site.origin}/api/user/checkin?month=${monthKey(now)}`,
+    parse: (parsed) => extractData(parsed)?.stats?.checked_in_today === true
+  },
+  captureHints() {
+    return { storage: [], cookies: [] };
+  }
+};
 
 // src/service/adapters/families/sub2api/index.ts
 var sub2apiAdapter = deriveFamily("sub2api", {
@@ -985,6 +1150,58 @@ var sub2apiAdapter = deriveFamily("sub2api", {
     return !!data && (data.sub2api === true || data.sub2api_oauth !== undefined);
   }
 });
+
+// src/service/adapters/plugins/toter/index.ts
+function cookieHeaders(mgmt) {
+  const headers = { Accept: "application/json" };
+  if (mgmt.cookie)
+    headers.Cookie = mgmt.cookie;
+  return headers;
+}
+var toterAdapter = {
+  id: "toter",
+  explicitIds: ["toter", "xiaoen-go"],
+  verified: { balance: true, checkin: "pending" },
+  bearerAuth: false,
+  headers(_site, cred) {
+    if (cred.kind === "mgmt")
+      return cookieHeaders(cred.mgmt);
+    throw new Error("toter \u7AD9\u70B9\u4EC5\u652F\u6301 Cookie \u4F1A\u8BDD\uFF0C\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u51ED\u636E");
+  },
+  selfUrl: (site) => `${site.origin}/api/auth/me`,
+  parseBalance(site, parsed) {
+    const data = extractData(parsed);
+    const quota = numberField(data, "quota");
+    const used = numberField(data, "usedQuota");
+    const perUsd = site.quotaPerUsd > 0 ? site.quotaPerUsd : 1;
+    return { quota, usedQuota: used, remainingUsd: quota / perUsd, usedUsd: used / perUsd };
+  },
+  noTokenList: true,
+  tokensUrl: (site) => `${site.origin}/api/user/tokens`,
+  parseTokens(_site, _parsed) {
+    return [];
+  },
+  tokenKeyUrl: (site, tokenId) => `${site.origin}/api/user/tokens/${tokenId}`,
+  parseTokenKey(_parsed, _tokenId) {
+    return null;
+  },
+  defaultCheckinPath: "/api/user/signin",
+  checkinUrl: (site) => `${site.origin}${site.checkinPath ?? "/api/user/signin"}`,
+  parseCheckin(parsed, _outcome) {
+    if (parsed && typeof parsed === "object" && parsed.success === true) {
+      return { ok: true, message: "\u7B7E\u5230\u6210\u529F" };
+    }
+    const message = String(parsed?.message ?? "");
+    if (/already|\u5DF2\u7B7E\u5230|\u5DF2\u7ECF\u7B7E\u5230/i.test(message))
+      return { ok: true, message, alreadyDone: true };
+    return { ok: false, message: message || "\u7B7E\u5230\u5931\u8D25" };
+  },
+  statusUrl: (site) => `${site.origin}/api/auth/me`,
+  checkedInToday: (parsed) => extractData(parsed)?.hasSignedInToday === true,
+  captureHints() {
+    return { storage: [], cookies: [] };
+  }
+};
 
 // src/service/adapters/plugins/xingchiapi/index.ts
 function envelopeOk(parsed) {
@@ -1009,7 +1226,7 @@ function hasSetupShape(data) {
 var xingchiapiAdapter = {
   id: "xingchiapi",
   explicitIds: ["xingchiapi"],
-  verified: true,
+  verified: { balance: true, checkin: "verified" },
   bearerAuth: true,
   match(snapshot) {
     return hasSetupShape(snapshot.setup) || hasSetupShape(snapshot.data);
@@ -1105,7 +1322,7 @@ function fail() {
 }
 var missingAdapter = {
   id: MISSING_ADAPTER_ID,
-  verified: false,
+  verified: { balance: false, checkin: "pending" },
   bearerAuth: false,
   headers: fail,
   selfUrl: fail,
@@ -1138,7 +1355,9 @@ var veloeraAdapter = deriveFamily("veloera", {
 });
 var BUILTINS = [
   xingchiapiAdapter,
+  toterAdapter,
   ...PLUGIN_ADAPTERS,
+  newApiSessionAdapter,
   veloeraAdapter,
   sub2apiAdapter,
   newApiAdapter,
@@ -1159,6 +1378,9 @@ function isAdapterMissing(id) {
 }
 function isBearerSite(id) {
   return adapterFor(id).bearerAuth;
+}
+function isCheckinVerified(adapter) {
+  return adapter.verified.checkin === "verified";
 }
 // src/service/store.ts
 class ApiError extends Error {
@@ -1365,13 +1587,18 @@ class SiteStore {
     const hasMgmt = !!(credentials.mgmt?.accessToken || credentials.mgmt?.bearerToken || credentials.mgmt?.cookie);
     const hasApiKey = !!credentials.apiKey;
     const token = tokenExpiryView(site, credentials.mgmt, this.deps.now());
-    const bearerAuth = adapterFor(site.siteType).bearerAuth;
+    const adapter = adapterFor(site.siteType);
+    const bearerAuth = adapter.bearerAuth;
     return {
       ...site,
       hasKey: hasMgmt || hasApiKey,
       hasMgmt,
       hasApiKey,
       authState: authStateOf(site, hasMgmt, hasApiKey, token),
+      verify: {
+        balance: adapter.verified.balance ? "verified" : "pending",
+        checkin: adapter.verified.checkin
+      },
       checkin: {
         today,
         status,
@@ -1385,7 +1612,7 @@ class SiteStore {
       adapterMissing: isAdapterMissing(site.siteType),
       bearerAuth,
       ...token ? { token } : {},
-      ...bearerAuth && credentials.mgmt?.refreshToken ? { hasRefreshToken: true } : {}
+      ...bearerAuth && (credentials.mgmt?.refreshToken || adapter.refresh?.usesCookie && credentials.mgmt?.cookie) ? { hasRefreshToken: true } : {}
     };
   }
   async views() {
@@ -1479,6 +1706,8 @@ class SiteStore {
     if (!ID_RE.test(siteType)) {
       throw new ApiError(400, "invalid_siteType", `siteType \u53D6\u503C\u975E\u6CD5\uFF1A${siteType}`);
     }
+    const proxyRaw = body.proxyUrl ?? existing?.proxyUrl;
+    const proxyUrl = proxyRaw === undefined || proxyRaw === null || String(proxyRaw).trim() === "" ? undefined : splitProxy(String(proxyRaw).trim()).sanitized;
     const checkinMode = normalizeCheckinMode(body.checkinMode ?? existing?.checkinMode ?? "manual_link");
     const deployTarget = pick(body.deployTarget ?? existing?.deployTarget ?? "local_only", DEPLOY_TARGET_SET, "deployTarget");
     const remoteIdRaw = body.remoteId ?? existing?.remoteId ?? REMOTE_ID_MAP[id] ?? id;
@@ -1489,7 +1718,14 @@ class SiteStore {
     const quotaPerUsd = numberOr(body.quotaPerUsd ?? existing?.quotaPerUsd, 500000);
     if (!(quotaPerUsd > 0))
       throw new ApiError(400, "invalid_quota", "quotaPerUsd \u5FC5\u987B\u4E3A\u6B63\u6570");
-    const checkinPath = sanitizePath(body.checkinPath ?? existing?.checkinPath ?? "/api/user/sign_in");
+    const adapterDefaultPath = (() => {
+      try {
+        return adapterFor(siteType).defaultCheckinPath;
+      } catch {
+        return;
+      }
+    })();
+    const checkinPath = sanitizePath(body.checkinPath ?? existing?.checkinPath ?? adapterDefaultPath ?? "/api/user/sign_in");
     const checkinPage = sanitizePath(body.checkinPage ?? existing?.checkinPage ?? "/console/personal");
     const userIdRaw = body.userId ?? existing?.userId;
     const userId = userIdRaw === undefined || userIdRaw === null || String(userIdRaw).trim() === "" ? undefined : String(userIdRaw).trim();
@@ -1508,6 +1744,7 @@ class SiteStore {
       checkinPath,
       checkinPage,
       ...userId ? { userId } : {},
+      ...proxyUrl ? { proxyUrl } : {},
       ...existing?.authStatus ? { authStatus: existing.authStatus } : {},
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso
@@ -1675,7 +1912,7 @@ function tokenExpiryView(site, mgmt, nowMs) {
     expired: remainingSec !== null && remainingSec <= 0,
     shortLived,
     expiringSoon: !shortLived && remainingSec !== null && remainingSec > 0 && remainingSec < EXPIRING_SOON_SEC,
-    refreshable: !!(adapter.refresh && mgmt.refreshToken)
+    refreshable: !!(adapter.refresh && (mgmt.refreshToken || adapter.refresh.usesCookie && mgmt.cookie))
   };
 }
 function mgmtFromBody(body) {
@@ -1783,19 +2020,39 @@ async function acquireCheckinLock(path, opts = {}) {
 
 // src/shared/http.ts
 var CHALLENGE_MARKERS = ["var arg1=", "CF_APP_WAF", "Just a moment", "cf-challenge", "challenge-platform"];
+function proxyParts(label) {
+  const m = /^(.+):(\d+)$/.exec(label.trim());
+  if (!m)
+    return;
+  const port = Number(m[2]);
+  return Number.isFinite(port) ? { host: m[1], port } : undefined;
+}
+function hostOf(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
 async function httpRequest(url, opts = {}) {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 15000;
   const maxBodyBytes = opts.maxBodyBytes ?? 1048576;
+  const host = hostOf(url);
+  const proxy = host ? effectiveProxy({ targetHost: host, globalHostPort: opts.proxyUrl ?? "" }) : null;
+  const viaProxy = proxy ? proxyParts(proxy.label) : undefined;
+  const init = {
+    method: opts.method ?? "GET",
+    headers: opts.headers,
+    body: opts.body,
+    redirect: "manual",
+    signal: AbortSignal.timeout(timeoutMs)
+  };
+  if (proxy)
+    init.proxy = proxy.url;
   let res;
   try {
-    res = await fetchImpl(url, {
-      method: opts.method ?? "GET",
-      headers: opts.headers,
-      body: opts.body,
-      redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs)
-    });
+    res = await fetchImpl(url, init);
   } catch (err) {
     const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
     return {
@@ -1805,7 +2062,8 @@ async function httpRequest(url, opts = {}) {
       headers: {},
       redirected: false,
       timedOut,
-      error: timedOut ? `\u8BF7\u6C42\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09` : redact(err?.message ?? String(err))
+      error: timedOut ? `\u8BF7\u6C42\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09` : redact(err?.message ?? String(err)),
+      ...viaProxy ? { viaProxy } : {}
     };
   }
   const headers = {};
@@ -1842,7 +2100,17 @@ async function httpRequest(url, opts = {}) {
     await res.body?.cancel().catch(() => {});
   }
   const challenge = CHALLENGE_MARKERS.find((m) => body.includes(m));
-  return { status, ok: status >= 200 && status < 300, body, headers, redirected, location, challenge, error };
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    body,
+    headers,
+    redirected,
+    location,
+    challenge,
+    error,
+    ...viaProxy ? { viaProxy } : {}
+  };
 }
 function diagnostic(outcome) {
   if (outcome.timedOut)
@@ -1871,7 +2139,53 @@ function parseJsonBody(body) {
     return null;
   }
 }
+
+// src/shared/upstream-error.ts
+function classifyUpstream(outcome) {
+  if (outcome.timedOut)
+    return "upstream_timeout";
+  if (outcome.status === 0)
+    return "upstream_unreachable";
+  if (outcome.status >= 500)
+    return "upstream_unreachable";
+  return "refresh_transient";
+}
+function upstreamMessage(code) {
+  switch (code) {
+    case "upstream_timeout":
+      return "\u4E0A\u6E38\u7AD9\u70B9\u8BF7\u6C42\u8D85\u65F6";
+    case "upstream_unreachable":
+      return "\u4E0A\u6E38\u7AD9\u70B9\u4E0D\u53EF\u8FBE";
+    default:
+      return "\u4E0A\u6E38\u7AD9\u70B9\u6682\u65F6\u65E0\u6CD5\u5B8C\u6210\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5";
+  }
+}
+function upstreamDetail(outcome, url) {
+  let host = "";
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    host = "";
+  }
+  return {
+    host,
+    status: outcome.status,
+    viaProxy: outcome.viaProxy ? `${outcome.viaProxy.host}:${outcome.viaProxy.port}` : null
+  };
+}
 // src/service/checkin.ts
+async function proxyForSite(ctx, site) {
+  const auth = await ctx.store.readVault((d) => d.proxyAuth).catch(() => {
+    return;
+  });
+  const siteHost = (site.proxyUrl ?? "").trim();
+  if (siteHost)
+    return buildProxyUrl(siteHost, auth?.bySite?.[site.id]) ?? "";
+  const globalHost = (ctx.settings.proxyUrl ?? "").trim();
+  if (globalHost)
+    return buildProxyUrl(globalHost, auth?.global) ?? "";
+  return "";
+}
 var REFRESH_BEFORE_MS = 2 * 60 * 60 * 1000;
 var REFRESH_LOCK_WAIT_MS = 5000;
 var REFRESH_LOCK_STALE_MS = 60000;
@@ -1889,9 +2203,15 @@ async function freshCredential(ctx, site, cred, force = false) {
   const refresh = adapter.refresh;
   const mgmt = cred.mgmt;
   const token = mgmt.bearerToken || mgmt.accessToken;
-  if (!refresh || !mgmt.refreshToken || !token)
+  if (!refresh)
     return cred;
-  if (!force) {
+  if (refresh.usesCookie) {
+    if (!mgmt.cookie)
+      return cred;
+  } else if (!mgmt.refreshToken || !token) {
+    return cred;
+  }
+  if (!force && token) {
     const { remainingSec } = readJwtExpiry(token, ctx.now());
     if (remainingSec === null || remainingSec * 1000 > refreshWindowMs(token, ctx.now()))
       return cred;
@@ -1919,12 +2239,19 @@ async function doRefresh(ctx, site, refresh, mgmt) {
     const reused = await reuseIfRefreshed(ctx, site, mgmt);
     if (reused)
       return reused;
+    const body = refresh.body?.(mgmt.refreshToken ?? "");
+    const headers = { Accept: "application/json" };
+    if (body !== undefined)
+      headers["Content-Type"] = "application/json";
+    if (refresh.usesCookie && mgmt.cookie)
+      headers.Cookie = mgmt.cookie;
     const outcome = await httpRequest(refresh.url(site), {
       fetchImpl: ctx.fetchImpl,
       method: "POST",
       timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: { Accept: "application/json", "Content-Type": "application/json" },
-      body: refresh.body(mgmt.refreshToken)
+      headers,
+      ...body !== undefined ? { body } : {},
+      proxyUrl: await proxyForSite(ctx, site)
     });
     const parsed = parseJsonBody(outcome.body);
     const next = outcome.ok ? refresh.parse(parsed) : null;
@@ -1941,10 +2268,14 @@ async function doRefresh(ctx, site, refresh, mgmt) {
           auth: "rejected"
         });
       }
+      const code = classifyUpstream(outcome);
       ctx.logger.warn("auth.refresh", `\u7AD9\u70B9 ${site.id} \u4EE4\u724C\u5237\u65B0\u6682\u65F6\u5931\u8D25\uFF08HTTP ${status}\uFF09`, site.id);
-      throw new ApiError(status === 0 ? 503 : 502, "refresh_transient", "\u7AD9\u70B9\u4EE4\u724C\u5237\u65B0\u6682\u65F6\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5", { status, transient: true });
+      throw new ApiError(502, code, `${upstreamMessage(code)}\uFF08\u4EE4\u724C\u5237\u65B0\u5931\u8D25\uFF09`, {
+        ...upstreamDetail(outcome, refresh.url(site)),
+        transient: true
+      });
     }
-    const expiresAt = readJwtExpiry(next.bearerToken, ctx.now()).expMs;
+    const expiresAt = next.expiresAt ?? readJwtExpiry(next.bearerToken, ctx.now()).expMs;
     const refreshToken = next.refreshToken ?? mgmt.refreshToken;
     await ctx.store.update(site.id, {
       mgmt: {
@@ -1985,8 +2316,8 @@ async function acquireRefreshLock(ctx, siteId) {
     if (handle)
       return handle;
     if (ctx.now() >= deadline || attempt >= maxAttempts) {
-      throw new ApiError(503, "refresh_transient", "\u53E6\u4E00\u4E2A\u8FDB\u7A0B\u6B63\u5728\u5237\u65B0\u8BE5\u7AD9\u70B9\u4EE4\u724C\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5", {
-        transient: true
+      throw new ApiError(409, "refresh_busy", "\u53E6\u4E00\u4E2A\u8FDB\u7A0B\u6B63\u5728\u5237\u65B0\u8BE5\u7AD9\u70B9\u4EE4\u724C\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5", {
+        retryable: true
       });
     }
     await sleep(150);
@@ -2000,7 +2331,8 @@ async function fetchSelf(ctx, site, cred) {
   const outcome = await httpRequest(adapter.selfUrl(site), {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, cred)
+    headers: adapter.headers(site, cred),
+    proxyUrl: await proxyForSite(ctx, site)
   });
   return { outcome, json: parseJsonBody(outcome.body) };
 }
@@ -2028,10 +2360,14 @@ async function getBalance(ctx, site, cred) {
 async function getTokens(ctx, site, cred) {
   cred = await freshCredential(ctx, site, cred);
   const adapter = adapterFor(site.siteType);
+  if (adapter.noTokenList)
+    return [];
+  const proxyUrl = await proxyForSite(ctx, site);
   const send = (c) => httpRequest(adapter.tokensUrl(site), {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, c)
+    headers: adapter.headers(site, c),
+    proxyUrl
   });
   let outcome = await send(cred);
   if (outcome.status === 401) {
@@ -2051,10 +2387,12 @@ async function getTokenKey(ctx, site, cred, tokenId) {
     throw new ApiError(400, "token_id_invalid", "tokenId \u5FC5\u987B\u662F\u6570\u5B57");
   cred = await freshCredential(ctx, site, cred);
   const adapter = adapterFor(site.siteType);
+  const proxyUrl = await proxyForSite(ctx, site);
   const send = (c) => httpRequest(adapter.tokenKeyUrl(site, tokenId), {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, c)
+    headers: adapter.headers(site, c),
+    proxyUrl
   });
   let outcome = await send(cred);
   if (outcome.status === 401) {
@@ -2149,12 +2487,37 @@ async function httpCheckinWithCredential(ctx, site, cred, source, note) {
   }
   cred = await freshCredential(ctx, site, cred);
   const adapter = adapterFor(site.siteType);
+  if (adapter.checkinStatus) {
+    const probe = await httpRequest(adapter.checkinStatus.url(site, ctx.now()), {
+      fetchImpl: ctx.fetchImpl,
+      timeoutMs: ctx.settings.checkinTimeoutMs,
+      headers: adapter.headers(site, cred),
+      proxyUrl: await proxyForSite(ctx, site)
+    }).catch(() => null);
+    const json = probe ? parseJsonBody(probe.body) : null;
+    if (probe?.ok && !diagnostic(probe) && adapter.checkinStatus.parse(json)) {
+      const status = before.days?.[today]?.status === "manual" ? "manual" : "ok";
+      const state = await record(ctx, site, today, status, source, note, false);
+      return {
+        ok: true,
+        siteId: site.id,
+        day: today,
+        status,
+        streak: state.streak,
+        dryRun: false,
+        idempotent: true,
+        message: "\u4ECA\u65E5\u5DF2\u7B7E\u5230\uFF0C\u5E42\u7B49\u8DF3\u8FC7",
+        httpStatus: probe.status
+      };
+    }
+  }
   const outcome = await httpRequest(adapter.checkinUrl(site), {
     fetchImpl: ctx.fetchImpl,
     method: "POST",
     timeoutMs: ctx.settings.checkinTimeoutMs,
     headers: { ...adapter.headers(site, cred), "Content-Type": "application/json" },
-    body: "{}"
+    body: "{}",
+    proxyUrl: await proxyForSite(ctx, site)
   });
   const diag = diagnostic(outcome);
   const verdict = adapter.parseCheckin(parseJsonBody(outcome.body), outcome);
@@ -2186,10 +2549,12 @@ async function confirmBrowserCheckin(ctx, site, note) {
   return ctx.store.withSiteAuth(site.id, async (cred) => {
     cred = await freshCredential(ctx, site, cred);
     const adapter = adapterFor(site.siteType);
-    const outcome = await httpRequest(adapter.statusUrl(site), {
+    const statusEndpoint = adapter.checkinStatus ? adapter.checkinStatus.url(site, ctx.now()) : adapter.statusUrl(site);
+    const outcome = await httpRequest(statusEndpoint, {
       fetchImpl: ctx.fetchImpl,
       timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: adapter.headers(site, cred)
+      headers: adapter.headers(site, cred),
+      proxyUrl: await proxyForSite(ctx, site)
     });
     const json = parseJsonBody(outcome.body);
     const diag = diagnostic(outcome);
@@ -2199,7 +2564,7 @@ async function confirmBrowserCheckin(ctx, site, note) {
         status: outcome.status
       });
     }
-    const confirmed = adapter.checkedInToday(json, today);
+    const confirmed = adapter.checkinStatus ? adapter.checkinStatus.parse(json) : adapter.checkedInToday(json, today);
     const status = confirmed ? "ok" : "manual";
     const state = await record(ctx, site, today, status, "browser", note, false);
     ctx.logger.info("checkin.browser", `\u7AD9\u70B9 ${site.id} \u6D4F\u89C8\u5668\u7B7E\u5230\u5DF2${confirmed ? "\u81EA\u52A8\u786E\u8BA4" : "\u4EBA\u5DE5\u786E\u8BA4"}`, site.id);
@@ -2407,11 +2772,13 @@ async function fetchModels(ctx, site, key, opts = {}) {
   const urls = modelsUrl(site.proto, site.baseUrl);
   let lastDiag = "";
   let lastStatus = 0;
+  const proxyUrl = await proxyForSite(ctx, site);
   for (const url of urls) {
     const outcome = await httpRequest(url, {
       fetchImpl: ctx.fetchImpl,
       timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: catalogHeaders(site.proto, key)
+      headers: catalogHeaders(site.proto, key),
+      proxyUrl
     });
     lastStatus = outcome.status;
     const diag = diagnostic(outcome);
@@ -2734,7 +3101,8 @@ async function syncSite(deps, site, key, models, token) {
         "X-Welfare-Token": token,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      proxyUrl: deps.settings.proxyUrl ?? ""
     });
     const diag = describeRemoteFailure(outcome.status, outcome);
     if (!outcome.ok || diag) {
@@ -2753,7 +3121,8 @@ async function removeRemote(deps, remoteId, token) {
       fetchImpl: deps.fetchImpl,
       method: "DELETE",
       timeoutMs: deps.settings.remote.timeoutMs,
-      headers: { "X-Welfare-Token": token }
+      headers: { "X-Welfare-Token": token },
+      proxyUrl: deps.settings.proxyUrl ?? ""
     });
     if (outcome.status === 404) {
       deps.logger.info("remote.remove.ok", `\u8FDC\u7AEF\u5DF2\u4E0D\u5B58\u5728 ${remoteId}\uFF0C\u5E42\u7B49\u6210\u529F`);
@@ -3943,6 +4312,13 @@ var DEFAULT_CHECKIN_PATHS = {
   custom: "/api/user/sign_in"
 };
 var FALLBACK_CHECKIN_PATH = "/api/user/sign_in";
+function adapterDefaultCheckinPath(siteType) {
+  try {
+    return adapterFor(siteType).defaultCheckinPath;
+  } catch {
+    return;
+  }
+}
 var MAX_NAME_LENGTH = 80;
 var MAX_PAGE_LENGTH = 200;
 var MAX_BODY_BYTES = 1048576;
@@ -3957,7 +4333,8 @@ async function discoverSite(ctx, rawOrigin) {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings?.checkinTimeoutMs ?? 15000,
     maxBodyBytes: MAX_BODY_BYTES,
-    headers: { Accept: "application/json" }
+    headers: { Accept: "application/json" },
+    proxyUrl: ctx.proxyUrl ?? ""
   }).catch((err) => ({
     status: 0,
     ok: false,
@@ -3984,7 +4361,7 @@ async function discoverSite(ctx, rawOrigin) {
       return {
         ...defaultDiscovery(origin),
         siteType: "xingchiapi",
-        checkinMode: "manual_link",
+        checkinMode: isCheckinVerified(adapterFor("xingchiapi")) ? "http_auto" : "manual_link",
         checkinPath: DEFAULT_CHECKIN_PATHS.xingchiapi,
         checkinPage: "/dashboard",
         warnings
@@ -4012,7 +4389,8 @@ async function discoverSite(ctx, rawOrigin) {
     warnings.push("\u672A\u80FD\u4ECE /api/status \u8BC6\u522B\u7AD9\u70B9\u7C7B\u578B\uFF0C\u5DF2\u6309 custom \u5904\u7406");
   }
   const turnstile = data.turnstile_check === true;
-  const checkinMode = detectCheckinMode(data.checkin_enabled, turnstile);
+  const rawMode = detectCheckinMode(data.checkin_enabled, turnstile);
+  const checkinMode = rawMode === "http_auto" && !isCheckinVerified(adapterFor(siteType)) ? "manual_link" : rawMode;
   const discovery = {
     origin,
     name: cleanName2(data.system_name) || cleanName2(data.site_name) || cleanName2(data.name) || safeHost(origin),
@@ -4020,7 +4398,7 @@ async function discoverSite(ctx, rawOrigin) {
     proto: detectProto(data),
     quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? DEFAULT_QUOTA_PER_USD2,
     checkinMode,
-    checkinPath: DEFAULT_CHECKIN_PATHS[siteType] ?? FALLBACK_CHECKIN_PATH,
+    checkinPath: adapterDefaultCheckinPath(siteType) ?? DEFAULT_CHECKIN_PATHS[siteType] ?? FALLBACK_CHECKIN_PATH,
     checkinPage: siteType === "xingchiapi" ? "/dashboard" : sanitizeCheckinPage(data.checkin_page),
     loginMethods: detectLoginMethods(data),
     turnstile,
@@ -4063,7 +4441,8 @@ async function probeSetupStatus(ctx, origin) {
     fetchImpl: ctx.fetchImpl,
     timeoutMs: ctx.settings?.checkinTimeoutMs ?? 15000,
     maxBodyBytes: MAX_BODY_BYTES,
-    headers: { Accept: "application/json" }
+    headers: { Accept: "application/json" },
+    proxyUrl: ctx.proxyUrl ?? ""
   }).catch(() => null);
   if (!outcome || !outcome.ok)
     return null;
@@ -4287,12 +4666,162 @@ function captureHintsFor(site) {
   const hints = adapterFor(site.siteType).captureHints?.(site) ?? { storage: [], cookies: [] };
   return { origin: site.origin, storage: hints.storage, cookies: hints.cookies };
 }
-function emptyCaptureHints(origin) {
-  return { origin, storage: [], cookies: [] };
+function genericCaptureHints(origin) {
+  return {
+    origin,
+    storage: [
+      { area: "local", path: "user.id", as: "userId" },
+      { area: "local", path: "auth_token", as: "bearer" },
+      { area: "local", path: "refresh_token", as: "refresh" },
+      { area: "local", path: "refreshToken", as: "refresh" },
+      { area: "local", path: "userId", as: "userId" }
+    ],
+    cookies: []
+  };
+}
+
+// src/service/draft-store.ts
+class DraftStore {
+  deps;
+  constructor(deps) {
+    this.deps = deps;
+  }
+  async read() {
+    const file = await readJson(this.deps.paths.drafts, { drafts: [] });
+    const raw = Array.isArray(file.drafts) ? file.drafts : [];
+    return raw.filter((d) => d && typeof d === "object" && typeof d.id === "string");
+  }
+  async list() {
+    return this.read();
+  }
+  async get(id) {
+    return (await this.read()).find((d) => d.id === id) ?? null;
+  }
+  async put(input) {
+    const draft = {
+      id: input.id,
+      origin: input.origin,
+      name: input.name,
+      siteType: input.siteType,
+      createdAt: input.createdAt,
+      fields: input.fields
+    };
+    const drafts = (await this.read()).filter((d) => d.id !== draft.id);
+    drafts.push(draft);
+    await writeJsonAtomic(this.deps.paths.drafts, { drafts });
+    await this.deps.vault.update((data) => {
+      data.drafts = { ...data.drafts ?? {}, [draft.id]: input.credential };
+      return data;
+    });
+    return draft;
+  }
+  async credential(id) {
+    return this.deps.vault.with((data) => data.drafts?.[id] ?? {});
+  }
+  async remove(id) {
+    const drafts = await this.read();
+    const next = drafts.filter((d) => d.id !== id);
+    if (next.length === drafts.length)
+      return false;
+    await writeJsonAtomic(this.deps.paths.drafts, { drafts: next });
+    await this.deps.vault.update((data) => {
+      if (data.drafts)
+        delete data.drafts[id];
+      return data;
+    });
+    return true;
+  }
 }
 
 // src/service/extension.ts
 import { createHash as createHash2, randomBytes as randomBytes2, randomInt, timingSafeEqual } from "crypto";
+
+// src/shared/json-path.ts
+function readPath(root, path) {
+  const tokens = tokenize(path);
+  if (!tokens.length)
+    return;
+  return evaluate(root, tokens, 0);
+}
+function tokenize(path) {
+  const tokens = [];
+  const s = String(path ?? "");
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === ".") {
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      const end = s.indexOf("]", i);
+      if (end === -1)
+        return [];
+      const inner = s.slice(i + 1, end).trim();
+      if (inner === "*")
+        tokens.push("*");
+      else if (/^\d+$/.test(inner))
+        tokens.push(Number(inner));
+      else if (inner)
+        tokens.push(inner);
+      i = end + 1;
+      continue;
+    }
+    let j = i;
+    while (j < s.length && s[j] !== "." && s[j] !== "[")
+      j += 1;
+    const name = s.slice(i, j);
+    if (name)
+      tokens.push(name);
+    i = j;
+  }
+  return tokens;
+}
+function evaluate(node, tokens, idx) {
+  if (idx >= tokens.length)
+    return node;
+  let cur = node;
+  if (typeof cur === "string") {
+    const parsed = tryJson(cur);
+    if (parsed === undefined)
+      return;
+    cur = parsed;
+  }
+  const token = tokens[idx];
+  if (token === "*") {
+    if (!Array.isArray(cur))
+      return;
+    for (const item of cur) {
+      const found = evaluate(item, tokens, idx + 1);
+      if (!isEmpty(found))
+        return found;
+    }
+    return;
+  }
+  if (cur === null || typeof cur !== "object")
+    return;
+  if (typeof token === "number") {
+    if (!Array.isArray(cur))
+      return;
+    return evaluate(cur[token], tokens, idx + 1);
+  }
+  return evaluate(cur[token], tokens, idx + 1);
+}
+function isEmpty(value) {
+  return value === undefined || value === null || value === "";
+}
+function tryJson(value) {
+  const text = value.trim();
+  if (!text || text[0] !== "{" && text[0] !== "[")
+    return;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return;
+  }
+}
+
+// src/service/extension.ts
 var PAIR_CODE_TTL_MS = 5 * 60000;
 var MAX_EXTENSION_TOKENS = 8;
 function hashToken2(token) {
@@ -4429,30 +4958,70 @@ function cookieHeaderFor(site, cookies) {
   }
   return pairs.join("; ");
 }
-function localStorageCredential(localStorage, sessionStorage = {}) {
-  const pick = (...keys) => {
-    for (const key of keys) {
-      const value = localStorage[key]?.trim();
-      if (value)
-        return value;
+var CANONICAL_KEYS = {
+  bearer: ["auth_token"],
+  refresh: ["refresh_token", "refreshToken"],
+  userId: ["userId", "user_id", "new_api_user"]
+};
+function slotOf(as) {
+  return as === "bearer" || as === "refresh" || as === "userId" ? as : null;
+}
+function readRule(scope, rule, slot) {
+  const viaPath = readPath(scope.map, rule.path);
+  if (typeof viaPath === "string" && viaPath.trim())
+    return { value: viaPath.trim(), path: rule.path };
+  if (typeof viaPath === "number")
+    return { value: String(viaPath), path: rule.path };
+  for (const key of CANONICAL_KEYS[slot]) {
+    const value = scope.map[key]?.trim();
+    if (value)
+      return { value, path: rule.path };
+  }
+  return { value: "", path: rule.path };
+}
+function localStorageCredential(localStorage, sessionStorage = {}, rules) {
+  const scopes = [
+    { area: "local", map: localStorage },
+    { area: "session", map: sessionStorage }
+  ];
+  const out = { sources: {} };
+  const set = (slot, value, path, area) => {
+    if (slot === "bearer") {
+      if (!value || value.split(".").length !== 3)
+        return;
+      out.bearerToken = value;
+    } else if (slot === "refresh") {
+      out.refreshToken = value;
+    } else {
+      out.userId = value;
     }
-    for (const key of keys) {
-      const value = sessionStorage[key]?.trim();
-      if (value)
-        return value;
-    }
-    return "";
+    out.sources[slot] = { area, path };
   };
-  const out = {};
-  const authToken = pick("auth_token");
-  if (authToken && authToken.split(".").length === 3)
-    out.bearerToken = authToken;
-  const refresh = pick("refresh_token", "refreshToken");
-  if (refresh)
-    out.refreshToken = refresh;
-  const userId = pick("userId", "user_id", "new_api_user");
-  if (userId)
-    out.userId = userId;
+  for (const slot of ["bearer", "refresh", "userId"]) {
+    const slotRules = (rules ?? []).filter((r) => slotOf(r.as) === slot);
+    done:
+      for (const scope of scopes) {
+        for (const rule of slotRules.filter((r) => r.area === scope.area)) {
+          const { value, path } = readRule(scope, rule, slot);
+          if (value) {
+            set(slot, value, path, scope.area);
+            break done;
+          }
+        }
+      }
+    if (out.sources[slot])
+      continue;
+    legacy:
+      for (const scope of scopes) {
+        for (const key of CANONICAL_KEYS[slot]) {
+          const value = scope.map[key]?.trim();
+          if (value) {
+            set(slot, value, key, scope.area);
+            break legacy;
+          }
+        }
+      }
+  }
   return out;
 }
 function assertExtensionOrigin(origin) {
@@ -4606,7 +5175,7 @@ var LOCK_GRACE_MS = 3000;
 var LOCK_RETRY_MS = 300;
 async function captureCredentials(paths, site, opts = {}) {
   if (process.env.BROWSER_LOGIN_STUB === "1" && process.env.BROWSER_LOGIN_STUB_COOKIES) {
-    const cookies = parseStubCookies(process.env.BROWSER_LOGIN_STUB_COOKIES, hostOf(site.origin));
+    const cookies = parseStubCookies(process.env.BROWSER_LOGIN_STUB_COOKIES, hostOf2(site.origin));
     return buildCapture(site, cookies, []);
   }
   const session = sessions.get("login");
@@ -4624,7 +5193,7 @@ async function captureFromProfile(profileDir, site, opts = {}) {
     throw new ApiError(422, "cookie_db_unreadable", "\u627E\u4E0D\u5230\u6216\u65E0\u6CD5\u8BFB\u53D6\u4E13\u7528 Profile \u7684 Cookies \u6570\u636E\u5E93\uFF1B\u8BF7\u5148\u6253\u5F00\u767B\u5F55\u7A97\u53E3\u5E76\u5B8C\u6210\u767B\u5F55");
   }
   const rows = await readProfileCookies(profileDir, dbPath);
-  const host = hostOf(site.origin);
+  const host = hostOf2(site.origin);
   const hostRows = rows.filter((r) => hostMatches(r.hostKey, host));
   if (!hostRows.length) {
     throw new ApiError(422, "no_matching_host", `Cookie \u4E2D\u6CA1\u6709 ${host || "\u5F53\u524D\u7AD9\u70B9"} \u7684\u6761\u76EE\uFF1B\u53EF\u80FD\u672A\u767B\u5F55\u6210\u529F\uFF0C\u6216\u767B\u5F55\u843D\u5728\u4E86\u5176\u4ED6\u57DF\u540D`);
@@ -4699,7 +5268,7 @@ async function waitForUnlock(profileDir, graceMs) {
     await Bun.sleep(LOCK_RETRY_MS);
   }
 }
-function hostOf(origin) {
+function hostOf2(origin) {
   try {
     return new URL(origin).hostname.toLowerCase();
   } catch {
@@ -4876,7 +5445,7 @@ async function openExternal(url) {
   child.unref?.();
 }
 function cookieHeaderFor2(origin, cookies) {
-  const host = hostOf(origin);
+  const host = hostOf2(origin);
   if (!host)
     return "";
   const pairs = cookies.filter((c) => {
@@ -4953,6 +5522,7 @@ async function createApp(opts = {}) {
   const vault = new Vault(paths.vault, paths.vaultBak, { v1BackupPath: paths.vaultV1Bak });
   const token = await ensureUiToken(vault, logger);
   const store = new SiteStore({ paths, vault, logger, now });
+  const draftStore = new DraftStore({ paths, vault });
   const settings = await readSettings(paths.settings);
   const fetchImpl = opts.fetchImpl ?? fetch;
   const ctx = { paths, store, logger, now, fetchImpl, settings };
@@ -5066,9 +5636,44 @@ async function createApp(opts = {}) {
   async function refreshCtxSettings() {
     ctx.settings = await settingsNow();
   }
+  async function globalProxyUrl() {
+    const host = (ctx.settings.proxyUrl ?? "").trim();
+    if (!host)
+      return "";
+    const cred = await store.readVault((d) => d.proxyAuth?.global);
+    return buildProxyUrl(host, cred) ?? "";
+  }
+  async function applyProxyAuth(target, body) {
+    const proxyAuth = typeof body.proxyAuth === "string" ? body.proxyAuth.trim() : "";
+    const clear = body.clearProxyAuth === true;
+    if (!proxyAuth && !clear)
+      return;
+    await store.updateVault((data) => {
+      const auth = data.proxyAuth ?? {};
+      if ("global" in target) {
+        if (clear)
+          delete auth.global;
+        else
+          auth.global = proxyAuth;
+      } else {
+        const bySite = auth.bySite ?? {};
+        if (clear)
+          delete bySite[target.siteId];
+        else
+          bySite[target.siteId] = proxyAuth;
+        auth.bySite = bySite;
+      }
+      data.proxyAuth = auth;
+      return data;
+    });
+  }
   async function decorate(site, cache) {
     const credential = cache?.credentials[site.id] ?? await store.credential(site.id);
     const view = await store.view(site, credential);
+    const proxyAuth = cache?.proxyAuth ?? await store.readVault((d) => d.proxyAuth?.bySite).catch(() => {
+      return;
+    }) ?? {};
+    view.hasProxyAuth = !!proxyAuth[site.id];
     const catalogEntry = cache?.catalog.sites[site.id];
     view.catalog = catalogEntry ? catalogView(catalogEntry) : await getCatalog(ctx, site.id);
     const balances = cache?.balances ?? await readJson(paths.balances, { sites: {} });
@@ -5093,12 +5698,15 @@ async function createApp(opts = {}) {
     return view;
   }
   async function decorateAll(sites) {
-    const [credentials, catalog, balances] = await Promise.all([
+    const [credentials, catalog, balances, proxyAuth] = await Promise.all([
       store.readCredentialBatch(),
       readCatalog(paths),
-      readJson(paths.balances, { sites: {} })
+      readJson(paths.balances, { sites: {} }),
+      store.readVault((d) => d.proxyAuth?.bySite).catch(() => {
+        return;
+      })
     ]);
-    const cache = { credentials, catalog, balances };
+    const cache = { credentials, catalog, balances, proxyAuth: proxyAuth ?? {} };
     return Promise.all(sites.map((s) => decorate(s, cache)));
   }
   async function markAuthFailure(siteId, err) {
@@ -5213,7 +5821,7 @@ async function createApp(opts = {}) {
       }
       const sites = await store.list();
       const known = sites.find((s) => s.origin === target);
-      return jsonResponse(known ? captureHintsFor(known) : emptyCaptureHints(target), headers);
+      return jsonResponse(known ? captureHintsFor(known) : genericCaptureHints(target), headers);
     }
     if (path === "/api/extension/capture" && method === "POST") {
       const body = await readBody(request);
@@ -5233,32 +5841,36 @@ async function createApp(opts = {}) {
       const sites = await store.list();
       const existing = sites.find((s) => s.origin === captureOrigin);
       const cookie = cookieHeaderFor({ origin: captureOrigin }, capture.cookies);
-      const storage = localStorageCredential(capture.localStorage, capture.sessionStorage);
+      const hints = existing ? captureHintsFor(existing) : genericCaptureHints(captureOrigin);
+      const rules = hints.storage.map((s) => ({ area: s.area, path: s.path, as: s.as }));
+      const storage = localStorageCredential(capture.localStorage, capture.sessionStorage, rules);
       if (!existing) {
         const slug = slugFromOrigin(captureOrigin);
-        const draftId = sites.some((s) => s.id === slug) ? `${slug}-${randomBytes3(2).toString("hex")}` : slug;
-        const draft = await store.create({
+        const takenIds = new Set(sites.map((s) => s.id));
+        const takenDrafts = new Set((await draftStore.list()).map((d) => d.id));
+        const draftId = takenIds.has(slug) || takenDrafts.has(slug) ? `${slug}-${randomBytes3(2).toString("hex")}` : slug;
+        const hasStorageCred = !!(storage.bearerToken || storage.refreshToken || storage.userId);
+        const siteType = storage.bearerToken ? "xingchiapi" : !hasStorageCred && cookie ? "new-api-session" : "new-api";
+        const fields = buildDraftFields(rules, storage.sources, !!cookie);
+        const draft = await draftStore.put({
           id: draftId,
           name: new URL(captureOrigin).hostname,
           origin: captureOrigin,
-          siteType: storage.bearerToken ? "xingchiapi" : "new-api",
-          deployTarget: "local_only",
-          checkinMode: "manual_link",
-          confirmMultiIp: false,
-          ...cookie || storage.bearerToken || storage.refreshToken || storage.userId ? {
-            mgmt: {
-              ...cookie ? { cookie } : {},
-              ...storage.bearerToken ? { bearerToken: storage.bearerToken } : {},
-              ...storage.refreshToken ? { refreshToken: storage.refreshToken } : {},
-              ...storage.userId ? { userId: storage.userId } : {}
-            }
-          } : {}
+          siteType,
+          createdAt: new Date(now()).toISOString(),
+          fields,
+          credential: {
+            ...cookie ? { cookie } : {},
+            ...storage.bearerToken ? { bearerToken: storage.bearerToken } : {},
+            ...storage.refreshToken ? { refreshToken: storage.refreshToken } : {},
+            ...storage.userId ? { userId: storage.userId } : {}
+          }
         });
         await touchExtensionToken(vault, supplied, new Date(now()).toISOString());
         logger.info("extension.capture", `\u6269\u5C55\u91C7\u96C6\u5230\u672A\u767B\u8BB0\u7AD9\u70B9 ${draftId}\uFF0C\u5DF2\u751F\u6210\u5F85\u786E\u8BA4\u8349\u7A3F`, draftId);
         return jsonResponse({
           created: true,
-          draft: { id: draft.id, name: draft.name, origin: draft.origin, siteType: draft.siteType },
+          draft,
           captured: {
             cookies: capture.cookies.length,
             hasBearer: !!storage.bearerToken,
@@ -5343,7 +5955,7 @@ async function createApp(opts = {}) {
       return new Response(null, { status: 204, headers });
     }
     if (path === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.6.2", protocol: 1 }, headers);
+      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.7.0", protocol: 1 }, headers);
     }
     if (path === "/api/session" && request.method === "POST") {
       const origin = sanitizeOrigin(request.headers.get("origin"));
@@ -5425,7 +6037,7 @@ async function createApp(opts = {}) {
       if (!url.trim())
         return jsonError(400, "url_required", "\u8BF7\u586B\u5199\u7AD9\u70B9\u7F51\u5740", undefined, headers);
       await refreshCtxSettings();
-      const discovery = await discoverSite({ fetchImpl, settings: ctx.settings }, url);
+      const discovery = await discoverSite({ fetchImpl, settings: ctx.settings, proxyUrl: await globalProxyUrl() }, url);
       return jsonResponse({ discovery }, headers);
     }
     if (path === "/api/browser/status" && method === "GET") {
@@ -5533,6 +6145,53 @@ async function createApp(opts = {}) {
         site: await decorate(fresh)
       }, headers);
     }
+    if (parts[1] === "sites" && parts[2] === "drafts") {
+      if (parts[3] === undefined) {
+        if (method === "GET")
+          return jsonResponse({ drafts: await draftStore.list() }, headers);
+        return jsonError(405, "method_not_allowed", "\u4EC5\u652F\u6301 GET /api/sites/drafts", undefined, headers);
+      }
+      const draftId = decodeURIComponent(parts[3]);
+      if (parts[4] === "confirm" && method === "POST") {
+        const draft = await draftStore.get(draftId);
+        if (!draft)
+          return jsonError(404, "draft_not_found", `\u8349\u7A3F ${draftId} \u4E0D\u5B58\u5728`, undefined, headers);
+        const cred = await draftStore.credential(draftId);
+        const body = await readBody(request);
+        const siteType = typeof body.siteType === "string" && body.siteType.trim() ? body.siteType.trim() : draft.siteType;
+        if (!ID_RE.test(siteType) || isAdapterMissing(siteType)) {
+          return jsonError(400, "invalid_siteType", `siteType \u53D6\u503C\u975E\u6CD5\u6216\u672A\u6CE8\u518C\uFF1A${siteType}`, undefined, headers);
+        }
+        const mgmt = {
+          ...cred.cookie ? { cookie: cred.cookie } : {},
+          ...cred.bearerToken ? { bearerToken: cred.bearerToken } : {},
+          ...cred.refreshToken ? { refreshToken: cred.refreshToken } : {},
+          ...cred.userId ? { userId: cred.userId } : {}
+        };
+        const created = await store.create({
+          id: draft.id,
+          name: body.name ?? draft.name,
+          origin: draft.origin,
+          siteType,
+          deployTarget: body.deployTarget ?? "local_only",
+          checkinMode: body.checkinMode ?? "manual_link",
+          confirmMultiIp: body.confirmMultiIp === true,
+          ...typeof body.proxyUrl === "string" ? { proxyUrl: body.proxyUrl } : {},
+          ...Object.keys(mgmt).length ? { mgmt } : {}
+        });
+        await applyProxyAuth({ siteId: draft.id }, body);
+        await draftStore.remove(draft.id);
+        logger.info("draft.confirm", `\u8349\u7A3F ${draft.id} \u5DF2\u786E\u8BA4\u5E76\u5EFA\u7AD9`, draft.id);
+        return jsonResponse({ created: true, site: await decorate(created) }, headers, 201);
+      }
+      if (parts[4] === undefined && method === "DELETE") {
+        const removed = await draftStore.remove(draftId);
+        if (!removed)
+          return jsonError(404, "draft_not_found", `\u8349\u7A3F ${draftId} \u4E0D\u5B58\u5728`, undefined, headers);
+        return jsonResponse({ removed: true, id: draftId }, headers);
+      }
+      return jsonError(404, "not_found", "Not found", undefined, headers);
+    }
     if (parts[1] === "sites" && parts[2]) {
       const id = decodeURIComponent(parts[2]);
       const site = await store.get(id);
@@ -5543,12 +6202,18 @@ async function createApp(opts = {}) {
       const body = method === "GET" || method === "DELETE" ? {} : await readBody(request);
       if (sub === undefined && method === "PATCH") {
         const view = await store.update(id, body);
+        await applyProxyAuth({ siteId: id }, body);
         return jsonResponse({ site: await decorate(view) }, headers);
       }
       if (sub === undefined && method === "DELETE") {
         if (!site)
           return jsonError(404, "site_not_found", `\u7AD9\u70B9 ${id} \u4E0D\u5B58\u5728`, undefined, headers);
         await store.remove(id);
+        await store.updateVault((data) => {
+          if (data.proxyAuth?.bySite)
+            delete data.proxyAuth.bySite[id];
+          return data;
+        });
         await unlink4(refreshLockPath(paths, id)).catch(() => {});
         return jsonResponse({ ok: true, id }, headers);
       }
@@ -5704,12 +6369,15 @@ async function createApp(opts = {}) {
     }
     if (path === "/api/settings" && method === "GET") {
       const hasRemoteToken = await store.readVault((d) => !!d.remoteToken);
-      return jsonResponse({ settings: await settingsNow(), hasRemoteToken }, headers);
+      const hasProxyAuth = await store.readVault((d) => !!d.proxyAuth?.global);
+      return jsonResponse({ settings: await settingsNow(), hasRemoteToken, hasProxyAuth }, headers);
     }
     if (path === "/api/settings" && method === "PUT") {
       const body = await readBody(request);
-      const next = await saveSettings(paths.settings, body.settings ?? body);
+      const settingsBody = isPlainObject(body.settings) ? body.settings : body;
+      const next = await saveSettings(paths.settings, settingsBody);
       ctx.settings = next;
+      await applyProxyAuth({ global: true }, settingsBody);
       if (typeof body.remoteToken === "string" && body.remoteToken.trim()) {
         const tokenValue = body.remoteToken.trim();
         await store.updateVault((data) => {
@@ -5722,7 +6390,8 @@ async function createApp(opts = {}) {
       }
       logger.info("settings.update", "\u8BBE\u7F6E\u5DF2\u66F4\u65B0");
       const hasRemoteToken = await store.readVault((d) => !!d.remoteToken);
-      return jsonResponse({ settings: next, hasRemoteToken }, headers);
+      const hasProxyAuth = await store.readVault((d) => !!d.proxyAuth?.global);
+      return jsonResponse({ settings: next, hasRemoteToken, hasProxyAuth }, headers);
     }
     if (path === "/api/magpie/providers" && method === "GET") {
       const list = await magpie.providers();
@@ -5805,7 +6474,7 @@ async function createApp(opts = {}) {
         node: process.versions.node ?? null,
         detectedBun: await detectBun(),
         magpieVersion: "0.1.5085",
-        plugin: { name: "magpie-welfare-hub", version: "3.6.2" }
+        plugin: { name: "magpie-welfare-hub", version: "3.7.0" }
       }, headers);
     }
     return jsonError(404, "not_found", `\u672A\u77E5\u63A5\u53E3 ${method} ${path}`, undefined, headers);
@@ -5881,6 +6550,25 @@ function slugFromOrigin(origin) {
   if (!/^[a-z0-9]/.test(s))
     s = ("s" + s).slice(0, 32);
   return s;
+}
+function buildDraftFields(rules, sources, hasCookie) {
+  const fields = [];
+  const seen = new Set;
+  for (const rule of rules) {
+    const key = rule.as;
+    const id = `${key}|${rule.area}|${rule.path}`;
+    if (seen.has(id))
+      continue;
+    seen.add(id);
+    const src = sources[key];
+    fields.push({
+      key,
+      sourcePath: `${rule.area}:${rule.path}`,
+      present: !!src && src.area === rule.area && src.path === rule.path
+    });
+  }
+  fields.push({ key: "cookie", sourcePath: "cookie", present: hasCookie });
+  return fields;
 }
 function hostAllowed(hostHeader) {
   if (!hostHeader)

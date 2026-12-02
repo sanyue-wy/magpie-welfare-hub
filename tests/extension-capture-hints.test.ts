@@ -72,12 +72,24 @@ describe("capture-hints route", () => {
     expect(r.json.error.code).toBe("capture_origin_invalid");
   });
 
-  test("an unknown origin degrades to an explicit empty hint set (200)", async () => {
+  test("an unknown origin degrades to the narrowed generic fallback (200)", async () => {
     t = await makeApp();
     const token = await pair(t.app, await issueCode(t.app));
     const r = await hints(t.app, "?origin=https://nobody-here.example", token);
     expect(r.status).toBe(200);
-    expect(r.json).toEqual({ origin: "https://nobody-here.example", storage: [], cookies: [] });
+    // Exactly `genericCaptureHints`: canonical slots only, no bare `token` key.
+    expect(r.json).toEqual({
+      origin: "https://nobody-here.example",
+      storage: [
+        { area: "local", path: "user.id", as: "userId" },
+        { area: "local", path: "auth_token", as: "bearer" },
+        { area: "local", path: "refresh_token", as: "refresh" },
+        { area: "local", path: "refreshToken", as: "refresh" },
+        { area: "local", path: "userId", as: "userId" },
+      ],
+      cookies: [],
+    });
+    expect((r.json.storage as any[]).some((s) => s.path === "token")).toBe(false);
   });
 
   test("a known origin resolves the adapter's hints, and the origin is normalized", async () => {

@@ -5,6 +5,7 @@ import type {
   CatalogFile,
   Site,
   SiteCredential,
+  SiteDraftField,
   SiteView,
   Settings,
   VaultData,
@@ -16,7 +17,7 @@ import { redact } from "../shared/redact.ts";
 import { Vault, aclAlreadyHardened, hardenDataDir, markAclDone } from "../shared/vault.ts";
 import { readSettings, saveSettings } from "../shared/settings.ts";
 import { dayKey } from "../shared/time.ts";
-import { isLoopbackHost, isPlainObject, parseHttpUrl } from "../shared/validate.ts";
+import { ID_RE, isLoopbackHost, isPlainObject, parseHttpUrl } from "../shared/validate.ts";
 import { ApiError, SiteStore } from "./store.ts";
 import {
   type CheckinContext,
@@ -43,8 +44,10 @@ import { detectBun } from "./env.ts";
 import { parseCurlOrFetch } from "./curl.ts";
 import { discoverSite } from "./discover.ts";
 import { SessionStore, type SessionReason } from "./session-store.ts";
-import { isBearerSite } from "./adapters/index.ts";
-import { captureHintsFor, emptyCaptureHints } from "./capture-hints.ts";
+import { isAdapterMissing, isBearerSite } from "./adapters/index.ts";
+import { captureHintsFor, genericCaptureHints } from "./capture-hints.ts";
+import { DraftStore, type DraftInput } from "./draft-store.ts";
+import { buildProxyUrl } from "../shared/proxy.ts";
 import { readJwtExpiry } from "../shared/jwt.ts";
 import {
   assertExtensionOrigin,
@@ -133,6 +136,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
   const token = await ensureUiToken(vault, logger);
 
   const store = new SiteStore({ paths, vault, logger, now });
+  const draftStore = new DraftStore({ paths, vault });
   const settings = await readSettings(paths.settings);
   const fetchImpl = opts.fetchImpl ?? fetch;
 
@@ -283,16 +287,57 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     ctx.settings = await settingsNow();
   }
 
+  /** Credential-bearing global proxy URL for a new-origin probe (or ""). */
+  async function globalProxyUrl(): Promise<string> {
+    const host = (ctx.settings.proxyUrl ?? "").trim();
+    if (!host) return "";
+    const cred = await store.readVault((d) => d.proxyAuth?.global);
+    return buildProxyUrl(host, cred) ?? "";
+  }
+
+  /**
+   * Split proxy credentials out of a route body into the vault. Accepts a
+   * write-only `proxyAuth` (`user:pass`) and `clearProxyAuth`. The URL itself
+   * (`host:port`) is persisted by `saveSettings` / `store.create`, never here.
+   */
+  async function applyProxyAuth(
+    target: { global: true } | { siteId: string },
+    body: Record<string, unknown>,
+  ): Promise<void> {
+    const proxyAuth = typeof body.proxyAuth === "string" ? body.proxyAuth.trim() : "";
+    const clear = body.clearProxyAuth === true;
+    if (!proxyAuth && !clear) return;
+    await store.updateVault((data) => {
+      const auth = data.proxyAuth ?? {};
+      if ("global" in target) {
+        if (clear) delete auth.global;
+        else auth.global = proxyAuth;
+      } else {
+        const bySite = auth.bySite ?? {};
+        if (clear) delete bySite[target.siteId];
+        else bySite[target.siteId] = proxyAuth;
+        auth.bySite = bySite;
+      }
+      data.proxyAuth = auth;
+      return data;
+    });
+  }
+
   async function decorate(
     site: Site,
     cache?: {
       credentials: Record<string, SiteCredential>;
       catalog: CatalogFile;
       balances: BalancesSnapshot;
+      proxyAuth?: Record<string, string>;
     },
   ): Promise<SiteView> {
     const credential = cache?.credentials[site.id] ?? (await store.credential(site.id));
     const view = await store.view(site, credential);
+    // Only a per-site proxy credential counts; the global one is not site-scoped.
+    const proxyAuth =
+      cache?.proxyAuth ?? (await store.readVault((d) => d.proxyAuth?.bySite).catch(() => undefined)) ?? {};
+    view.hasProxyAuth = !!proxyAuth[site.id];
     const catalogEntry = cache?.catalog.sites[site.id];
     view.catalog = catalogEntry
       ? catalogView(catalogEntry)
@@ -321,12 +366,13 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
 
   async function decorateAll(sites: Site[]): Promise<SiteView[]> {
     // One vault decryption, one catalog read and one balance read for the list.
-    const [credentials, catalog, balances] = await Promise.all([
+    const [credentials, catalog, balances, proxyAuth] = await Promise.all([
       store.readCredentialBatch(),
       readCatalog(paths),
       readJson<BalancesSnapshot>(paths.balances, { sites: {} }),
+      store.readVault((d) => d.proxyAuth?.bySite).catch(() => undefined),
     ]);
-    const cache = { credentials, catalog, balances };
+    const cache = { credentials, catalog, balances, proxyAuth: proxyAuth ?? {} };
     return Promise.all(sites.map((s) => decorate(s, cache)));
   }
 
@@ -471,8 +517,8 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       const sites = await store.list();
       const known = sites.find((s) => s.origin === target);
       // Unknown origin: an explicitly empty hint set, so the extension degrades
-      // to its default capture rather than guessing at this site's shape.
-      return jsonResponse(known ? captureHintsFor(known) : emptyCaptureHints(target), headers);
+      // to the narrowed generic fallback rather than guessing at its shape.
+      return jsonResponse(known ? captureHintsFor(known) : genericCaptureHints(target), headers);
     }
 
     if (path === "/api/extension/capture" && method === "POST") {
@@ -493,38 +539,51 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       const sites = await store.list();
       const existing = sites.find((s) => s.origin === captureOrigin);
       const cookie = cookieHeaderFor({ origin: captureOrigin } as Site, capture.cookies);
-      const storage = localStorageCredential(capture.localStorage, capture.sessionStorage);
+      // Extraction rules: the adapter's declared hints for a known site, the
+      // narrowed generic fallback (no bare `token`) otherwise.
+      const hints = existing ? captureHintsFor(existing) : genericCaptureHints(captureOrigin);
+      const rules = hints.storage.map((s) => ({ area: s.area, path: s.path, as: s.as }));
+      const storage = localStorageCredential(capture.localStorage, capture.sessionStorage, rules);
 
       if (!existing) {
-        // Unknown site: only a pending draft. deployTarget is deliberately not
-        // chosen here — the page still enforces the manual selection rule.
+        // Unknown site: only a *pending draft*. Nothing is added to the sites
+        // list until the user confirms; credentials are held in the vault.
         const slug = slugFromOrigin(captureOrigin);
-        const draftId = sites.some((s) => s.id === slug) ? `${slug}-${randomBytes(2).toString("hex")}` : slug;
-        const draft = await store.create({
+        const takenIds = new Set(sites.map((s) => s.id));
+        const takenDrafts = new Set((await draftStore.list()).map((d) => d.id));
+        const draftId =
+          takenIds.has(slug) || takenDrafts.has(slug) ? `${slug}-${randomBytes(2).toString("hex")}` : slug;
+        // Type guess. Classic New-API always yields `user.id` -> userId from its
+        // adapter hints, so "a cookie but zero storage slots" is precisely the
+        // cookie-only fork shape (new-api-session). The user can override it at
+        // confirm time via `body.siteType`.
+        const hasStorageCred = !!(storage.bearerToken || storage.refreshToken || storage.userId);
+        const siteType = storage.bearerToken
+          ? "xingchiapi"
+          : !hasStorageCred && cookie
+            ? "new-api-session"
+            : "new-api";
+        const fields = buildDraftFields(rules, storage.sources, !!cookie);
+        const draft = await draftStore.put({
           id: draftId,
           name: new URL(captureOrigin).hostname,
           origin: captureOrigin,
-          siteType: storage.bearerToken ? "xingchiapi" : "new-api",
-          deployTarget: "local_only",
-          checkinMode: "manual_link",
-          confirmMultiIp: false,
-          ...(cookie || storage.bearerToken || storage.refreshToken || storage.userId
-            ? {
-                mgmt: {
-                  ...(cookie ? { cookie } : {}),
-                  ...(storage.bearerToken ? { bearerToken: storage.bearerToken } : {}),
-                  ...(storage.refreshToken ? { refreshToken: storage.refreshToken } : {}),
-                  ...(storage.userId ? { userId: storage.userId } : {}),
-                },
-              }
-            : {}),
+          siteType,
+          createdAt: new Date(now()).toISOString(),
+          fields,
+          credential: {
+            ...(cookie ? { cookie } : {}),
+            ...(storage.bearerToken ? { bearerToken: storage.bearerToken } : {}),
+            ...(storage.refreshToken ? { refreshToken: storage.refreshToken } : {}),
+            ...(storage.userId ? { userId: storage.userId } : {}),
+          },
         });
         await touchExtensionToken(vault, supplied, new Date(now()).toISOString());
         logger.info("extension.capture", `扩展采集到未登记站点 ${draftId}，已生成待确认草稿`, draftId);
         return jsonResponse(
           {
             created: true,
-            draft: { id: draft.id, name: draft.name, origin: draft.origin, siteType: draft.siteType },
+            draft,
             captured: {
               cookies: capture.cookies.length,
               hasBearer: !!storage.bearerToken,
@@ -648,7 +707,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
     }
 
     if (path === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.6.2", protocol: 1 }, headers);
+      return jsonResponse({ ok: true, app: "magpie-welfare-hub", version: "3.7.0", protocol: 1 }, headers);
     }
 
     // One-time nonce -> short-lived session token. The HTML shell only ever
@@ -750,7 +809,10 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       const url = typeof body.url === "string" ? body.url : "";
       if (!url.trim()) return jsonError(400, "url_required", "请填写站点网址", undefined, headers);
       await refreshCtxSettings();
-      const discovery = await discoverSite({ fetchImpl, settings: ctx.settings }, url);
+      const discovery = await discoverSite(
+        { fetchImpl, settings: ctx.settings, proxyUrl: await globalProxyUrl() },
+        url,
+      );
       return jsonResponse({ discovery }, headers);
     }
 
@@ -907,6 +969,55 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       );
     }
 
+    // ---- pending capture drafts (must precede the /api/sites/:id block) ----
+    if (parts[1] === "sites" && parts[2] === "drafts") {
+      if (parts[3] === undefined) {
+        if (method === "GET") return jsonResponse({ drafts: await draftStore.list() }, headers);
+        return jsonError(405, "method_not_allowed", "仅支持 GET /api/sites/drafts", undefined, headers);
+      }
+      const draftId = decodeURIComponent(parts[3]);
+      if (parts[4] === "confirm" && method === "POST") {
+        const draft = await draftStore.get(draftId);
+        if (!draft) return jsonError(404, "draft_not_found", `草稿 ${draftId} 不存在`, undefined, headers);
+        const cred = await draftStore.credential(draftId);
+        const body = await readBody(request);
+        // The capture-time type is a guess; let the user correct it. Same id
+        // rules as `store.create`, but an unregistered id must be rejected here
+        // rather than silently becoming a fail-closed site.
+        const siteType = typeof body.siteType === "string" && body.siteType.trim() ? body.siteType.trim() : draft.siteType;
+        if (!ID_RE.test(siteType) || isAdapterMissing(siteType)) {
+          return jsonError(400, "invalid_siteType", `siteType 取值非法或未注册：${siteType}`, undefined, headers);
+        }
+        const mgmt = {
+          ...(cred.cookie ? { cookie: cred.cookie } : {}),
+          ...(cred.bearerToken ? { bearerToken: cred.bearerToken } : {}),
+          ...(cred.refreshToken ? { refreshToken: cred.refreshToken } : {}),
+          ...(cred.userId ? { userId: cred.userId } : {}),
+        };
+        const created = await store.create({
+          id: draft.id,
+          name: body.name ?? draft.name,
+          origin: draft.origin,
+          siteType,
+          deployTarget: body.deployTarget ?? "local_only",
+          checkinMode: body.checkinMode ?? "manual_link",
+          confirmMultiIp: body.confirmMultiIp === true,
+          ...(typeof body.proxyUrl === "string" ? { proxyUrl: body.proxyUrl } : {}),
+          ...(Object.keys(mgmt).length ? { mgmt } : {}),
+        });
+        await applyProxyAuth({ siteId: draft.id }, body);
+        await draftStore.remove(draft.id);
+        logger.info("draft.confirm", `草稿 ${draft.id} 已确认并建站`, draft.id);
+        return jsonResponse({ created: true, site: await decorate(created) }, headers, 201);
+      }
+      if (parts[4] === undefined && method === "DELETE") {
+        const removed = await draftStore.remove(draftId);
+        if (!removed) return jsonError(404, "draft_not_found", `草稿 ${draftId} 不存在`, undefined, headers);
+        return jsonResponse({ removed: true, id: draftId }, headers);
+      }
+      return jsonError(404, "not_found", "Not found", undefined, headers);
+    }
+
     if (parts[1] === "sites" && parts[2]) {
       const id = decodeURIComponent(parts[2]);
       const site = await store.get(id);
@@ -918,6 +1029,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
 
       if (sub === undefined && method === "PATCH") {
         const view = await store.update(id, body);
+        await applyProxyAuth({ siteId: id }, body);
         return jsonResponse({ site: await decorate(view) }, headers);
       }
       if (sub === undefined && method === "DELETE") {
@@ -925,6 +1037,10 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
         // pages and made "delete does nothing" hard to diagnose.
         if (!site) return jsonError(404, "site_not_found", `站点 ${id} 不存在`, undefined, headers);
         await store.remove(id);
+        await store.updateVault((data) => {
+          if (data.proxyAuth?.bySite) delete data.proxyAuth.bySite[id];
+          return data;
+        });
         // Remove the per-site refresh lock alongside the credential so a later
         // reuse of this id cannot inherit a stale lock (best-effort).
         await unlink(refreshLockPath(paths, id)).catch(() => {});
@@ -1076,12 +1192,15 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
 
     if (path === "/api/settings" && method === "GET") {
       const hasRemoteToken = await store.readVault((d) => !!d.remoteToken);
-      return jsonResponse({ settings: await settingsNow(), hasRemoteToken }, headers);
+      const hasProxyAuth = await store.readVault((d) => !!d.proxyAuth?.global);
+      return jsonResponse({ settings: await settingsNow(), hasRemoteToken, hasProxyAuth }, headers);
     }
     if (path === "/api/settings" && method === "PUT") {
       const body = await readBody(request);
-      const next = await saveSettings(paths.settings, body.settings ?? body);
+      const settingsBody = isPlainObject(body.settings) ? body.settings : body;
+      const next = await saveSettings(paths.settings, settingsBody);
       ctx.settings = next;
+      await applyProxyAuth({ global: true }, settingsBody);
       if (typeof body.remoteToken === "string" && body.remoteToken.trim()) {
         const tokenValue = body.remoteToken.trim();
         await store.updateVault((data) => {
@@ -1094,7 +1213,9 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
       }
       logger.info("settings.update", "设置已更新");
       const hasRemoteToken = await store.readVault((d) => !!d.remoteToken);
-      return jsonResponse({ settings: next, hasRemoteToken }, headers);
+      // Read after applyProxyAuth so a freshly-set or cleared credential is reflected.
+      const hasProxyAuth = await store.readVault((d) => !!d.proxyAuth?.global);
+      return jsonResponse({ settings: next, hasRemoteToken, hasProxyAuth }, headers);
     }
 
     if (path === "/api/magpie/providers" && method === "GET") {
@@ -1195,7 +1316,7 @@ export async function createApp(opts: AppOptions = {}): Promise<WelfareApp> {
           node: process.versions.node ?? null,
           detectedBun: await detectBun(),
           magpieVersion: "0.1.5085",
-          plugin: { name: "magpie-welfare-hub", version: "3.6.2" },
+          plugin: { name: "magpie-welfare-hub", version: "3.7.0" },
         },
         headers,
       );
@@ -1287,6 +1408,34 @@ function slugFromOrigin(origin: string): string {
   if (s.length < 2) s = (s + "site").slice(0, 32);
   if (!/^[a-z0-9]/.test(s)) s = ("s" + s).slice(0, 32);
   return s;
+}
+
+/**
+ * Per-field provenance for a captured draft: one entry per declared extraction
+ * rule (and the cookie), each marked present only when a value was found. Values
+ * themselves never leave the vault.
+ */
+function buildDraftFields(
+  rules: Array<{ area: "local" | "session"; path: string; as: string }>,
+  sources: Record<string, { area: "local" | "session"; path: string }>,
+  hasCookie: boolean,
+): SiteDraftField[] {
+  const fields: SiteDraftField[] = [];
+  const seen = new Set<string>();
+  for (const rule of rules) {
+    const key = rule.as;
+    const id = `${key}|${rule.area}|${rule.path}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const src = sources[key];
+    fields.push({
+      key,
+      sourcePath: `${rule.area}:${rule.path}`,
+      present: !!src && src.area === rule.area && src.path === rule.path,
+    });
+  }
+  fields.push({ key: "cookie", sourcePath: "cookie", present: hasCookie });
+  return fields;
 }
 
 function hostAllowed(hostHeader: string | null): boolean {

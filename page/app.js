@@ -107,8 +107,83 @@
         err.code === "session_expired")
     );
   }
+  // Locked front-end error contract (contracts/api.md §3):
+  //   status 0 / any 5xx without a local error.code         -> "unreachable"
+  //   502 + upstream_unreachable|upstream_timeout|refresh_transient -> "upstream"
+  //   409 + refresh_busy                                     -> "refresh_busy"
+  // Everything else (incl. a 5xx that carries a local code) -> "other".
+  // The pure classifier lives in capture-errors.js so it stays unit-tested;
+  // this wrapper keeps a local fallback if that script failed to load.
+  function apiErrorKind(err) {
+    if (typeof globalThis.welfareApiErrorKind === "function") {
+      return globalThis.welfareApiErrorKind(err && err.status, err && err.code);
+    }
+    const s = Number(err && err.status);
+    const c = err && err.code ? String(err.code) : "";
+    if (c === "service_unreachable" || s === 0 || (s >= 500 && !c)) return "unreachable";
+    if (s === 502) return "upstream";
+    if (s === 409 && c === "refresh_busy") return "refresh_busy";
+    return "other";
+  }
   function isUnreachable(err) {
-    return !!err && (err.code === "service_unreachable" || err.status === 0 || err.status === 503);
+    return apiErrorKind(err) === "unreachable";
+  }
+
+  // Strip any userinfo from a proxy value, keeping only `host:port`. Defense in
+  // depth: even if a credential ever reached here, it never reaches the DOM.
+  function proxyDisplay(value) {
+    if (typeof globalThis.welfareProxyDisplay === "function") {
+      return globalThis.welfareProxyDisplay(value);
+    }
+    return String(value == null ? "" : value).trim();
+  }
+
+  function firstString(obj, keys) {
+    for (const key of keys) {
+      const v = obj && obj[key];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return "";
+  }
+
+  const UPSTREAM_LABEL = {
+    upstream_unreachable: "上游站点不可达",
+    upstream_timeout: "上游站点超时",
+    refresh_transient: "刷新令牌暂时失败",
+  };
+
+  /**
+   * Turn a failed site action into a per-card note, or null when the error is
+   * not one of the two upstream kinds (then the default toast handles it).
+   * Detail keys are read tolerantly; every value is reduced to a credential-free
+   * form and the raw upstream status is shown as-is.
+   */
+  function siteErrorFrom(err) {
+    const kind = apiErrorKind(err);
+    if (kind === "refresh_busy") {
+      return { kind, code: "refresh_busy", title: "刷新进行中，请稍后重试。" };
+    }
+    if (kind !== "upstream") return null;
+    const d = (err && err.detail) || {};
+    const host = firstString(d, ["host", "targetHost", "hostname"]);
+    const rawStatus = d.status != null ? d.status : d.upstreamStatus;
+    const status = Number(rawStatus);
+    const viaProxy = proxyDisplay(firstString(d, ["viaProxy", "proxyHostPort", "proxy", "proxyUrl"]));
+    const parts = [UPSTREAM_LABEL[err && err.code] || "上游请求失败"];
+    if (host) parts.push(`目标主机 ${host}`);
+    if (Number.isFinite(status)) parts.push(`上游状态码 ${status}`);
+    parts.push(viaProxy ? `走代理 ${viaProxy}` : "本次直连");
+    return { kind, code: err && err.code, title: parts.join(" · ") };
+  }
+
+  function siteActionError(id) {
+    return (err) => {
+      const info = siteErrorFrom(err);
+      if (!info) return false; // not ours: let runAction show the default toast
+      state.siteErrors[id] = info;
+      renderSites();
+      return true; // shown on the card; no duplicate toast
+    };
   }
 
   function recentlyReloaded() {
@@ -254,7 +329,7 @@
 
   // ---- Dirty-state detection (used to confirm before a user-initiated reload)
   const DIRTY_DIALOGS = ["add-dialog", "edit-dialog", "token-dialog", "cred-dialog"];
-  const DIRTY_FREE_INPUTS = ["remote-token"];
+  const DIRTY_FREE_INPUTS = ["remote-token", "proxy-auth"];
 
   function captureFormSnapshot(rootId) {
     const root = el(rootId);
@@ -404,7 +479,14 @@
     settings: null,
     hasRemoteToken: false,
     clearRemoteToken: false,
+    hasProxyAuth: false,
+    clearProxyAuth: false,
+    drafts: [],
+    // Per-site transient error notes (upstream / refresh_busy), keyed by site id.
+    siteErrors: {},
     editId: "",
+    editHasProxyAuth: false,
+    editClearProxyAuth: false,
     settingsSnapshot: null,
   };
 
@@ -917,7 +999,9 @@
     if (opts.disabled) b.disabled = true;
     b.addEventListener("click", async () => {
       if (opts.confirm && !(await askConfirm(opts.confirm))) return;
-      runAction(b, fn);
+      // A fresh attempt supersedes the card's previous error note.
+      if (opts.siteId && state.siteErrors) delete state.siteErrors[opts.siteId];
+      runAction(b, fn, opts.onError);
     });
     return b;
   }
@@ -938,30 +1022,34 @@
     const mode = Object.prototype.hasOwnProperty.call(MODE_LABELS, site.checkinMode)
       ? site.checkinMode
       : "manual_link";
+    // Every button on the card clears this site's stale error note and routes an
+    // upstream/refresh_busy failure to the card instead of a generic toast.
+    const actOpts = { siteId: id, onError: siteActionError(id) };
     if (mode === "http_auto") {
       return [
-        actionButton("预检", "ghost", () => doDryRun(id)),
+        actionButton("预检", "ghost", () => doDryRun(id), actOpts),
         actionButton("签到", "primary", () => doHttpCheckin(id), {
+          ...actOpts,
           confirm: `确认为「${site.name || id}」执行 HTTP 自动签到？`,
         }),
-        actionButton("刷新余额", "ghost", () => doBalance(id)),
+        actionButton("刷新余额", "ghost", () => doBalance(id), actOpts),
       ];
     }
     if (mode === "browser_assist") {
       return [
-        actionButton("打开签到页", "primary", () => doAssist(id)),
-        actionButton("签完刷新", "ghost", () => doConfirm(id)),
-        actionButton("刷新余额", "ghost", () => doBalance(id)),
+        actionButton("打开签到页", "primary", () => doAssist(id), actOpts),
+        actionButton("签完刷新", "ghost", () => doConfirm(id), actOpts),
+        actionButton("刷新余额", "ghost", () => doBalance(id), actOpts),
       ];
     }
     if (mode === "manual_link") {
       return [
-        actionButton("打开签到页", "primary", () => doOpen(id, "checkin")),
-        actionButton("人工打卡", "ghost", () => doManual(id)),
-        actionButton("刷新余额", "ghost", () => doBalance(id)),
+        actionButton("打开签到页", "primary", () => doOpen(id, "checkin"), actOpts),
+        actionButton("人工打卡", "ghost", () => doManual(id), actOpts),
+        actionButton("刷新余额", "ghost", () => doBalance(id), actOpts),
       ];
     }
-    return [actionButton("刷新余额", "ghost", () => doBalance(id))];
+    return [actionButton("刷新余额", "ghost", () => doBalance(id), actOpts)];
   }
 
   function moreActions(site) {
@@ -969,37 +1057,54 @@
     const mode = Object.prototype.hasOwnProperty.call(MODE_LABELS, site.checkinMode)
       ? site.checkinMode
       : "manual_link";
+    const actOpts = { siteId: id, onError: siteActionError(id) };
     const out = [
       actionButton("令牌", "ghost", () => openTokenDialog(id)),
-      actionButton("模型目录", "ghost", () => doModels(id)),
+      actionButton("模型目录", "ghost", () => doModels(id), actOpts),
       actionButton("凭据", "ghost", () => openCredDialog(id)),
       actionButton("打开站点", "ghost", () => doOpen(id, "site")),
     ];
     if (mode === "browser_assist") {
       out.push(
         actionButton("外部打开签到页", "ghost", () => doOpen(id, "checkin"), {
+          ...actOpts,
           title: "用系统浏览器打开签到页",
         }),
       );
-      out.push(actionButton("人工打卡", "ghost", () => doManual(id), { title: "浏览器辅助失败时的兜底" }));
+      out.push(actionButton("人工打卡", "ghost", () => doManual(id), { ...actOpts, title: "浏览器辅助失败时的兜底" }));
     }
     if (state.providerIds.has(id)) {
-      out.push(actionButton("移出 Magpie", "ghost", () => doMagpieRemove(id)));
+      out.push(actionButton("移出 Magpie", "ghost", () => doMagpieRemove(id), actOpts));
     } else {
-      out.push(actionButton("加入 Magpie", "ghost", () => doMagpieAdd(id)));
+      out.push(actionButton("加入 Magpie", "ghost", () => doMagpieAdd(id), actOpts));
     }
     out.push(
       actionButton(
         "同步远端",
         "ghost",
         () => doRemoteSync(id),
-        site.remoteEligible ? {} : { disabled: true, title: "需要 API Key、可用模型目录与余额" },
+        site.remoteEligible
+          ? actOpts
+          : { ...actOpts, disabled: true, title: "需要 API Key、可用模型目录与余额" },
       ),
     );
-    out.push(actionButton("移除远端", "ghost", () => doRemoteRemove(id)));
+    out.push(actionButton("移除远端", "ghost", () => doRemoteRemove(id), actOpts));
     out.push(actionButton("编辑", "ghost", () => openEditDialog(id)));
     out.push(actionButton("删除", "danger", () => doDelete(id)));
     return out;
+  }
+
+  /** The card's transient error note (upstream / refresh_busy), dismissable. */
+  function siteErrorBlock(id, info) {
+    const box = h("div", { class: "site-error site-error-" + info.kind, role: "alert" });
+    box.append(h("p", { class: "site-error-title", text: info.title }));
+    const clear = h("button", { class: "btn btn-sm ghost", type: "button", text: "清除提示" });
+    clear.addEventListener("click", () => {
+      delete state.siteErrors[id];
+      renderSites();
+    });
+    box.append(clear);
+    return box;
   }
 
   function siteCard(site) {
@@ -1019,6 +1124,18 @@
     if (site.remoteEligible) badges.append(badge("可同步远端", "ok"));
     if (state.providerIds.has(id)) badges.append(badge("本机 Magpie", "ok"));
     if (site.adapterMissing) badges.append(badge("适配器已移除", "bad"));
+    // Two-level verification (contracts/api.md): balance and check-in are shown
+    // separately so a site whose check-in flow is still pending is not mistaken
+    // for an unverified balance.
+    const verify = site.verify || {};
+    if (verify.balance) {
+      const okBal = verify.balance === "verified";
+      badges.append(badge(okBal ? "余额已验证" : "余额待验证", okBal ? "ok" : "muted"));
+    }
+    if (verify.checkin) {
+      const okChk = verify.checkin === "verified";
+      badges.append(badge(okChk ? "签到已验证" : "签到待验证", okChk ? "ok" : "warn"));
+    }
 
     card.append(
       h(
@@ -1061,6 +1178,9 @@
         ),
       ),
     );
+
+    const siteErr = state.siteErrors && state.siteErrors[id];
+    if (siteErr) card.append(siteErrorBlock(id, siteErr));
 
     if (site.adapterMissing) {
       // Fail-closed: the Service returns adapter_missing for balance/catalog,
@@ -2048,6 +2168,12 @@
     setVal("edit-apikey", "");
     const clearKey = el("edit-clear-key");
     if (clearKey) clearKey.checked = false;
+    // Per-site proxy override: display host:port only; credentials stay vault-side.
+    setVal("edit-proxy-url", proxyDisplay(site.proxyUrl || ""));
+    setVal("edit-proxy-auth", "");
+    const clearProxy = el("edit-clear-proxy-auth");
+    if (clearProxy) clearProxy.checked = false;
+    setText("edit-proxy-state", site.hasProxyAuth ? "已保存代理凭据（只写，不会回显）。" : "");
     setText("edit-status", "");
     openDialog("edit-dialog");
   }
@@ -2120,6 +2246,14 @@
       if (apiKey) patch.apiKey = apiKey;
       if (el("edit-clear-key") && el("edit-clear-key").checked) patch.clearApiKey = true;
 
+      // Per-site proxy override: host:port only, credentials via write-only field.
+      patch.proxyUrl = proxyDisplay(val("edit-proxy-url"));
+      const editProxyAuth = val("edit-proxy-auth").trim() || splitProxyAuth(val("edit-proxy-url"));
+      if (editProxyAuth) patch.proxyAuth = editProxyAuth;
+      if (el("edit-clear-proxy-auth") && el("edit-clear-proxy-auth").checked) {
+        patch.clearProxyAuth = true;
+      }
+
       await api(`api/sites/${siteEnc(id)}`, { method: "PATCH", body: patch });
       closeDialog("edit-dialog");
       // Report the fallback in the same toast: a second toast would immediately
@@ -2152,6 +2286,10 @@
     setVal("remote-timeout", Number.isFinite(r.timeoutMs) ? r.timeoutMs : 15000);
     const connect = el("remote-connect");
     if (connect) connect.checked = r.connect !== false;
+    // Proxy: the Service only ever returns `host:port` (credentials live in the
+    // vault), and we run it through proxyDisplay again as defense in depth.
+    setVal("proxy-url", proxyDisplay(s.proxyUrl || ""));
+    setVal("proxy-auth", "");
   }
 
   // ---------------------------------------------------------------------------
@@ -2229,15 +2367,45 @@
     }
   }
 
+  // Pull `user:pass` out of a proxy value the user may have pasted as a full
+  // URL, so credentials never travel through `settings.proxyUrl` (host:port only).
+  function splitProxyAuth(raw) {
+    const value = String(raw || "").trim();
+    if (!value) return "";
+    let url;
+    try {
+      url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : "http://" + value);
+    } catch {
+      return "";
+    }
+    if (!url.username && !url.password) return "";
+    return `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`;
+  }
+
+  function updateProxyAuthState() {
+    setText(
+      "proxy-state",
+      state.hasProxyAuth ? "已保存代理凭据（账号密码只写，不会回显）。" : "未设置代理凭据。",
+    );
+    const b = el("clear-proxy-auth");
+    if (b) {
+      b.setAttribute("aria-pressed", state.clearProxyAuth ? "true" : "false");
+      b.textContent = state.clearProxyAuth ? "已标记清除 · 保存后生效" : "清除代理凭据";
+    }
+  }
+
   async function loadSettings(force) {
     if (state.settingsLoaded && !force) return;
     try {
       const data = await api("api/settings");
       state.settings = (data && data.settings) || null;
       state.hasRemoteToken = !!(data && data.hasRemoteToken);
+      state.hasProxyAuth = !!(data && data.hasProxyAuth);
       state.clearRemoteToken = false;
+      state.clearProxyAuth = false;
       fillSettings(state.settings);
       updateRemoteTokenState();
+      updateProxyAuthState();
       state.settingsSnapshot = captureFormSnapshot("settings-form");
       state.settingsLoaded = true;
     } catch (err) {
@@ -2278,19 +2446,30 @@
         connect: !!(el("remote-connect") && el("remote-connect").checked),
         timeoutMs: num(val("remote-timeout"), 15000),
       },
+      // host:port only; any `user:pass` in the field is lifted into proxyAuth.
+      proxyUrl: proxyDisplay(val("proxy-url")),
     };
     const body = { settings };
     const tokenValue = val("remote-token").trim();
     if (tokenValue) body.remoteToken = tokenValue;
     else if (state.clearRemoteToken) body.clearRemoteToken = true;
+    const proxyAuthValue = val("proxy-auth").trim() || splitProxyAuth(val("proxy-url"));
+    if (proxyAuthValue) body.proxyAuth = proxyAuthValue;
+    else if (state.clearProxyAuth) body.clearProxyAuth = true;
     try {
       const data = await api("api/settings", { method: "PUT", body });
       state.settings = (data && data.settings) || settings;
       state.hasRemoteToken = !!(data && data.hasRemoteToken);
       state.clearRemoteToken = false;
+      if (data && typeof data.hasProxyAuth === "boolean") state.hasProxyAuth = data.hasProxyAuth;
+      else if (body.proxyAuth) state.hasProxyAuth = true;
+      else if (body.clearProxyAuth) state.hasProxyAuth = false;
+      state.clearProxyAuth = false;
       setVal("remote-token", "");
+      setVal("proxy-auth", "");
       fillSettings(state.settings);
       updateRemoteTokenState();
+      updateProxyAuthState();
       state.settingsSnapshot = captureFormSnapshot("settings-form");
       setText("settings-status", "已保存。");
       toast("设置已保存");
@@ -2300,6 +2479,136 @@
     } finally {
       if (btn) btn.disabled = false;
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Capture drafts (待确认采集草稿)
+  // ---------------------------------------------------------------------------
+  // The companion extension no longer commits a capture directly: an unknown or
+  // unregistered origin yields a draft (with each field's source path) that the
+  // user confirms here. Only after "确认入库" does the site exist.
+  async function loadDrafts() {
+    try {
+      const data = await api("api/sites/drafts");
+      state.drafts = Array.isArray(data && data.drafts)
+        ? data.drafts.filter((d) => d && typeof d === "object")
+        : [];
+    } catch {
+      // A failed draft read must never sink the dashboard; just show none.
+      state.drafts = [];
+    }
+    renderDrafts();
+  }
+
+  function renderDrafts() {
+    const banner = el("drafts-banner");
+    if (!banner) return;
+    const n = (state.drafts || []).length;
+    banner.hidden = n === 0;
+    if (n) setText("drafts-banner-text", `有 ${n} 个待确认的采集草稿`);
+  }
+
+  function draftFieldsList(draft) {
+    const fields = Array.isArray(draft.fields) ? draft.fields : [];
+    if (!fields.length) return h("p", { class: "muted", text: "未捕获到可用字段。" });
+    const list = h("ul", { class: "draft-fields" });
+    for (const f of fields) {
+      list.append(
+        h(
+          "li",
+          { class: "draft-field" },
+          h("code", { text: String(f.key || "?") }),
+          h("span", { class: "draft-arrow muted", text: " ← " }),
+          h("span", { class: "draft-path", text: String(f.sourcePath || "未知来源") }),
+          h("span", { class: "draft-presence muted", text: f.present === false ? "（未捕获到值）" : "" }),
+        ),
+      );
+    }
+    return list;
+  }
+
+  // Mirrors the site-type options in `#wz-siteType` / `#edit-siteType`
+  // (page/app.html); keep the order in sync with those selects.
+  const DRAFT_SITE_TYPES = [
+    ["new-api", "new-api"],
+    ["new-api-session", "new-api-session（Cookie 刷新换 Bearer）"],
+    ["toter", "toter（go.toter.me 自定义）"],
+    ["xingchiapi", "xingchiapi（/api/v1 Bearer）"],
+    ["one-api", "one-api"],
+    ["veloera", "veloera"],
+    ["sub2api", "sub2api"],
+    ["custom", "custom"],
+  ];
+
+  function draftSiteTypeSelect(current) {
+    const ids = DRAFT_SITE_TYPES.map(([value]) => value);
+    const selected = ids.includes(String(current || "")) ? String(current) : "new-api";
+    const select = h("select", {});
+    for (const [value, label] of DRAFT_SITE_TYPES) {
+      select.append(h("option", { value, text: label }));
+    }
+    select.value = selected;
+    return select;
+  }
+
+  function draftCard(draft) {
+    const id = String(draft.id || "");
+    const card = h("div", { class: "draft-card" });
+    const typeSelect = draftSiteTypeSelect(draft.siteType);
+    card.append(
+      h("div", { class: "draft-head" },
+        h("h3", { text: String(draft.name || draft.origin || id) }),
+        h("code", { class: "site-id", text: id }),
+      ),
+      h("p", { class: "site-origin", text: String(draft.origin || "") }),
+      draftFieldsList(draft),
+    );
+    const accept = h("button", { class: "btn primary", type: "button", text: "确认入库" });
+    const discard = h("button", { class: "btn ghost", type: "button", text: "丢弃" });
+    accept.addEventListener("click", () =>
+      runAction(accept, () => resolveDraft(id, true, typeSelect.value)),
+    );
+    discard.addEventListener("click", () => runAction(discard, () => resolveDraft(id, false)));
+    card.append(
+      h(
+        "div",
+        { class: "row" },
+        h("label", { class: "field inline" }, h("span", { text: "站点类型" }), typeSelect),
+        accept,
+        discard,
+      ),
+    );
+    return card;
+  }
+
+  async function openDraftDialog() {
+    const body = el("draft-dialog-body");
+    if (!body) return;
+    body.replaceChildren();
+    const drafts = state.drafts || [];
+    if (!drafts.length) {
+      body.append(h("p", { class: "muted", text: "当前没有待确认的草稿。" }));
+    } else {
+      for (const d of drafts) body.append(draftCard(d));
+    }
+    openDialog("draft-dialog");
+  }
+
+  async function resolveDraft(id, accept, siteType) {
+    if (accept) {
+      await api(`api/sites/drafts/${siteEnc(id)}/confirm`, {
+        method: "POST",
+        body: { siteType: String(siteType || "new-api") },
+      });
+      toast("草稿已入库");
+    } else {
+      await api(`api/sites/drafts/${siteEnc(id)}`, { method: "DELETE" });
+      toast("已丢弃草稿");
+    }
+    await loadDrafts();
+    if (!(state.drafts || []).length) closeDialog("draft-dialog");
+    else await openDraftDialog();
+    if (accept) await refreshAll(true);
   }
 
   // ---------------------------------------------------------------------------
@@ -2413,6 +2722,8 @@
       renderWarnings();
       renderCounts();
       renderSites();
+      // Pending capture drafts are a best-effort extra; never block the dashboard.
+      loadDrafts().catch(() => {});
       // Provider membership is a best-effort extra: never block the dashboard
       // on a slow/missing Magpie CLI.
       loadProviders()
@@ -2568,6 +2879,17 @@
       });
     }
 
+    const clearProxyAuth = el("clear-proxy-auth");
+    if (clearProxyAuth) {
+      clearProxyAuth.addEventListener("click", () => {
+        state.clearProxyAuth = !state.clearProxyAuth;
+        updateProxyAuthState();
+      });
+    }
+
+    const draftsOpen = el("drafts-open");
+    if (draftsOpen) draftsOpen.addEventListener("click", () => runAction(draftsOpen, openDraftDialog));
+
     const logsRefresh = el("logs-refresh");
     if (logsRefresh) logsRefresh.addEventListener("click", () => runAction(logsRefresh, loadLogs));
     const logFilter = el("log-filter");
@@ -2606,7 +2928,7 @@
         requestCloseAdd();
       });
     }
-    for (const id of ["add-dialog", "token-dialog", "cred-dialog"]) {
+    for (const id of ["add-dialog", "token-dialog", "cred-dialog", "draft-dialog"]) {
       const d = el(id);
       if (d) d.addEventListener("close", clearTransientKeys);
     }

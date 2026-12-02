@@ -28,7 +28,7 @@ function outcome(status: number, ok: boolean): HttpOutcome {
 describe("xingchiapi adapter (fixture-driven)", () => {
   test("declares its id, verification and bearer auth", () => {
     expect(xingchiapiAdapter.id).toBe("xingchiapi");
-    expect(xingchiapiAdapter.verified).toBe(true);
+    expect(xingchiapiAdapter.verified).toEqual({ balance: true, checkin: "verified" });
     expect(xingchiapiAdapter.bearerAuth).toBe(true);
   });
 

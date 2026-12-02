@@ -77,6 +77,7 @@ export async function syncSite(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
+      proxyUrl: deps.settings.proxyUrl ?? "",
     });
     // Never log the request body: it carries the site key.
     const diag = describeRemoteFailure(outcome.status, outcome);
@@ -102,6 +103,7 @@ export async function removeRemote(
       method: "DELETE",
       timeoutMs: deps.settings.remote.timeoutMs,
       headers: { "X-Welfare-Token": token },
+      proxyUrl: deps.settings.proxyUrl ?? "",
     });
     if (outcome.status === 404) {
       deps.logger.info("remote.remove.ok", `远端已不存在 ${remoteId}，幂等成功`);

@@ -10,6 +10,8 @@ export {
   adapterFor,
   isBearerSite,
   isAdapterMissing,
+  isBalanceVerified,
+  isCheckinVerified,
   registryAdapters,
   customAdapter,
   newApiAdapter,

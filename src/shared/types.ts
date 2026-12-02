@@ -9,6 +9,8 @@ export type AdapterId = string;
 export type SiteType = AdapterId;
 export type CheckinMode = "http_auto" | "browser_assist" | "manual_link" | "none";
 export type DeployTarget = "local_only" | "remote_only" | "both";
+/** Verification state for one adaption axis (balance / check-in). */
+export type VerifyState = "verified" | "pending";
 
 /** UI-facing auth state. `ok` includes sites with no credential yet but no known failure. */
 export type AuthState = "ok" | "unauthenticated" | "needs_relogin" | "apikey_invalid";
@@ -30,6 +32,8 @@ export interface Site {
   /** Browser-assisted check-in page; defaults to /console/personal. */
   checkinPage?: string;
   userId?: string;
+  /** Per-site proxy override (`host:port` only; credentials live in the vault). */
+  proxyUrl?: string;
   authStatus?: AuthFlag;
   createdAt: string;
   updatedAt: string;
@@ -55,6 +59,10 @@ export interface SiteView extends Site {
   token?: TokenExpiryView;
   /** True when a stored refresh token is still present (extension status). */
   hasRefreshToken?: boolean;
+  /** True when a per-site proxy credential is stored in the vault (never echoed). */
+  hasProxyAuth?: boolean;
+  /** Two-axis adapter verification, echoed for the page card. */
+  verify: { balance: VerifyState; checkin: VerifyState };
 }
 
 export interface TokenExpiryView {
@@ -170,6 +178,11 @@ export interface Settings {
   browser: BrowserSettings;
   remote: RemoteSettings;
   extension: ExtensionSettings;
+  /**
+   * Global outbound proxy as `host:port` (credentials are never stored here;
+   * they live in the vault). Empty = honor `HTTPS_PROXY` / `HTTP_PROXY`.
+   */
+  proxyUrl?: string;
 }
 
 export interface MgmtCredential {
@@ -211,7 +224,48 @@ export interface VaultData {
   uiToken?: string;
   /** Revocable long-lived tokens for the MV3 companion extension. */
   extensionTokens?: ExtensionToken[];
+  /**
+   * Outbound-proxy credentials (`user:pass`), keyed by `global` or `bySite`
+   * siteId. Stored here so `settings.proxyUrl` can stay `host:port` only.
+   */
+  proxyAuth?: ProxyAuth;
+  /** Captured-but-unconfirmed credentials for pending drafts, keyed by draft id. */
+  drafts?: Record<string, DraftCredential>;
   migratedAt?: string;
+}
+
+/** Proxy credentials split out of the user-supplied URL (never echoed to the page). */
+export interface ProxyAuth {
+  global?: string;
+  bySite?: Record<string, string>;
+}
+
+/** Credential values captured for an unconfirmed draft; never returned by the API. */
+export interface DraftCredential {
+  cookie?: string;
+  bearerToken?: string;
+  refreshToken?: string;
+  userId?: string;
+}
+
+/** Metadata for one field of a captured draft (values never leave the vault). */
+export interface SiteDraftField {
+  /** Canonical slot the value re-keys to (`bearer` / `refresh` / `userId` / cookie name). */
+  key: string;
+  /** Where on the page the value lived, e.g. `local:user.id` or `cookie:session`. */
+  sourcePath: string;
+  /** Whether a non-empty value was actually captured. */
+  present: boolean;
+}
+
+/** A capture that the user has not yet confirmed into a site. */
+export interface SiteDraft {
+  id: string;
+  origin: string;
+  name: string;
+  siteType: SiteType;
+  createdAt: string;
+  fields: SiteDraftField[];
 }
 
 export interface VaultDataV1 {
@@ -266,6 +320,8 @@ export interface HttpOutcome {
   challenge?: string;
   error?: string;
   timedOut?: boolean;
+  /** Set when the request went through a proxy: `host:port` only (never creds). */
+  viaProxy?: { host: string; port: number };
 }
 
 export interface LogEntry {

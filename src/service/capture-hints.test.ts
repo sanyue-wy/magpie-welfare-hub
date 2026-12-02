@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Site } from "../shared/types.ts";
-import { captureHintsFor, emptyCaptureHints } from "./capture-hints.ts";
+import { captureHintsFor, emptyCaptureHints, genericCaptureHints } from "./capture-hints.ts";
 
 function site(overrides: Partial<Site> = {}): Site {
   return {
@@ -31,17 +31,31 @@ describe("captureHintsFor", () => {
     expect(hints.cookies).toEqual([]);
   });
 
-  test("an adapter without captureHints returns an empty set", () => {
+  test("new-api hints user.id (userId) and the session cookie", () => {
     const hints = captureHintsFor(site({ siteType: "new-api" }));
-    expect(hints.storage).toEqual([]);
-    expect(hints.cookies).toEqual([]);
+    expect(hints.storage).toEqual([{ area: "local", path: "user.id", as: "userId" }]);
+    expect(hints.cookies).toEqual([{ name: "session", httpOnly: true, as: "cookie" }]);
   });
 
-  test("emptyCaptureHints echoes the origin", () => {
+  test("emptyCaptureHints echoes the origin with nothing", () => {
     expect(emptyCaptureHints("https://unknown.example")).toEqual({
       origin: "https://unknown.example",
       storage: [],
       cookies: [],
     });
+  });
+
+  test("generic fallback is the narrowed set with no bare token", () => {
+    const hints = genericCaptureHints("https://unknown.example");
+    expect(hints.origin).toBe("https://unknown.example");
+    expect(hints.cookies).toEqual([]);
+    expect(hints.storage).toEqual([
+      { area: "local", path: "user.id", as: "userId" },
+      { area: "local", path: "auth_token", as: "bearer" },
+      { area: "local", path: "refresh_token", as: "refresh" },
+      { area: "local", path: "refreshToken", as: "refresh" },
+      { area: "local", path: "userId", as: "userId" },
+    ]);
+    expect(hints.storage.some((s) => s.path === "token")).toBe(false);
   });
 });

@@ -244,6 +244,8 @@ describe("extension capture", () => {
         userId: "42",
       },
     });
+    // Contract: capture of an unknown origin creates ONLY a pending draft and
+    // writes nothing to /api/sites.
     expect(r.status).toBe(201);
     expect(r.json.created).toBe(true);
     expect(r.json.draft.origin).toBe("https://unknown.example");
@@ -252,7 +254,23 @@ describe("extension capture", () => {
     expect(r.json.captured.hasBearer).toBe(true);
     expect(r.json.captured.hasRefreshToken).toBe(true);
 
-    const site = (await api(t.app, "/api/sites")).json.sites.find((s: any) => s.id === r.json.draft.id);
+    const draftId = r.json.draft.id as string;
+    const before = (await api(t.app, "/api/sites")).json.sites;
+    expect(before.some((s: any) => s.id === draftId)).toBe(false);
+    // The draft is listed and carries per-field provenance instead.
+    const drafts = (await api(t.app, "/api/sites/drafts")).json.drafts;
+    expect(drafts.some((d: any) => d.id === draftId)).toBe(true);
+
+    // Confirming the draft is what creates the site.
+    const confirmed = await api(t.app, `/api/sites/drafts/${encodeURIComponent(draftId)}/confirm`, {
+      method: "POST",
+      body: {},
+    });
+    expect(confirmed.status).toBe(201);
+    expect(confirmed.json.created).toBe(true);
+
+    const site = (await api(t.app, "/api/sites")).json.sites.find((s: any) => s.id === draftId);
+    expect(site).toBeTruthy();
     expect(site.deployTarget).toBe("local_only");
     expect(site.checkinMode).toBe("manual_link");
     expect(site.hasRefreshToken).toBe(true);
@@ -359,14 +377,24 @@ describe("extension capture helpers", () => {
   });
 
   test("localStorageCredential accepts only a 3-segment JWT as the bearer", () => {
+    // `sources` records where each slot was found, keyed by canonical slot.
     expect(localStorageCredential({ auth_token: "one.two.three", refresh_token: "r" })).toEqual({
       bearerToken: "one.two.three",
       refreshToken: "r",
+      sources: {
+        bearer: { area: "local", path: "auth_token" },
+        refresh: { area: "local", path: "refresh_token" },
+      },
     });
-    expect(localStorageCredential({ auth_token: "not-a-jwt" })).toEqual({});
+    // A non-JWT bearer is rejected; nothing else was present.
+    expect(localStorageCredential({ auth_token: "not-a-jwt" })).toEqual({ sources: {} });
     expect(localStorageCredential({ refreshToken: "rt", new_api_user: "12" })).toEqual({
       refreshToken: "rt",
       userId: "12",
+      sources: {
+        refresh: { area: "local", path: "refreshToken" },
+        userId: { area: "local", path: "new_api_user" },
+      },
     });
   });
 

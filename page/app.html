@@ -33,6 +33,11 @@
     <button id="session-reconnect" class="btn" type="button">重新连接</button>
   </div>
 
+  <div id="drafts-banner" class="drafts-banner" role="status" hidden>
+    <span id="drafts-banner-text"></span>
+    <button id="drafts-open" class="btn" type="button">查看草稿</button>
+  </div>
+
   <main id="main">
     <section class="overview" aria-labelledby="overview-title">
       <div class="section-head">
@@ -130,6 +135,28 @@
             <button id="clear-remote-token" class="btn ghost" type="button" aria-pressed="false">清除远端令牌</button>
           </div>
           <p id="remote-token-state" class="hint muted"></p>
+        </div>
+
+        <div class="settings-group">
+          <h3>代理</h3>
+          <p class="hint muted">
+            仅用于访问上游公益站；127.0.0.1 / localhost 一律强制直连。含账号密码时只显示
+            host:port，凭据只写、不会回显。
+          </p>
+          <div class="form-grid">
+            <label class="field">
+              <span>默认代理地址（留空=直连 / 系统环境变量）</span>
+              <input id="proxy-url" type="text" autocomplete="off" spellcheck="false" placeholder="http://host:port" />
+            </label>
+          </div>
+          <div class="token-row">
+            <label class="field grow">
+              <span>代理账号密码（只写，格式 user:pass，不会回显）</span>
+              <input id="proxy-auth" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空表示不修改" />
+            </label>
+            <button id="clear-proxy-auth" class="btn ghost" type="button" aria-pressed="false">清除代理凭据</button>
+          </div>
+          <p id="proxy-state" class="hint muted"></p>
         </div>
 
         <div class="settings-actions">
@@ -231,6 +258,8 @@
             <span>站点类型</span>
             <select id="wz-siteType">
               <option value="new-api">new-api</option>
+              <option value="new-api-session">new-api-session（Cookie 刷新换 Bearer）</option>
+              <option value="toter">toter（go.toter.me 自定义）</option>
               <option value="xingchiapi">xingchiapi（/api/v1 Bearer）</option>
               <option value="one-api">one-api</option>
               <option value="veloera">veloera</option>
@@ -337,6 +366,8 @@
           <span>站点类型</span>
           <select id="edit-siteType">
             <option value="new-api">new-api</option>
+            <option value="new-api-session">new-api-session（Cookie 刷新换 Bearer）</option>
+            <option value="toter">toter（go.toter.me 自定义）</option>
             <option value="xingchiapi">xingchiapi（/api/v1 Bearer）</option>
             <option value="one-api">one-api</option>
             <option value="veloera">veloera</option>
@@ -375,7 +406,11 @@
         <label class="field"><span>用户 ID（可选）</span><input id="edit-userid" type="text" autocomplete="off" spellcheck="false" /></label>
         <label class="field"><span>替换 API Key（只写，留空不变）</span><input id="edit-apikey" type="password" autocomplete="new-password" spellcheck="false" /></label>
         <label class="check"><input id="edit-clear-key" type="checkbox" /><span>清除已保存的 API Key</span></label>
+        <label class="field"><span>代理地址覆盖（留空=使用全局默认）</span><input id="edit-proxy-url" type="text" autocomplete="off" spellcheck="false" placeholder="http://host:port" /></label>
+        <label class="field"><span>代理账号密码（只写，user:pass，留空不变）</span><input id="edit-proxy-auth" type="password" autocomplete="new-password" spellcheck="false" /></label>
+        <label class="check"><input id="edit-clear-proxy-auth" type="checkbox" /><span>清除已保存的代理凭据</span></label>
       </div>
+      <p id="edit-proxy-state" class="hint muted"></p>
       <div class="dialog-actions">
         <button id="save-edit" class="btn primary" type="submit">保存修改</button>
         <button id="delete-edit" class="btn danger" type="button">删除站点</button>
@@ -424,6 +459,19 @@
     </div>
     <p id="token-dialog-sub" class="hint muted"></p>
     <div id="token-dialog-body"></div>
+  </dialog>
+
+  <!-- Pending capture drafts from the companion extension (confirm before saving) -->
+  <dialog id="draft-dialog" class="dialog" aria-labelledby="draft-title">
+    <div class="dialog-head">
+      <div>
+        <p class="eyebrow">草稿</p>
+        <h2 id="draft-title">待确认的采集草稿</h2>
+      </div>
+      <button class="dialog-close" type="button" data-close="draft-dialog" aria-label="关闭草稿窗口">✕</button>
+    </div>
+    <p class="hint muted">草稿由伴侣扩展采集，确认后才写入公益站；每行右侧为采集来源路径。</p>
+    <div id="draft-dialog-body"></div>
   </dialog>
 
   <script src="assets/capture-errors.js" defer></script>
