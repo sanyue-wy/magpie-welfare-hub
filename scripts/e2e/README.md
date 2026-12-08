@@ -46,13 +46,15 @@ ego-browser nodejs -e "await import('file:///C:/Users/wy/Desktop/scripts/mgpie-T
 | 7 | 保存站点 | `PATCH /api/sites/:id` 200，弹窗关闭，列表自动刷新 |
 | 8 | 刷新余额 | `GET /api/sites/:id/balance` 有明确状态码，失败有 toast |
 | 9 | 人工打卡 | `POST /api/sites/:id/manual-checkin` 200，卡片「已打卡」+ 连续天数 |
-| 10 | 模型目录 | 无 API Key → 409 `api_key_missing`，toast 可读 |
-| 11 | 编辑 → http_auto | dryRun 失败时保留 manual_link，且**在同一个 toast 里说明原因** |
-| 12 | 删除站点 | 页面内 `<dialog>` 确认（不是 `window.confirm`），`DELETE` 200，卡片消失 |
-| 13 | 主题切换 | `data-theme` 变化 |
-| 14 | 连点保护 | 连点 3 次「刷新」只发出 1 个 `GET /api/overview` |
-| 15 | 设置保存 | `PUT /api/settings` 200 |
-| 16 | Service 重启自愈 | 由 `run-reconnect.mjs` 完成：杀掉 14391 → `#conn` 变「等待本地 Service 重启…」→ 重启后自动重载回「已连接」且写入 `welfare-recover-at`；`run-e2e.mjs` 里的同名用例只做只读观测，Service 仍在时记为 skipped |
+| 10 | 站点筛选与空结果恢复 | 快捷筛选、搜索无结果状态、清除筛选后恢复卡片 |
+| 11 | 次要操作展开 | 更多操作默认收起，展开后可见站点工具 |
+| 12 | 模型目录 | 无 API Key → 409 `api_key_missing`，toast 可读 |
+| 13 | 编辑 → http_auto | dryRun 失败时保留 manual_link，且**在同一个 toast 里说明原因** |
+| 14 | 删除站点 | 页面内 `<dialog>` 确认（不是 `window.confirm`），`DELETE` 200，卡片消失 |
+| 15 | 主题切换 | `data-theme` 变化 |
+| 16 | 连点保护 | 连点 3 次「刷新」只发出 1 个 `GET /api/overview` |
+| 17 | 设置保存 | `PUT /api/settings` 200 |
+| 18 | Service 重启自愈 | 由 `run-reconnect.mjs` 完成：杀掉 14391 → `#conn` 变「等待本地 Service 重启…」→ 重启后自动重载回「已连接」且写入 `welfare-recover-at`；`run-e2e.mjs` 里的同名用例只做只读观测，Service 仍在时记为 skipped |
 
 ## 4. 安全约束
 

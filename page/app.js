@@ -473,6 +473,7 @@
     warnings: [],
     recentLogs: [],
     providerIds: new Set(),
+    siteQuickFilter: "all",
     logs: [],
     logsLoaded: false,
     settingsLoaded: false,
@@ -844,34 +845,65 @@
   // Overview rendering
   // ---------------------------------------------------------------------------
   const COUNT_DEFS = [
-    ["sites", "站点", ""],
-    ["checkedToday", "今日已签", "ok"],
-    ["failedToday", "今日失败", "bad"],
-    ["remoteEligible", "可同步远端", "info"],
-    ["autoSites", "HTTP 自动", "info"],
-    ["browserAssist", "浏览器辅助", "info"],
-    ["manualLink", "手动链接", "muted"],
-    ["none", "不签到", "muted"],
-    ["needsRelogin", "需重新登录", "warn"],
-    ["apiKeyInvalid", "Key 失效", "bad"],
+    ["sites", "总站点", "", "all"],
+    ["checkedToday", "今日完成", "ok", "done"],
+    ["attention", "需要处理", "warn", "attention"],
+    ["remoteEligible", "可远端同步", "info", "remote"],
   ];
+
+  function siteIsDone(site) {
+    const status = site && site.checkin && site.checkin.status;
+    return status === "ok" || status === "manual";
+  }
+
+  function siteNeedsAttention(site) {
+    return Boolean(
+      site && (
+        site.adapterMissing ||
+        site.authState === "needs_relogin" ||
+        site.authState === "apikey_invalid" ||
+        (site.checkin && site.checkin.status === "fail")
+      ),
+    );
+  }
+
+  function countValue(key, counts, sites) {
+    if (key === "attention") return sites.filter(siteNeedsAttention).length;
+    if (key === "sites" && !Number.isFinite(counts.sites)) return sites.length;
+    if (key === "checkedToday" && !Number.isFinite(counts.checkedToday)) return sites.filter(siteIsDone).length;
+    if (key === "remoteEligible" && !Number.isFinite(counts.remoteEligible)) {
+      return sites.filter((site) => site && site.remoteEligible).length;
+    }
+    return Number.isFinite(counts[key]) ? counts[key] : 0;
+  }
 
   function renderCounts() {
     const box = el("counts");
     if (!box) return;
     const counts = state.counts || {};
+    const sites = Array.isArray(state.sites) ? state.sites : [];
     box.replaceChildren();
-    for (const [key, label, tone] of COUNT_DEFS) {
-      const value = Number.isFinite(counts[key]) ? counts[key] : 0;
-      const active = value > 0 && (key === "checkedToday" || key === "sites" || key === "remoteEligible");
-      box.append(
-        h(
-          "div",
-          { class: "count " + (tone ? "tone-" + tone : "") + (active ? " is-active" : "") },
-          h("span", { class: "count-value", text: formatNumber(value) }),
-          h("span", { class: "count-label", text: label }),
-        ),
+    for (const [key, label, tone, filter] of COUNT_DEFS) {
+      const value = countValue(key, counts, sites);
+      const active = state.siteQuickFilter === filter;
+      const tile = h("button", {
+        class: "count" + (tone ? " tone-" + tone : "") + (active ? " is-active" : ""),
+        type: "button",
+        "aria-pressed": active ? "true" : "false",
+        "aria-label": `${label}，${formatNumber(value)}，点击筛选站点`,
+      });
+      tile.append(
+        h("span", { class: "count-value", text: formatNumber(value) }),
+        h("span", { class: "count-label", text: label }),
       );
+      tile.addEventListener("click", () => {
+        state.siteQuickFilter = state.siteQuickFilter === filter && filter !== "all" ? "all" : filter;
+        const status = el("site-status-filter");
+        if (status) status.value = "";
+        renderCounts();
+        renderSites();
+      });
+      box.append(tile);
     }
   }
 
@@ -1216,27 +1248,86 @@
       );
     } else {
       card.append(h("div", { class: "actions actions-primary" }, primaryActions(site)));
-      card.append(h("div", { class: "actions actions-more" }, moreActions(site)));
+      card.append(
+        h(
+          "details",
+          { class: "actions-disclosure" },
+          h("summary", { text: "更多操作" }),
+          h("div", { class: "actions actions-more" }, moreActions(site)),
+        ),
+      );
     }
     return card;
+  }
+
+  function clearSiteFilters() {
+    const search = el("site-search");
+    const mode = el("site-mode-filter");
+    const status = el("site-status-filter");
+    if (search) search.value = "";
+    if (mode) mode.value = "";
+    if (status) status.value = "";
+    state.siteQuickFilter = "all";
+    renderCounts();
+    renderSites();
+  }
+
+  function matchesSiteStatus(site, filter) {
+    const status = site && site.checkin && site.checkin.status;
+    if (filter === "done") return siteIsDone(site);
+    if (filter === "fail") return status === "fail";
+    if (filter === "attention") return siteNeedsAttention(site);
+    if (filter === "pending") return !siteIsDone(site) && status !== "fail" && site.checkinMode !== "none";
+    return true;
+  }
+
+  function matchesQuickFilter(site, filter) {
+    if (filter === "done") return siteIsDone(site);
+    if (filter === "attention") return siteNeedsAttention(site);
+    if (filter === "remote") return Boolean(site && site.remoteEligible);
+    return true;
   }
 
   function renderSites() {
     const list = el("site-list");
     if (!list) return;
     const sites = Array.isArray(state.sites) ? state.sites : [];
+    const query = String((el("site-search") || {}).value || "").trim().toLocaleLowerCase();
+    const modeFilter = String((el("site-mode-filter") || {}).value || "");
+    const statusFilter = String((el("site-status-filter") || {}).value || "");
+    const quickFilter = state.siteQuickFilter || "all";
+    const visibleSites = sites.filter((site) => {
+      const haystack = [site.name, site.origin, site.id, site.siteType].filter(Boolean).join(" ").toLocaleLowerCase();
+      return (!query || haystack.includes(query)) &&
+        (!modeFilter || site.checkinMode === modeFilter) &&
+        matchesSiteStatus(site, statusFilter) &&
+        matchesQuickFilter(site, quickFilter);
+    });
+
     list.replaceChildren();
+    list.hidden = visibleSites.length === 0;
     const empty = el("sites-empty");
     if (empty) empty.hidden = sites.length > 0;
+    const noResults = el("sites-no-results");
+    if (noResults) noResults.hidden = sites.length === 0 || visibleSites.length > 0;
+
+    const hasFilter = Boolean(query || modeFilter || statusFilter || quickFilter !== "all");
+    const clear = el("clear-site-filters");
+    if (clear) clear.hidden = !hasFilter;
 
     const counts = state.counts || {};
     const checked = Number.isFinite(counts.checkedToday)
       ? counts.checkedToday
-      : sites.filter((s) => s.checkin && (s.checkin.status === "ok" || s.checkin.status === "manual")).length;
+      : sites.filter(siteIsDone).length;
     const failed = Number.isFinite(counts.failedToday) ? counts.failedToday : 0;
-    setText("sites-summary", `${sites.length} 个站点 · 今日已签 ${checked} · 失败 ${failed}`);
+    setText(
+      "sites-summary",
+      hasFilter
+        ? `显示 ${visibleSites.length} / ${sites.length} 个站点`
+        : `${sites.length} 个站点 · 今日已签 ${checked} · 失败 ${failed}`,
+    );
 
-    for (const site of sites) list.append(siteCard(site));
+    for (const site of visibleSites) list.append(siteCard(site));
   }
 
   // ---------------------------------------------------------------------------
@@ -2791,6 +2882,23 @@
 
     const addBtn = el("add-site");
     if (addBtn) addBtn.addEventListener("click", openAddDialog);
+
+    const siteSearch = el("site-search");
+    if (siteSearch) siteSearch.addEventListener("input", renderSites);
+    const siteModeFilter = el("site-mode-filter");
+    if (siteModeFilter) siteModeFilter.addEventListener("change", renderSites);
+    const siteStatusFilter = el("site-status-filter");
+    if (siteStatusFilter) {
+      siteStatusFilter.addEventListener("change", () => {
+        state.siteQuickFilter = "all";
+        renderCounts();
+        renderSites();
+      });
+    }
+    for (const id of ["clear-site-filters", "clear-site-filters-empty"]) {
+      const clear = el(id);
+      if (clear) clear.addEventListener("click", clearSiteFilters);
+    }
 
     const discoverBtn = el("discover-btn");
     if (discoverBtn) discoverBtn.addEventListener("click", () => runAction(discoverBtn, runDiscover));

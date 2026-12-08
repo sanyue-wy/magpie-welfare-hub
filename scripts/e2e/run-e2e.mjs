@@ -312,7 +312,51 @@ await check("9 人工打卡", async () => {
   return "200 + 已打卡";
 });
 
-await check("10 模型目录（无 API Key）", async () => {
+await check("10 站点筛选与空结果恢复", async () => {
+  const pressed = await page.evaluate(() => {
+    const tile = [...document.querySelectorAll("#counts .count")].find(
+      (button) => button.querySelector(".count-label")?.textContent.trim() === "今日完成",
+    );
+    if (!tile) throw new Error("today-complete tile not found");
+    tile.click();
+    const updated = [...document.querySelectorAll("#counts .count")].find(
+      (button) => button.querySelector(".count-label")?.textContent.trim() === "今日完成",
+    );
+    return updated?.getAttribute("aria-pressed");
+  });
+  assert(pressed === "true", "quick filter did not activate");
+  await page.fill("#site-search", "no-such-site-match");
+  const emptyState = await page.evaluate(() => ({
+    shown: !document.querySelector("#sites-no-results").hidden,
+    listHidden: document.querySelector("#site-list").hidden,
+  }));
+  assert(emptyState.shown && emptyState.listHidden, "no-results state was not shown");
+  await page.evaluate(() => document.querySelector("#clear-site-filters-empty").click());
+  const restored = await page.evaluate(() => ({
+    query: document.querySelector("#site-search").value,
+    shown: !document.querySelector("#sites-no-results").hidden,
+    cards: document.querySelectorAll("#site-list .site-card").length,
+  }));
+  assert(restored.query === "" && !restored.shown && restored.cards === 1, "clear filters did not restore the site");
+  return "quick filter, search and reset";
+});
+
+await check("11 次要操作默认收起且可以展开", async () => {
+  const before = await page.evaluate(() => {
+    const disclosure = document.querySelector("#site-list .site-card .actions-disclosure");
+    if (!disclosure) throw new Error("actions disclosure not found");
+    const hasModels = [...disclosure.querySelectorAll("button")].some((button) => button.textContent.trim() === "模型目录");
+    return { open: disclosure.open, hasModels };
+  });
+  assert(!before.open && before.hasModels, "secondary actions were not collapsed with the expected controls");
+  await page.evaluate(() => document.querySelector("#site-list .actions-disclosure summary").click());
+  const opened = await page.evaluate(() => document.querySelector("#site-list .actions-disclosure").open);
+  assert(opened, "secondary actions did not expand");
+  await page.evaluate(() => { document.querySelector("#site-list .actions-disclosure").open = false; });
+  return "collapsed by default, expandable on demand";
+});
+
+await check("12 模型目录（无 API Key）", async () => {
   await mark(page);
   await clickCardButton(page, "模型目录");
   await page.waitForTimeout(2200);
@@ -324,7 +368,7 @@ await check("10 模型目录（无 API Key）", async () => {
   return `${models.status} ${models.error ? models.error.code : ""}`.trim();
 });
 
-await check("11 编辑 → http_auto 预检失败保留 manual_link 并说明", async () => {
+await check("13 编辑 → http_auto 预检失败保留 manual_link 并说明", async () => {
   await closeDialogs(page);
   await clickCardButton(page, "编辑");
   await page.waitForTimeout(600);
@@ -345,7 +389,7 @@ await check("11 编辑 → http_auto 预检失败保留 manual_link 并说明", 
   return "reason kept";
 });
 
-await check("12 删除站点（页面内 dialog 确认）", async () => {
+await check("14 删除站点（页面内 dialog 确认）", async () => {
   await closeDialogs(page);
   await mark(page);
   await clickCardButton(page, "删除");
@@ -366,7 +410,7 @@ await check("12 删除站点（页面内 dialog 确认）", async () => {
   return "200 + dialog";
 });
 
-await check("13 主题切换", async () => {
+await check("15 主题切换", async () => {
   const r = await page.evaluate(async () => {
     const before = document.documentElement.getAttribute("data-theme");
     document.querySelector("#theme-toggle").click();
@@ -377,7 +421,7 @@ await check("13 主题切换", async () => {
   return `${r.before} → ${r.after}`;
 });
 
-await check("14 连点保护（刷新 ×3 → 1 个请求）", async () => {
+await check("16 连点保护（刷新 ×3 → 1 个请求）", async () => {
   await mark(page);
   await page.evaluate(() => {
     const b = document.querySelector("#refresh");
@@ -392,7 +436,7 @@ await check("14 连点保护（刷新 ×3 → 1 个请求）", async () => {
   return "1 request";
 });
 
-await check("15 设置保存", async () => {
+await check("17 设置保存", async () => {
   await page.evaluate(() => document.querySelector("#tabbtn-settings").click());
   await page.waitForTimeout(1200);
   await mark(page);
@@ -404,7 +448,7 @@ await check("15 设置保存", async () => {
   return "200";
 });
 
-await check("16 Service 重启自愈（需外部杀掉 14391）", async () => {
+await check("18 Service 重启自愈（需外部杀掉 14391）", async () => {
   // This case only reports what the page is doing right now; the kill/restart
   // itself is driven from the shell so the script never touches a real Service.
   const conn = await page.evaluate(() => document.querySelector("#conn").textContent);

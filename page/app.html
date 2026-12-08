@@ -38,32 +38,76 @@
     <button id="drafts-open" class="btn" type="button">查看草稿</button>
   </div>
 
-  <main id="main">
-    <section class="overview" aria-labelledby="overview-title">
-      <div class="section-head">
-        <h2 id="overview-title">今日概览</h2>
-        <span id="overview-sub" class="muted"></span>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <p class="sidebar-label">工作台</p>
+      <nav class="tabs" role="tablist" aria-label="视图切换">
+        <button id="tabbtn-sites" class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="panel-sites" data-tab="sites">站点</button>
+        <button id="tabbtn-logs" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-logs" data-tab="logs" tabindex="-1">活动日志</button>
+        <button id="tabbtn-settings" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings" tabindex="-1">设置</button>
+      </nav>
+      <div class="sidebar-foot">
+        <span class="sidebar-indicator" aria-hidden="true"></span>
+        <span>凭据在本机加密保存</span>
       </div>
-      <div id="counts" class="counts" aria-live="polite"></div>
-    </section>
+    </aside>
 
-    <div class="tabs" role="tablist" aria-label="视图切换">
-      <button id="tabbtn-sites" class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="panel-sites" data-tab="sites">公益站</button>
-      <button id="tabbtn-settings" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings" tabindex="-1">设置</button>
-      <button id="tabbtn-logs" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-logs" data-tab="logs" tabindex="-1">日志</button>
-    </div>
+    <main id="main" class="main-content">
+      <section id="panel-sites" class="panel" role="tabpanel" aria-labelledby="tabbtn-sites">
+        <section class="overview" aria-labelledby="overview-title">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">工作台</p>
+              <h2 id="overview-title">公益站</h2>
+            </div>
+            <div class="section-head-actions">
+              <span id="overview-sub" class="muted"></span>
+              <button id="add-site" class="btn primary" type="button">＋ 添加站点</button>
+            </div>
+          </div>
+          <div id="counts" class="counts" aria-live="polite"></div>
+        </section>
 
-    <section id="panel-sites" class="panel" role="tabpanel" aria-labelledby="tabbtn-sites">
-      <div class="toolbar">
-        <button id="add-site" class="btn primary" type="button">＋ 添加公益站</button>
-        <span id="sites-summary" class="muted"></span>
-      </div>
-      <div id="sites-empty" class="empty" hidden>
-        <p class="empty-title">还没有公益站</p>
-        <p class="muted">点击「添加公益站」，先用网址识别站点，再补充凭据。</p>
-      </div>
-      <div id="site-list" class="site-list"></div>
-    </section>
+        <div class="site-tools" role="search" aria-label="筛选站点">
+          <label class="site-search">
+            <span class="sr-only">搜索站点</span>
+            <input id="site-search" type="search" placeholder="搜索名称、域名或 ID" autocomplete="off" />
+          </label>
+          <label class="site-filter">
+            <span class="sr-only">按签到模式筛选</span>
+            <select id="site-mode-filter" aria-label="按签到模式筛选">
+              <option value="">全部模式</option>
+              <option value="http_auto">HTTP 自动</option>
+              <option value="browser_assist">浏览器辅助</option>
+              <option value="manual_link">手动链接</option>
+              <option value="none">不签到</option>
+            </select>
+          </label>
+          <label class="site-filter">
+            <span class="sr-only">按状态筛选</span>
+            <select id="site-status-filter" aria-label="按状态筛选">
+              <option value="">全部状态</option>
+              <option value="done">今日已完成</option>
+              <option value="pending">待处理</option>
+              <option value="fail">今日失败</option>
+              <option value="attention">需关注</option>
+            </select>
+          </label>
+          <button id="clear-site-filters" class="btn ghost btn-sm" type="button" hidden>清除筛选</button>
+          <span id="sites-summary" class="muted"></span>
+        </div>
+
+        <div id="sites-empty" class="empty" hidden>
+          <p class="empty-title">还没有公益站</p>
+          <p class="muted">添加站点后即可集中查看签到状态与服务情况。</p>
+        </div>
+        <div id="sites-no-results" class="empty" hidden>
+          <p class="empty-title">没有匹配的站点</p>
+          <p class="muted">调整关键词或筛选条件后再试。</p>
+          <button id="clear-site-filters-empty" class="btn ghost" type="button">清除筛选</button>
+        </div>
+        <div id="site-list" class="site-list"></div>
+      </section>
 
     <section id="panel-settings" class="panel" role="tabpanel" aria-labelledby="tabbtn-settings" hidden>
       <form id="settings-form" class="settings-form" novalidate>
@@ -205,6 +249,7 @@
       <p id="logs-empty" class="empty muted" hidden>没有匹配的日志。</p>
     </section>
   </main>
+  </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <noscript><p class="noscript">此页面需要 JavaScript 才能连接本地 Service。</p></noscript>
