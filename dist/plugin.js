@@ -1102,7 +1102,13 @@ var newApiSessionAdapter = {
   explicitIds: ["new-api-session", "new_api_session"],
   verified: { balance: true, checkin: "pending" },
   bearerAuth: true,
-  match: () => false,
+  match(snapshot) {
+    try {
+      return ["us-3.nianhuaapi.com", "chuan.sylu.cc", "alilexiwalker.dpdns.org"].includes(new URL(snapshot.origin).hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  },
   refresh: {
     usesCookie: true,
     url: (site) => `${site.origin}/api/user/auth/refresh`,
@@ -1162,7 +1168,15 @@ var toterAdapter = {
   id: "toter",
   explicitIds: ["toter", "xiaoen-go"],
   verified: { balance: true, checkin: "pending" },
+  defaultQuotaPerUsd: 1,
   bearerAuth: false,
+  match(snapshot) {
+    try {
+      return new URL(snapshot.origin).hostname.toLowerCase() === "go.toter.me";
+    } catch {
+      return false;
+    }
+  },
   headers(_site, cred) {
     if (cred.kind === "mgmt")
       return cookieHeaders(cred.mgmt);
@@ -1715,7 +1729,8 @@ class SiteStore {
     if (!ID_RE.test(remoteId)) {
       throw new ApiError(400, "invalid_remote_id", `remoteId \u9700\u5339\u914D ${ID_RE}`);
     }
-    const quotaPerUsd = numberOr(body.quotaPerUsd ?? existing?.quotaPerUsd, 500000);
+    const defaultQuotaPerUsd = adapterFor(siteType).defaultQuotaPerUsd ?? 500000;
+    const quotaPerUsd = numberOr(body.quotaPerUsd ?? existing?.quotaPerUsd, defaultQuotaPerUsd);
     if (!(quotaPerUsd > 0))
       throw new ApiError(400, "invalid_quota", "quotaPerUsd \u5FC5\u987B\u4E3A\u6B63\u6570");
     const adapterDefaultPath = (() => {
@@ -2105,6 +2120,7 @@ async function httpRequest(url, opts = {}) {
     ok: status >= 200 && status < 300,
     body,
     headers,
+    setCookies: res.headers.getSetCookie(),
     redirected,
     location,
     challenge,
@@ -2138,6 +2154,63 @@ function parseJsonBody(body) {
   } catch {
     return null;
   }
+}
+
+// src/shared/cookies.ts
+function mergeResponseCookies(currentCookie, setCookies, requestUrl, now = Date.now()) {
+  let url;
+  try {
+    url = new URL(requestUrl);
+  } catch {
+    return currentCookie;
+  }
+  const cookies = new Map;
+  for (const part of currentCookie.split(";")) {
+    const separator = part.indexOf("=");
+    if (separator <= 0)
+      continue;
+    const name = part.slice(0, separator).trim();
+    const value = part.slice(separator + 1).trim();
+    if (name)
+      cookies.set(name, value);
+  }
+  for (const raw of setCookies) {
+    let cookie;
+    try {
+      cookie = Bun.Cookie.parse(raw);
+    } catch {
+      continue;
+    }
+    const name = String(cookie.name ?? "").trim();
+    if (!name)
+      continue;
+    const domain = typeof cookie.domain === "string" ? cookie.domain.replace(/^\./, "").toLowerCase() : "";
+    const host = url.hostname.replace(/\.$/, "").toLowerCase();
+    if (domain && host !== domain && !host.endsWith(`.${domain}`))
+      continue;
+    if (cookie.secure === true && url.protocol !== "https:")
+      continue;
+    const path = typeof cookie.path === "string" && cookie.path.startsWith("/") ? cookie.path : defaultCookiePath(url.pathname);
+    if (!pathMatches(url.pathname, path))
+      continue;
+    const maxAge = cookie.maxAge === null || cookie.maxAge === undefined ? Number.NaN : Number(cookie.maxAge);
+    const expiresAt = cookie.expires instanceof Date ? cookie.expires.getTime() : typeof cookie.expires === "string" ? Date.parse(cookie.expires) : typeof cookie.expires === "number" ? cookie.expires : Number.NaN;
+    const expired = Number.isFinite(maxAge) && maxAge <= 0 ? true : Number.isFinite(maxAge) && maxAge > 0 ? false : Number.isFinite(expiresAt) && expiresAt <= now;
+    if (expired)
+      cookies.delete(name);
+    else
+      cookies.set(name, String(cookie.value ?? ""));
+  }
+  return [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
+}
+function defaultCookiePath(pathname) {
+  if (!pathname.startsWith("/") || pathname === "/")
+    return "/";
+  const lastSlash = pathname.lastIndexOf("/");
+  return lastSlash <= 0 ? "/" : pathname.slice(0, lastSlash);
+}
+function pathMatches(requestPath, cookiePath) {
+  return requestPath === cookiePath || requestPath.startsWith(cookiePath) && (cookiePath.endsWith("/") || requestPath[cookiePath.length] === "/");
 }
 
 // src/shared/upstream-error.ts
@@ -2212,8 +2285,9 @@ async function freshCredential(ctx, site, cred, force = false) {
     return cred;
   }
   if (!force && token) {
-    const { remainingSec } = readJwtExpiry(token, ctx.now());
-    if (remainingSec === null || remainingSec * 1000 > refreshWindowMs(token, ctx.now()))
+    const now = ctx.now();
+    const expiresAt = readJwtExpiry(token, now).expMs ?? mgmt.expiresAt;
+    if (!Number.isFinite(expiresAt) || Number(expiresAt) - now > refreshWindowMs(token, now))
       return cred;
   }
   const key = `${ctx.paths.dataDir}::${site.id}`;
@@ -2222,16 +2296,7 @@ async function freshCredential(ctx, site, cred, force = false) {
     pending = doRefresh(ctx, site, refresh, mgmt).finally(() => refreshInFlight.delete(key));
     refreshInFlight.set(key, pending);
   }
-  const next = await pending;
-  return {
-    kind: "mgmt",
-    mgmt: {
-      ...mgmt,
-      bearerToken: next.bearerToken,
-      refreshToken: next.refreshToken ?? mgmt.refreshToken,
-      ...next.expiresAt ? { expiresAt: next.expiresAt } : {}
-    }
-  };
+  return { kind: "mgmt", mgmt: { ...await pending } };
 }
 async function doRefresh(ctx, site, refresh, mgmt) {
   const lock = await acquireRefreshLock(ctx, site.id);
@@ -2239,13 +2304,18 @@ async function doRefresh(ctx, site, refresh, mgmt) {
     const reused = await reuseIfRefreshed(ctx, site, mgmt);
     if (reused)
       return reused;
+    const latest = (await ctx.store.credential(site.id)).mgmt;
+    if (!latest)
+      throw new ApiError(409, "credential_missing", "\u7BA1\u7406\u51ED\u636E\u5DF2\u79FB\u9664\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
+    mgmt = latest;
     const body = refresh.body?.(mgmt.refreshToken ?? "");
     const headers = { Accept: "application/json" };
     if (body !== undefined)
       headers["Content-Type"] = "application/json";
     if (refresh.usesCookie && mgmt.cookie)
       headers.Cookie = mgmt.cookie;
-    const outcome = await httpRequest(refresh.url(site), {
+    const refreshUrl = refresh.url(site);
+    const outcome = await httpRequest(refreshUrl, {
       fetchImpl: ctx.fetchImpl,
       method: "POST",
       timeoutMs: ctx.settings.checkinTimeoutMs,
@@ -2254,7 +2324,7 @@ async function doRefresh(ctx, site, refresh, mgmt) {
       proxyUrl: await proxyForSite(ctx, site)
     });
     const parsed = parseJsonBody(outcome.body);
-    const next = outcome.ok ? refresh.parse(parsed) : null;
+    const next = outcome.ok && !diagnostic(outcome) && !outcome.error ? refresh.parse(parsed) : null;
     if (!next) {
       const status = outcome.status;
       if (status === 400 || status === 401 || status === 403) {
@@ -2275,21 +2345,34 @@ async function doRefresh(ctx, site, refresh, mgmt) {
         transient: true
       });
     }
-    const expiresAt = next.expiresAt ?? readJwtExpiry(next.bearerToken, ctx.now()).expMs;
+    const now = ctx.now();
+    const expiresAt = next.expiresAt ?? readJwtExpiry(next.bearerToken, now).expMs ?? (Number.isFinite(next.expiresIn) && Number(next.expiresIn) > 0 ? now + Number(next.expiresIn) * 1000 : undefined);
     const refreshToken = next.refreshToken ?? mgmt.refreshToken;
-    await ctx.store.update(site.id, {
-      mgmt: {
+    const cookie = refresh.usesCookie && mgmt.cookie ? mergeResponseCookies(mgmt.cookie, outcome.setCookies ?? [], refreshUrl, now) : mgmt.cookie;
+    let saved = false;
+    const stored = await ctx.store.updateVault((data) => {
+      const entry = data.sites[site.id];
+      if (!entry?.mgmt)
+        throw new ApiError(409, "credential_missing", "\u7BA1\u7406\u51ED\u636E\u5DF2\u79FB\u9664\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
+      if (!sameCredential(entry.mgmt, mgmt))
+        return { ...entry.mgmt };
+      entry.mgmt = {
+        ...entry.mgmt,
         bearerToken: next.bearerToken,
         refreshToken,
-        ...expiresAt ? { expiresAt } : {}
-      }
+        cookie: cookie || undefined,
+        expiresAt: expiresAt ?? undefined,
+        updatedAt: new Date(now).toISOString()
+      };
+      entry.updatedAt = entry.mgmt.updatedAt;
+      saved = true;
+      return { ...entry.mgmt };
     });
-    ctx.logger.info("auth.refresh", `\u7AD9\u70B9 ${site.id} \u5DF2\u5237\u65B0 Bearer \u4EE4\u724C`, site.id);
-    return {
-      bearerToken: next.bearerToken,
-      ...refreshToken ? { refreshToken } : {},
-      ...expiresAt ? { expiresAt } : {}
-    };
+    if (saved) {
+      await ctx.store.markAuth(site.id, null);
+      ctx.logger.info("auth.refresh", `\u7AD9\u70B9 ${site.id} \u5DF2\u5237\u65B0 Bearer \u4EE4\u724C`, site.id);
+    }
+    return stored;
   } finally {
     await lock.release();
   }
@@ -2301,11 +2384,39 @@ async function reuseIfRefreshed(ctx, site, mgmt) {
   const newToken = fresh?.bearerToken || fresh?.accessToken;
   if (!newToken || newToken === oldToken)
     return null;
-  return {
-    bearerToken: newToken,
-    ...fresh?.refreshToken ? { refreshToken: fresh.refreshToken } : {},
-    ...fresh?.expiresAt ? { expiresAt: fresh.expiresAt } : {}
-  };
+  return { ...fresh };
+}
+function sameCredential(current, previous) {
+  return current.accessToken === previous.accessToken && current.bearerToken === previous.bearerToken && current.refreshToken === previous.refreshToken && current.cookie === previous.cookie;
+}
+async function authenticatedRequest(ctx, site, cred, url, opts = {}) {
+  const headers = adapterFor(site.siteType).headers(site, cred);
+  if (opts.body !== undefined)
+    headers["Content-Type"] = "application/json";
+  const outcome = await httpRequest(url, {
+    ...opts,
+    fetchImpl: ctx.fetchImpl,
+    timeoutMs: ctx.settings.checkinTimeoutMs,
+    headers,
+    proxyUrl: await proxyForSite(ctx, site)
+  });
+  if (cred.kind === "mgmt" && headers.Cookie && outcome.ok && !diagnostic(outcome) && !outcome.error && outcome.setCookies?.length) {
+    const cookie = mergeResponseCookies(headers.Cookie, outcome.setCookies, url, ctx.now());
+    if (cookie !== headers.Cookie) {
+      const stored = await ctx.store.updateVault((data) => {
+        const entry = data.sites[site.id];
+        if (!entry?.mgmt)
+          return;
+        if (sameCredential(entry.mgmt, cred.mgmt)) {
+          entry.mgmt.cookie = cookie || undefined;
+          entry.updatedAt = entry.mgmt.updatedAt = new Date(ctx.now()).toISOString();
+        }
+        return entry.mgmt.cookie;
+      });
+      cred.mgmt.cookie = stored;
+    }
+  }
+  return outcome;
 }
 async function acquireRefreshLock(ctx, siteId) {
   const path = refreshLockPath(ctx.paths, siteId);
@@ -2328,12 +2439,7 @@ function sleep(ms) {
 }
 async function fetchSelf(ctx, site, cred) {
   const adapter = adapterFor(site.siteType);
-  const outcome = await httpRequest(adapter.selfUrl(site), {
-    fetchImpl: ctx.fetchImpl,
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, cred),
-    proxyUrl: await proxyForSite(ctx, site)
-  });
+  const outcome = await authenticatedRequest(ctx, site, cred, adapter.selfUrl(site));
   return { outcome, json: parseJsonBody(outcome.body) };
 }
 async function getBalance(ctx, site, cred) {
@@ -2362,13 +2468,7 @@ async function getTokens(ctx, site, cred) {
   const adapter = adapterFor(site.siteType);
   if (adapter.noTokenList)
     return [];
-  const proxyUrl = await proxyForSite(ctx, site);
-  const send = (c) => httpRequest(adapter.tokensUrl(site), {
-    fetchImpl: ctx.fetchImpl,
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, c),
-    proxyUrl
-  });
+  const send = (c) => authenticatedRequest(ctx, site, c, adapter.tokensUrl(site));
   let outcome = await send(cred);
   if (outcome.status === 401) {
     cred = await freshCredential(ctx, site, cred, true);
@@ -2387,13 +2487,7 @@ async function getTokenKey(ctx, site, cred, tokenId) {
     throw new ApiError(400, "token_id_invalid", "tokenId \u5FC5\u987B\u662F\u6570\u5B57");
   cred = await freshCredential(ctx, site, cred);
   const adapter = adapterFor(site.siteType);
-  const proxyUrl = await proxyForSite(ctx, site);
-  const send = (c) => httpRequest(adapter.tokenKeyUrl(site, tokenId), {
-    fetchImpl: ctx.fetchImpl,
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, c),
-    proxyUrl
-  });
+  const send = (c) => authenticatedRequest(ctx, site, c, adapter.tokenKeyUrl(site, tokenId));
   let outcome = await send(cred);
   if (outcome.status === 401) {
     cred = await freshCredential(ctx, site, cred, true);
@@ -2488,12 +2582,7 @@ async function httpCheckinWithCredential(ctx, site, cred, source, note) {
   cred = await freshCredential(ctx, site, cred);
   const adapter = adapterFor(site.siteType);
   if (adapter.checkinStatus) {
-    const probe = await httpRequest(adapter.checkinStatus.url(site, ctx.now()), {
-      fetchImpl: ctx.fetchImpl,
-      timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: adapter.headers(site, cred),
-      proxyUrl: await proxyForSite(ctx, site)
-    }).catch(() => null);
+    const probe = await authenticatedRequest(ctx, site, cred, adapter.checkinStatus.url(site, ctx.now())).catch(() => null);
     const json = probe ? parseJsonBody(probe.body) : null;
     if (probe?.ok && !diagnostic(probe) && adapter.checkinStatus.parse(json)) {
       const status = before.days?.[today]?.status === "manual" ? "manual" : "ok";
@@ -2511,13 +2600,9 @@ async function httpCheckinWithCredential(ctx, site, cred, source, note) {
       };
     }
   }
-  const outcome = await httpRequest(adapter.checkinUrl(site), {
-    fetchImpl: ctx.fetchImpl,
+  const outcome = await authenticatedRequest(ctx, site, cred, adapter.checkinUrl(site), {
     method: "POST",
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: { ...adapter.headers(site, cred), "Content-Type": "application/json" },
-    body: "{}",
-    proxyUrl: await proxyForSite(ctx, site)
+    body: "{}"
   });
   const diag = diagnostic(outcome);
   const verdict = adapter.parseCheckin(parseJsonBody(outcome.body), outcome);
@@ -2550,12 +2635,7 @@ async function confirmBrowserCheckin(ctx, site, note) {
     cred = await freshCredential(ctx, site, cred);
     const adapter = adapterFor(site.siteType);
     const statusEndpoint = adapter.checkinStatus ? adapter.checkinStatus.url(site, ctx.now()) : adapter.statusUrl(site);
-    const outcome = await httpRequest(statusEndpoint, {
-      fetchImpl: ctx.fetchImpl,
-      timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: adapter.headers(site, cred),
-      proxyUrl: await proxyForSite(ctx, site)
-    });
+    const outcome = await authenticatedRequest(ctx, site, cred, statusEndpoint);
     const json = parseJsonBody(outcome.body);
     const diag = diagnostic(outcome);
     const today = dayKey(ctx.now());
@@ -4358,14 +4438,11 @@ async function discoverSite(ctx, rawOrigin) {
     const detected = detect(snapshot);
     if (detected === "xingchiapi") {
       warnings.push(`${origin}/api/status \u4E0D\u5B58\u5728\uFF0C\u5DF2\u6309 /setup/status \u8BC6\u522B\u4E3A xingchiapi`);
-      return {
-        ...defaultDiscovery(origin),
-        siteType: "xingchiapi",
-        checkinMode: isCheckinVerified(adapterFor("xingchiapi")) ? "http_auto" : "manual_link",
-        checkinPath: DEFAULT_CHECKIN_PATHS.xingchiapi,
-        checkinPage: "/dashboard",
-        warnings
-      };
+      return knownAdapterDiscovery(origin, detected, warnings);
+    }
+    if (detected !== "custom") {
+      warnings.push(`${origin}/api/status \u672A\u63D0\u4F9B\u53EF\u8BC6\u522B\u6570\u636E\uFF0C\u5DF2\u6309\u5DF2\u786E\u8BA4\u7684\u4E3B\u673A\u540D\u8BC6\u522B\u4E3A ${detected}`);
+      return knownAdapterDiscovery(origin, detected, warnings);
     }
     if (outcome.status === 0) {
       warnings.push(outcome.timedOut ? `\u8BBF\u95EE ${origin}/api/status \u8D85\u65F6\uFF0C\u5DF2\u6309 custom \u5904\u7406` : `\u65E0\u6CD5\u8BBF\u95EE ${origin}/api/status\uFF0C\u5DF2\u6309 custom \u5904\u7406`);
@@ -4379,6 +4456,11 @@ async function discoverSite(ctx, rawOrigin) {
   const data = extractStatusData(parseJsonBody(outcome.body));
   if (!data) {
     snapshot.status = "unparseable";
+    const detected = detect(snapshot);
+    if (detected !== "custom") {
+      warnings.push(`${origin}/api/status \u672A\u8FD4\u56DE\u53EF\u8BC6\u522B\u7684 JSON\uFF0C\u5DF2\u6309\u5DF2\u786E\u8BA4\u7684\u4E3B\u673A\u540D\u8BC6\u522B\u4E3A ${detected}`);
+      return knownAdapterDiscovery(origin, detected, warnings);
+    }
     warnings.push(`${origin}/api/status \u672A\u8FD4\u56DE\u53EF\u8BC6\u522B\u7684 JSON\uFF08\u53EF\u80FD\u662F HTML \u6216\u767B\u5F55\u9875\uFF09\uFF0C\u5DF2\u6309 custom \u5904\u7406`);
     return base;
   }
@@ -4391,12 +4473,13 @@ async function discoverSite(ctx, rawOrigin) {
   const turnstile = data.turnstile_check === true;
   const rawMode = detectCheckinMode(data.checkin_enabled, turnstile);
   const checkinMode = rawMode === "http_auto" && !isCheckinVerified(adapterFor(siteType)) ? "manual_link" : rawMode;
+  const adapterQuotaPerUsd = adapterFor(siteType).defaultQuotaPerUsd ?? DEFAULT_QUOTA_PER_USD2;
   const discovery = {
     origin,
     name: cleanName2(data.system_name) || cleanName2(data.site_name) || cleanName2(data.name) || safeHost(origin),
     siteType,
     proto: detectProto(data),
-    quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? DEFAULT_QUOTA_PER_USD2,
+    quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? adapterQuotaPerUsd,
     checkinMode,
     checkinPath: adapterDefaultCheckinPath(siteType) ?? DEFAULT_CHECKIN_PATHS[siteType] ?? FALLBACK_CHECKIN_PATH,
     checkinPage: siteType === "xingchiapi" ? "/dashboard" : sanitizeCheckinPage(data.checkin_page),
@@ -4405,6 +4488,18 @@ async function discoverSite(ctx, rawOrigin) {
     warnings
   };
   return discovery;
+}
+function knownAdapterDiscovery(origin, siteType, warnings) {
+  const adapter = adapterFor(siteType);
+  return {
+    ...defaultDiscovery(origin),
+    siteType,
+    quotaPerUsd: adapter.defaultQuotaPerUsd ?? DEFAULT_QUOTA_PER_USD2,
+    checkinMode: isCheckinVerified(adapter) ? "http_auto" : "manual_link",
+    checkinPath: adapterDefaultCheckinPath(siteType) ?? DEFAULT_CHECKIN_PATHS[siteType] ?? FALLBACK_CHECKIN_PATH,
+    checkinPage: siteType === "xingchiapi" ? "/dashboard" : DEFAULT_CHECKIN_PAGE,
+    warnings
+  };
 }
 function validateOrigin(rawOrigin) {
   const raw = String(rawOrigin ?? "").trim();
@@ -4476,6 +4571,10 @@ function extractStatusData(parsed) {
 function detect(snapshot) {
   const adapters = registryAdapters();
   const data = snapshot.data ?? {};
+  for (const adapter of adapters) {
+    if ((adapter.id === "new-api-session" || adapter.id === "toter") && adapter.match?.(snapshot))
+      return adapter.id;
+  }
   const explicit = lowerString(data.site_type ?? data.siteType ?? data.system_type ?? data.backend_type);
   if (explicit) {
     for (const adapter of adapters) {

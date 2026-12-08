@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
 import {
   makeApp,
   mockServer,
@@ -347,5 +348,249 @@ describe("adaptive refresh window", () => {
     const calls = refreshCalls(upstream);
     expect(calls.length).toBe(1);
     expect(calls[0].body).toContain("rt-near");
+  }, 20_000);
+});
+
+function jsonWithCookies(data: unknown, cookies: string[]): Response {
+  const response = json(data);
+  for (const cookie of cookies) response.headers.append("Set-Cookie", cookie);
+  return response;
+}
+
+describe("persistent login renewal", () => {
+  test("cookie refresh rotates the session immediately and keeps the new cookie across restart and next-day renewal", async () => {
+    let clock = nowSec() * 1000;
+    let rotations = 0;
+    upstream = await mockServer((req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/api/user/auth/refresh") {
+        rotations++;
+        return jsonWithCookies({
+          success: true,
+          data: {
+            access_token: jwt({ sub: "1", iat: clock / 1000, exp: clock / 1000 + 86400 }),
+            access_expires_at: clock / 1000 + 86400,
+          },
+        }, [
+          `session=rotated-${rotations}; Path=/; Expires=Thu, 01 Jan 2099 00:00:00 GMT; HttpOnly`,
+          `csrf=csrf-${rotations}; Path=/; SameSite=Lax`,
+          "obsolete=; Path=/; Max-Age=0",
+        ]);
+      }
+      if (path === "/api/user/self") {
+        if (!req.headers.get("cookie")?.includes(`session=rotated-${rotations}`)) {
+          return json({ success: false, message: "stale session" }, 401);
+        }
+        return json({ success: true, data: { quota: 2500000, used_quota: 0 } });
+      }
+      return json({ success: false }, 404);
+    });
+    t = await makeApp({ now: () => clock });
+    await createSite(t.app, {
+      origin: upstream.url,
+      id: "cookie-renewal",
+      siteType: "new-api-session",
+      apiKey: undefined,
+      mgmt: { cookie: "session=original; stable=keep; obsolete=remove", userId: "1" },
+      checkinMode: "manual_link",
+    });
+
+    const first = await api(t.app, "/api/sites/cookie-renewal/balance");
+    expect(first.status).toBe(200);
+    expect(first.json.balance.remainingUsd).toBe(5);
+    const saved = (await t.app.store.credential("cookie-renewal")).mgmt!;
+    expect(saved.cookie).toContain("session=rotated-1");
+    expect(saved.cookie).toContain("csrf=csrf-1");
+    expect(saved.cookie).toContain("stable=keep");
+    expect(saved.cookie).not.toContain("obsolete=");
+    expect(saved.cookie).not.toContain("Expires=");
+    expect(saved.cookie).not.toContain("HttpOnly");
+    expect(saved.cookie).not.toContain("Path=");
+    expect(saved.userId).toBe("1");
+    expect(first.headers.get("set-cookie")).toBeNull();
+
+    await t.app.close();
+    t2 = await makeApp({ dataDir: t.dir, now: () => clock });
+    expect((await api(t2.app, "/api/sites/cookie-renewal/balance")).status).toBe(200);
+    expect(countPath(upstream, "/api/user/auth/refresh")).toBe(1);
+
+    clock += 25 * 3600 * 1000;
+    expect((await api(t2.app, "/api/sites/cookie-renewal/balance")).status).toBe(200);
+    const refreshes = upstream.requests.filter((request) => request.path === "/api/user/auth/refresh");
+    expect(refreshes.length).toBe(2);
+    expect(refreshes[0].headers.cookie).toContain("session=original");
+    expect(refreshes[1].headers.cookie).toContain("session=rotated-1");
+    expect(refreshes[1].headers.cookie).toContain("csrf=csrf-1");
+    expect(refreshes[1].headers.cookie).not.toContain("obsolete=");
+    expect(refreshes.every((request) => request.body === "")).toBe(true);
+    const selves = upstream.requests.filter((request) => request.path === "/api/user/self");
+    expect(selves[0].headers.cookie).toContain("session=rotated-1");
+    expect(selves.at(-1)!.headers.cookie).toContain("session=rotated-2");
+    expect((await t2.app.store.credential("cookie-renewal")).mgmt!.cookie).toContain("session=rotated-2");
+  }, 20_000);
+
+  test("classic New-API saves cookie rotations from management GETs for subsequent balance, token-list and token-key requests", async () => {
+    let selfReads = 0;
+    upstream = await mockServer((req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/api/user/self") {
+        selfReads++;
+        return jsonWithCookies({ success: true, data: { quota: 500000, used_quota: 0 } }, [
+          `session=after-self-${selfReads}; Path=/; HttpOnly`,
+        ]);
+      }
+      if (path === "/api/token/") {
+        return jsonWithCookies({ success: true, data: [{ id: 7, name: "test" }] }, [
+          "session=after-tokens; Path=/; HttpOnly",
+        ]);
+      }
+      if (path === "/api/token/7") {
+        return jsonWithCookies({ success: true, data: { key: "sk-local-test-key" } }, [
+          "session=after-key; Path=/; HttpOnly",
+        ]);
+      }
+      return json({ success: false }, 404);
+    });
+    t = await makeApp();
+    await createSite(t.app, {
+      origin: upstream.url,
+      id: "classic-cookie",
+      siteType: "new-api",
+      apiKey: undefined,
+      mgmt: { cookie: "session=before-self; preference=keep", userId: "1" },
+      checkinMode: "manual_link",
+    });
+
+    expect((await api(t.app, "/api/sites/classic-cookie/balance")).status).toBe(200);
+    expect((await api(t.app, "/api/sites/classic-cookie/tokens")).status).toBe(200);
+    expect((await api(t.app, "/api/sites/classic-cookie/tokens/7/key")).status).toBe(200);
+    expect((await api(t.app, "/api/sites/classic-cookie/balance")).status).toBe(200);
+
+    expect(upstream.requests.length).toBe(4);
+    expect(upstream.requests[0].headers.cookie).toContain("session=before-self");
+    expect(upstream.requests[1].headers.cookie).toContain("session=after-self-1");
+    expect(upstream.requests[2].headers.cookie).toContain("session=after-tokens");
+    expect(upstream.requests[3].headers.cookie).toContain("session=after-key");
+    expect(upstream.requests.every((request) => request.headers.cookie.includes("preference=keep"))).toBe(true);
+    expect((await t.app.store.credential("classic-cookie")).mgmt!.cookie).toContain("session=after-self-2");
+    expect(countPath(upstream, "/api/user/auth/refresh")).toBe(0);
+  }, 20_000);
+
+  test("a JWT without exp uses the stored absolute expiry to refresh before its next management request", async () => {
+    const clock = nowSec() * 1000;
+    const renewed = jwt({ sub: "1", iat: clock / 1000, exp: clock / 1000 + 86400 });
+    upstream = await mockServer((req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/api/v1/auth/refresh") return json({ code: 0, data: { access_token: renewed } });
+      if (path === "/api/v1/auth/me") return json({ code: 0, data: { balance: 3 } });
+      return json({ code: 404 }, 404);
+    });
+    t = await makeApp({ now: () => clock });
+    await createSite(t.app, {
+      origin: upstream.url,
+      id: "no-jwt-exp",
+      siteType: "xingchiapi",
+      apiKey: undefined,
+      mgmt: { bearerToken: jwt({ sub: "1" }), refreshToken: "refresh-no-exp", expiresAt: clock + 30000 },
+      checkinMode: "manual_link",
+    });
+
+    expect((await api(t.app, "/api/sites/no-jwt-exp/balance")).status).toBe(200);
+    expect(refreshCalls(upstream).length).toBe(1);
+    expect(refreshCalls(upstream)[0].body).toContain("refresh-no-exp");
+    expect(meCalls(upstream)[0].headers.authorization).toBe(`Bearer ${renewed}`);
+    expect((await t.app.store.credential("no-jwt-exp")).mgmt!.expiresAt).toBe(clock + 86400000);
+  }, 20_000);
+
+  test("opaque access tokens persist expires_in and the rotated refresh token across restart until the next expiry", async () => {
+    let clock = nowSec() * 1000;
+    let rotations = 0;
+    upstream = await mockServer((req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/api/v1/auth/refresh") {
+        rotations++;
+        return json({ code: 0, data: {
+          access_token: `opaque-access-${rotations}`,
+          refresh_token: `opaque-refresh-${rotations}`,
+          expires_in: 86400,
+        } });
+      }
+      if (path === "/api/v1/auth/me") return json({ code: 0, data: { balance: 4 } });
+      return json({ code: 404 }, 404);
+    });
+    t = await makeApp({ now: () => clock });
+    await createSite(t.app, {
+      origin: upstream.url,
+      id: "opaque-expiry",
+      siteType: "xingchiapi",
+      apiKey: undefined,
+      mgmt: { bearerToken: "opaque-original", refreshToken: "opaque-refresh-original", expiresAt: clock - 1 },
+      checkinMode: "manual_link",
+    });
+
+    expect((await api(t.app, "/api/sites/opaque-expiry/balance")).status).toBe(200);
+    expect(refreshCalls(upstream).length).toBe(1);
+    expect((await t.app.store.credential("opaque-expiry")).mgmt).toMatchObject({
+      bearerToken: "opaque-access-1",
+      refreshToken: "opaque-refresh-1",
+      expiresAt: clock + 86400000,
+    });
+
+    await t.app.close();
+    t2 = await makeApp({ dataDir: t.dir, now: () => clock });
+    expect((await api(t2.app, "/api/sites/opaque-expiry/balance")).status).toBe(200);
+    expect(refreshCalls(upstream).length).toBe(1);
+    expect(meCalls(upstream).at(-1)!.headers.authorization).toBe("Bearer opaque-access-1");
+
+    clock += 86400001;
+    expect((await api(t2.app, "/api/sites/opaque-expiry/balance")).status).toBe(200);
+    expect(refreshCalls(upstream).length).toBe(2);
+    expect(JSON.parse(refreshCalls(upstream)[1].body)).toEqual({ refresh_token: "opaque-refresh-1" });
+    expect(meCalls(upstream).at(-1)!.headers.authorization).toBe("Bearer opaque-access-2");
+    expect((await t2.app.store.credential("opaque-expiry")).mgmt!.expiresAt).toBe(clock + 86400000);
+  }, 20_000);
+
+  test("upstream cookies stay in the management vault, never reach API responses or logs, and are ignored for API-key-only sites", async () => {
+    const original = "original-cookie-private-87a3";
+    const rotated = "rotated-cookie-private-293b";
+    const key = "api-only-private-47c8";
+    upstream = await mockServer(() => jsonWithCookies({ success: true, data: { quota: 500000, used_quota: 0 } }, [
+      `session=${rotated}; Path=/; HttpOnly`,
+    ]));
+    t = await makeApp();
+    await createSite(t.app, {
+      origin: upstream.url,
+      id: "private-mgmt",
+      apiKey: undefined,
+      mgmt: { cookie: `session=${original}`, userId: "1" },
+      checkinMode: "manual_link",
+    });
+    await createSite(t.app, { origin: upstream.url, id: "api-only", apiKey: key, checkinMode: "manual_link" });
+
+    const management = await api(t.app, "/api/sites/private-mgmt/balance");
+    const firstApi = await api(t.app, "/api/sites/api-only/balance");
+    const nextApi = await api(t.app, "/api/sites/api-only/balance");
+    for (const response of [management, firstApi, nextApi]) {
+      expect(response.status).toBe(200);
+      expect(response.headers.get("set-cookie")).toBeNull();
+    }
+    expect((await t.app.store.credential("private-mgmt")).mgmt!.cookie).toBe(`session=${rotated}`);
+    expect((await t.app.store.credential("api-only")).mgmt).toBeUndefined();
+    expect(upstream.requests.slice(1).every((request) => request.headers.cookie === undefined)).toBe(true);
+    expect(upstream.requests.slice(1).every((request) => request.headers.authorization === `Bearer ${key}`)).toBe(true);
+
+    const sites = await api(t.app, "/api/sites");
+    const logs = await api(t.app, "/api/logs");
+    await t.app.logger.flush();
+    const publicData = JSON.stringify([management.json, firstApi.json, nextApi.json, sites.json, logs.json]);
+    const logFile = await readFile(t.app.paths.logs, "utf8");
+    const siteFile = await readFile(t.app.paths.sites, "utf8");
+    const vaultFile = await readFile(t.app.paths.vault, "utf8");
+    for (const secret of [original, rotated, key]) {
+      expect(publicData).not.toContain(secret);
+      expect(logFile).not.toContain(secret);
+      expect(siteFile).not.toContain(secret);
+      expect(vaultFile).not.toContain(secret);
+    }
   }, 20_000);
 });

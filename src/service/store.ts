@@ -441,7 +441,8 @@ export class SiteStore {
       throw new ApiError(400, "invalid_remote_id", `remoteId 需匹配 ${ID_RE}`);
     }
 
-    const quotaPerUsd = numberOr(body.quotaPerUsd ?? existing?.quotaPerUsd, 500_000);
+    const defaultQuotaPerUsd = adapterFor(siteType).defaultQuotaPerUsd ?? 500_000;
+    const quotaPerUsd = numberOr(body.quotaPerUsd ?? existing?.quotaPerUsd, defaultQuotaPerUsd);
     if (!(quotaPerUsd > 0)) throw new ApiError(400, "invalid_quota", "quotaPerUsd 必须为正数");
 
     // The default endpoint belongs to the adapter, not this file: reading it

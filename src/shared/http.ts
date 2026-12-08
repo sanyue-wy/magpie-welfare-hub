@@ -114,6 +114,7 @@ export async function httpRequest(url: string, opts: HttpOptions = {}): Promise<
     ok: status >= 200 && status < 300,
     body,
     headers,
+    setCookies: res.headers.getSetCookie(),
     redirected,
     location,
     challenge,

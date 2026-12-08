@@ -21,14 +21,23 @@ function cookieHeaders(mgmt: { cookie?: string }): Record<string, string> {
  * - There is no token-list endpoint; `parseTokens` returns an empty list rather
  *   than inventing one.
  *
- * `match` is omitted: `/api/status` is this site's own JSON with no marker that
- * reliably separates it from other backends.
+ * `/api/status` has no reliable marker; discovery recognizes only the exact
+ * hostname observed for this backend.
  */
 export const toterAdapter: SiteAdapter = {
   id: "toter",
   explicitIds: ["toter", "xiaoen-go"],
   verified: { balance: true, checkin: "pending" },
+  defaultQuotaPerUsd: 1,
   bearerAuth: false,
+
+  match(snapshot): boolean {
+    try {
+      return new URL(snapshot.origin).hostname.toLowerCase() === "go.toter.me";
+    } catch {
+      return false;
+    }
+  },
 
   headers(_site, cred: AuthCredential): Record<string, string> {
     if (cred.kind === "mgmt") return cookieHeaders(cred.mgmt);

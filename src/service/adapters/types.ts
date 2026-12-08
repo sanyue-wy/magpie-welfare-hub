@@ -121,6 +121,8 @@ export interface SiteAdapter {
    * `{ balance: false, checkin: "pending" }`.
    */
   readonly verified: AdapterVerification;
+  /** Default quota units per USD when the backend reports no ratio. */
+  readonly defaultQuotaPerUsd?: number;
   /** True when this backend authenticates management calls with a Bearer JWT. */
   readonly bearerAuth: boolean;
   headers(site: Site, cred: AuthCredential): Record<string, string>;

@@ -315,6 +315,8 @@ export interface HttpOutcome {
   ok: boolean;
   body: string;
   headers: Record<string, string>;
+  /** Separate upstream cookies, kept internal and never forwarded to callers. */
+  setCookies?: string[];
   redirected: boolean;
   location?: string;
   challenge?: string;

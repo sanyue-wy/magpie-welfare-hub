@@ -195,6 +195,22 @@ describe("discoverSite graceful degradation", () => {
     }
   });
 
+  test("the observed go.toter.me host remains detectable when its status endpoints are absent", async () => {
+    const fetchImpl = makeFetch(() => new Response("not found", { status: 404 }));
+    const result = await discoverSite(ctxFor(fetchImpl), "https://go.toter.me");
+
+    expect(result.siteType).toBe("toter");
+    expect(result.checkinMode).toBe("manual_link");
+    expect(result.checkinPath).toBe("/api/user/signin");
+    expect(result.quotaPerUsd).toBe(1);
+  });
+
+  test("hostname matching does not infer adapters from suffix lookalikes", async () => {
+    const fetchImpl = makeFetch(() => jsonResponse({ data: { quota_per_unit: 500_000 } }));
+    const result = await discoverSite(ctxFor(fetchImpl), "https://prefix.us-3.nianhuaapi.com.example.com");
+    expect(result.siteType).toBe("new-api");
+  });
+
   test("HTML status response degrades to custom with a warning", async () => {
     const fetchImpl = makeFetch(() => htmlResponse());
 
@@ -228,6 +244,18 @@ describe("discoverSite graceful degradation", () => {
 
     const result = await discoverSite(ctxFor(fetchImpl), "https://welfare.example.com");
     expect(result.siteType).toBe("custom");
+  });
+
+  test("known cookie-refresh New-API hosts use their verified refresh adapter", async () => {
+    for (const host of ["us-3.nianhuaapi.com", "chuan.sylu.cc", "alilexiwalker.dpdns.org"]) {
+      const fetchImpl = makeFetch(() =>
+        jsonResponse({ data: { site_type: "new-api", quota_per_unit: 500_000, checkin_enabled: true } }),
+      );
+      const result = await discoverSite(ctxFor(fetchImpl), `https://${host}`);
+      expect(result.siteType).toBe("new-api-session");
+      expect(result.checkinMode).toBe("manual_link");
+      expect(result.checkinPath).toBe("/api/user/checkin");
+    }
   });
 });
 

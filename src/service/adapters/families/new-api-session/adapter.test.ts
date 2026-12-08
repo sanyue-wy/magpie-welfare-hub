@@ -31,7 +31,7 @@ describe("new-api-session adapter (fixture-free contract)", () => {
     expect(newApiSessionAdapter.bearerAuth).toBe(true);
   });
 
-  test("match is disabled: classic New-API markers must not be claimed", () => {
+  test("matches observed fork hosts without claiming regular New-API sites", () => {
     const snapshot = {
       origin: "https://classic.example",
       status: "ok" as const,
@@ -40,6 +40,7 @@ describe("new-api-session adapter (fixture-free contract)", () => {
       setup: null,
     };
     expect(newApiSessionAdapter.match?.(snapshot)).toBe(false);
+    expect(newApiSessionAdapter.match?.({ ...snapshot, origin: "https://us-3.nianhuaapi.com" })).toBe(true);
   });
 
   test("refresh is cookie-authenticated with no body", () => {

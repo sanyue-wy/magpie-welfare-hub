@@ -33,8 +33,8 @@ function isJwt(value: string): boolean {
  * Deliberately a separate family, not a flag on `new-api`: the refresh trigger
  * (cookie, no refresh token), the default `checkinPath` and the status endpoint
  * all differ, and letting classic sites hit `/api/user/auth/refresh` would 404.
- * `match` is intentionally omitted — a passive `/api/status` snapshot cannot
- * distinguish these forks, so the site type is set explicitly at creation.
+ * Public discovery cannot distinguish these forks from `/api/status`, so
+ * matching is limited to the exact hostnames already observed on this backend.
  */
 export const newApiSessionAdapter: SiteAdapter = {
   ...newApiAdapter,
@@ -42,11 +42,14 @@ export const newApiSessionAdapter: SiteAdapter = {
   explicitIds: ["new-api-session", "new_api_session"],
   verified: { balance: true, checkin: "pending" },
   bearerAuth: true,
-  // `...newApiAdapter` would otherwise inherit its marker `match`, and this
-  // adapter is registered *before* `newApiAdapter` — every classic New-API
-  // site would then be discovered as this one and POST a 404 refresh. Pin it
-  // off explicitly; the type is chosen at site creation instead.
-  match: () => false,
+  match(snapshot) {
+    try {
+      return ["us-3.nianhuaapi.com", "chuan.sylu.cc", "alilexiwalker.dpdns.org"]
+        .includes(new URL(snapshot.origin).hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  },
 
   refresh: {
     usesCookie: true,

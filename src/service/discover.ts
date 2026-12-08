@@ -110,16 +110,11 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
     const detected = detect(snapshot);
     if (detected === "xingchiapi") {
       warnings.push(`${origin}/api/status 不存在，已按 /setup/status 识别为 xingchiapi`);
-      return {
-        ...defaultDiscovery(origin),
-        siteType: "xingchiapi",
-        // xingchiapi's check-in contract is verified; a newly discovered site
-        // defaults to HTTP auto-sign (no Turnstile on this branch).
-        checkinMode: isCheckinVerified(adapterFor("xingchiapi")) ? "http_auto" : "manual_link",
-        checkinPath: DEFAULT_CHECKIN_PATHS.xingchiapi,
-        checkinPage: "/dashboard",
-        warnings,
-      };
+      return knownAdapterDiscovery(origin, detected, warnings);
+    }
+    if (detected !== "custom") {
+      warnings.push(`${origin}/api/status 未提供可识别数据，已按已确认的主机名识别为 ${detected}`);
+      return knownAdapterDiscovery(origin, detected, warnings);
     }
     if (outcome.status === 0) {
       warnings.push(
@@ -138,6 +133,11 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
   const data = extractStatusData(parseJsonBody(outcome.body));
   if (!data) {
     snapshot.status = "unparseable";
+    const detected = detect(snapshot);
+    if (detected !== "custom") {
+      warnings.push(`${origin}/api/status 未返回可识别的 JSON，已按已确认的主机名识别为 ${detected}`);
+      return knownAdapterDiscovery(origin, detected, warnings);
+    }
     warnings.push(`${origin}/api/status 未返回可识别的 JSON（可能是 HTML 或登录页），已按 custom 处理`);
     return base;
   }
@@ -157,12 +157,13 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
   const checkinMode: CheckinMode =
     rawMode === "http_auto" && !isCheckinVerified(adapterFor(siteType)) ? "manual_link" : rawMode;
 
+  const adapterQuotaPerUsd = adapterFor(siteType).defaultQuotaPerUsd ?? DEFAULT_QUOTA_PER_USD;
   const discovery: SiteDiscovery = {
     origin,
     name: cleanName(data.system_name) || cleanName(data.site_name) || cleanName(data.name) || safeHost(origin),
     siteType,
     proto: detectProto(data),
-    quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? DEFAULT_QUOTA_PER_USD,
+    quotaPerUsd: positiveNumber(data.quota_per_unit) ?? positiveNumber(data.quota_per_usd) ?? adapterQuotaPerUsd,
     checkinMode,
     // The adapter owns its default endpoint; the table stays for legacy ids.
     checkinPath: adapterDefaultCheckinPath(siteType) ?? DEFAULT_CHECKIN_PATHS[siteType] ?? FALLBACK_CHECKIN_PATH,
@@ -176,6 +177,19 @@ export async function discoverSite(ctx: DiscoverContext, rawOrigin: string): Pro
   };
 
   return discovery;
+}
+
+function knownAdapterDiscovery(origin: string, siteType: AdapterId, warnings: string[]): SiteDiscovery {
+  const adapter = adapterFor(siteType);
+  return {
+    ...defaultDiscovery(origin),
+    siteType,
+    quotaPerUsd: adapter.defaultQuotaPerUsd ?? DEFAULT_QUOTA_PER_USD,
+    checkinMode: isCheckinVerified(adapter) ? "http_auto" : "manual_link",
+    checkinPath: adapterDefaultCheckinPath(siteType) ?? DEFAULT_CHECKIN_PATHS[siteType] ?? FALLBACK_CHECKIN_PATH,
+    checkinPage: siteType === "xingchiapi" ? "/dashboard" : DEFAULT_CHECKIN_PAGE,
+    warnings,
+  };
 }
 
 function validateOrigin(rawOrigin: string): string {
@@ -272,6 +286,12 @@ function extractStatusData(parsed: unknown): Record<string, unknown> | null {
 function detect(snapshot: DiscoverySnapshot): AdapterId {
   const adapters = registryAdapters();
   const data = snapshot.data ?? {};
+  for (const adapter of adapters) {
+    if (
+      (adapter.id === "new-api-session" || adapter.id === "toter") &&
+      adapter.match?.(snapshot)
+    ) return adapter.id;
+  }
   const explicit = lowerString(
     data.site_type ?? data.siteType ?? data.system_type ?? data.backend_type,
   );

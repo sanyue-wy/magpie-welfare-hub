@@ -8,7 +8,8 @@ import type {
 } from "../shared/types.ts";
 import { acquireCheckinLock } from "../shared/lock.ts";
 import { dayKey, dayDiff } from "../shared/time.ts";
-import { httpRequest, parseJsonBody, diagnostic } from "../shared/http.ts";
+import { httpRequest, parseJsonBody, diagnostic, type HttpOptions } from "../shared/http.ts";
+import { mergeResponseCookies } from "../shared/cookies.ts";
 import { classifyUpstream, upstreamDetail, upstreamMessage } from "../shared/upstream-error.ts";
 import { buildProxyUrl } from "../shared/proxy.ts";
 import { redact } from "../shared/redact.ts";
@@ -68,14 +69,8 @@ const REFRESH_LOCK_WAIT_MS = 5_000;
 /** A holder that has not refreshed within this long is treated as crashed. */
 const REFRESH_LOCK_STALE_MS = 60_000;
 
-interface RefreshResult {
-  bearerToken: string;
-  refreshToken?: string;
-  expiresAt?: number;
-}
-
 /** In-process single-flight: one refresh per site, shared by concurrent callers. */
-const refreshInFlight = new Map<string, Promise<RefreshResult>>();
+const refreshInFlight = new Map<string, Promise<MgmtCredential>>();
 
 /**
  * Window within which a JWT is proactively refreshed: the smaller of 2h and
@@ -91,7 +86,7 @@ function refreshWindowMs(token: string, now: number): number {
 /**
  * Refresh an expired/soon-expiring Bearer JWT when the adapter has a verified
  * refresh endpoint and a refresh token is stored. A plain access token (not a
- * JWT, or without `exp`) is left untouched, so New-API sites never change
+ * JWT, or without any known expiry) is left untouched, so New-API sites never change
  * behaviour. `force` skips the expiry check and is how an idempotent GET
  * replays once after a 401.
  */
@@ -115,8 +110,9 @@ async function freshCredential(
     return cred;
   }
   if (!force && token) {
-    const { remainingSec } = readJwtExpiry(token, ctx.now());
-    if (remainingSec === null || remainingSec * 1000 > refreshWindowMs(token, ctx.now())) return cred;
+    const now = ctx.now();
+    const expiresAt = readJwtExpiry(token, now).expMs ?? mgmt.expiresAt;
+    if (!Number.isFinite(expiresAt) || Number(expiresAt) - now > refreshWindowMs(token, now)) return cred;
   }
 
   const key = `${ctx.paths.dataDir}::${site.id}`;
@@ -125,16 +121,7 @@ async function freshCredential(
     pending = doRefresh(ctx, site, refresh, mgmt).finally(() => refreshInFlight.delete(key));
     refreshInFlight.set(key, pending);
   }
-  const next = await pending;
-  return {
-    kind: "mgmt",
-    mgmt: {
-      ...mgmt,
-      bearerToken: next.bearerToken,
-      refreshToken: next.refreshToken ?? mgmt.refreshToken,
-      ...(next.expiresAt ? { expiresAt: next.expiresAt } : {}),
-    },
-  };
+  return { kind: "mgmt", mgmt: { ...await pending } };
 }
 
 /**
@@ -147,11 +134,15 @@ async function doRefresh(
   site: Site,
   refresh: RefreshPlan,
   mgmt: MgmtCredential,
-): Promise<RefreshResult> {
+): Promise<MgmtCredential> {
   const lock = await acquireRefreshLock(ctx, site.id);
   try {
     const reused = await reuseIfRefreshed(ctx, site, mgmt);
     if (reused) return reused;
+
+    const latest = (await ctx.store.credential(site.id)).mgmt;
+    if (!latest) throw new ApiError(409, "credential_missing", "管理凭据已移除，请重新登录");
+    mgmt = latest;
 
     const body = refresh.body?.(mgmt.refreshToken ?? "");
     const headers: Record<string, string> = { Accept: "application/json" };
@@ -159,7 +150,8 @@ async function doRefresh(
     // A cookie-auth refresh authenticates with the stored session cookie and
     // sends no body; a token-based refresh keeps the JSON body as before.
     if (refresh.usesCookie && mgmt.cookie) headers.Cookie = mgmt.cookie;
-    const outcome = await httpRequest(refresh.url(site), {
+    const refreshUrl = refresh.url(site);
+    const outcome = await httpRequest(refreshUrl, {
       fetchImpl: ctx.fetchImpl,
       method: "POST",
       timeoutMs: ctx.settings.checkinTimeoutMs,
@@ -168,7 +160,7 @@ async function doRefresh(
       proxyUrl: await proxyForSite(ctx, site),
     });
     const parsed = parseJsonBody(outcome.body);
-    const next = outcome.ok ? refresh.parse(parsed) : null;
+    const next = outcome.ok && !diagnostic(outcome) && !outcome.error ? refresh.parse(parsed) : null;
 
     if (!next) {
       const status = outcome.status;
@@ -195,22 +187,35 @@ async function doRefresh(
       });
     }
 
-    // Prefer an absolute expiry the backend reported; fall back to the JWT exp.
-    const expiresAt = next.expiresAt ?? readJwtExpiry(next.bearerToken, ctx.now()).expMs;
+    const now = ctx.now();
+    const expiresAt = next.expiresAt ?? readJwtExpiry(next.bearerToken, now).expMs ??
+      (Number.isFinite(next.expiresIn) && Number(next.expiresIn) > 0 ? now + Number(next.expiresIn) * 1000 : undefined);
     const refreshToken = next.refreshToken ?? mgmt.refreshToken;
-    await ctx.store.update(site.id, {
-      mgmt: {
+    const cookie = refresh.usesCookie && mgmt.cookie
+      ? mergeResponseCookies(mgmt.cookie, outcome.setCookies ?? [], refreshUrl, now)
+      : mgmt.cookie;
+    let saved = false;
+    const stored = await ctx.store.updateVault((data) => {
+      const entry = data.sites[site.id];
+      if (!entry?.mgmt) throw new ApiError(409, "credential_missing", "管理凭据已移除，请重新登录");
+      if (!sameCredential(entry.mgmt, mgmt)) return { ...entry.mgmt };
+      entry.mgmt = {
+        ...entry.mgmt,
         bearerToken: next.bearerToken,
         refreshToken,
-        ...(expiresAt ? { expiresAt } : {}),
-      },
+        cookie: cookie || undefined,
+        expiresAt: expiresAt ?? undefined,
+        updatedAt: new Date(now).toISOString(),
+      };
+      entry.updatedAt = entry.mgmt.updatedAt;
+      saved = true;
+      return { ...entry.mgmt };
     });
-    ctx.logger.info("auth.refresh", `站点 ${site.id} 已刷新 Bearer 令牌`, site.id);
-    return {
-      bearerToken: next.bearerToken,
-      ...(refreshToken ? { refreshToken } : {}),
-      ...(expiresAt ? { expiresAt } : {}),
-    };
+    if (saved) {
+      await ctx.store.markAuth(site.id, null);
+      ctx.logger.info("auth.refresh", `站点 ${site.id} 已刷新 Bearer 令牌`, site.id);
+    }
+    return stored;
   } finally {
     await lock.release();
   }
@@ -221,17 +226,55 @@ async function reuseIfRefreshed(
   ctx: CheckinContext,
   site: Site,
   mgmt: MgmtCredential,
-): Promise<RefreshResult | null> {
+): Promise<MgmtCredential | null> {
   const current = await ctx.store.credential(site.id).catch(() => null);
   const fresh = current?.mgmt;
   const oldToken = mgmt.bearerToken || mgmt.accessToken;
   const newToken = fresh?.bearerToken || fresh?.accessToken;
   if (!newToken || newToken === oldToken) return null;
-  return {
-    bearerToken: newToken,
-    ...(fresh?.refreshToken ? { refreshToken: fresh.refreshToken } : {}),
-    ...(fresh?.expiresAt ? { expiresAt: fresh.expiresAt } : {}),
-  };
+  return { ...fresh };
+}
+
+function sameCredential(current: MgmtCredential, previous: MgmtCredential): boolean {
+  return current.accessToken === previous.accessToken &&
+    current.bearerToken === previous.bearerToken &&
+    current.refreshToken === previous.refreshToken &&
+    current.cookie === previous.cookie;
+}
+
+async function authenticatedRequest(
+  ctx: CheckinContext,
+  site: Site,
+  cred: AuthCredential,
+  url: string,
+  opts: Pick<HttpOptions, "method" | "body"> = {},
+) {
+  const headers = adapterFor(site.siteType).headers(site, cred);
+  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  const outcome = await httpRequest(url, {
+    ...opts,
+    fetchImpl: ctx.fetchImpl,
+    timeoutMs: ctx.settings.checkinTimeoutMs,
+    headers,
+    proxyUrl: await proxyForSite(ctx, site),
+  });
+  if (cred.kind === "mgmt" && headers.Cookie && outcome.ok && !diagnostic(outcome) &&
+      !outcome.error && outcome.setCookies?.length) {
+    const cookie = mergeResponseCookies(headers.Cookie, outcome.setCookies, url, ctx.now());
+    if (cookie !== headers.Cookie) {
+      const stored = await ctx.store.updateVault((data) => {
+        const entry = data.sites[site.id];
+        if (!entry?.mgmt) return undefined;
+        if (sameCredential(entry.mgmt, cred.mgmt)) {
+          entry.mgmt.cookie = cookie || undefined;
+          entry.updatedAt = entry.mgmt.updatedAt = new Date(ctx.now()).toISOString();
+        }
+        return entry.mgmt.cookie;
+      });
+      cred.mgmt.cookie = stored;
+    }
+  }
+  return outcome;
 }
 
 /**
@@ -267,12 +310,7 @@ function sleep(ms: number): Promise<void> {
 /** Read the adapter's self/balance endpoint; also the dryRun probe. */
 export async function fetchSelf(ctx: CheckinContext, site: Site, cred: AuthCredential) {
   const adapter = adapterFor(site.siteType);
-  const outcome = await httpRequest(adapter.selfUrl(site), {
-    fetchImpl: ctx.fetchImpl,
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: adapter.headers(site, cred),
-    proxyUrl: await proxyForSite(ctx, site),
-  });
+  const outcome = await authenticatedRequest(ctx, site, cred, adapter.selfUrl(site));
   return { outcome, json: parseJsonBody(outcome.body) };
 }
 
@@ -304,14 +342,8 @@ export async function getTokens(ctx: CheckinContext, site: Site, cred: AuthCrede
   const adapter = adapterFor(site.siteType);
   // Backends with no token-list endpoint (declared, not a fake URL) have none.
   if (adapter.noTokenList) return [];
-  const proxyUrl = await proxyForSite(ctx, site);
   const send = (c: AuthCredential) =>
-    httpRequest(adapter.tokensUrl(site), {
-      fetchImpl: ctx.fetchImpl,
-      timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: adapter.headers(site, c),
-      proxyUrl,
-    });
+    authenticatedRequest(ctx, site, c, adapter.tokensUrl(site));
   let outcome = await send(cred);
   if (outcome.status === 401) {
     // Idempotent GET: after a forced refresh, replay it exactly once.
@@ -340,14 +372,8 @@ export async function getTokenKey(
   if (!/^\d+$/.test(tokenId)) throw new ApiError(400, "token_id_invalid", "tokenId 必须是数字");
   cred = await freshCredential(ctx, site, cred);
   const adapter = adapterFor(site.siteType);
-  const proxyUrl = await proxyForSite(ctx, site);
   const send = (c: AuthCredential) =>
-    httpRequest(adapter.tokenKeyUrl(site, tokenId), {
-      fetchImpl: ctx.fetchImpl,
-      timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: adapter.headers(site, c),
-      proxyUrl,
-    });
+    authenticatedRequest(ctx, site, c, adapter.tokenKeyUrl(site, tokenId));
   let outcome = await send(cred);
   if (outcome.status === 401) {
     // Idempotent GET: after a forced refresh, replay it exactly once.
@@ -446,12 +472,8 @@ export async function httpCheckinWithCredential(
   // checked-in today, skip the write. Best effort — a failed probe falls through
   // to the POST and never blocks a legitimate check-in.
   if (adapter.checkinStatus) {
-    const probe = await httpRequest(adapter.checkinStatus.url(site, ctx.now()), {
-      fetchImpl: ctx.fetchImpl,
-      timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: adapter.headers(site, cred),
-      proxyUrl: await proxyForSite(ctx, site),
-    }).catch(() => null);
+    const probe = await authenticatedRequest(ctx, site, cred, adapter.checkinStatus.url(site, ctx.now()))
+      .catch(() => null);
     const json = probe ? parseJsonBody(probe.body) : null;
     if (probe?.ok && !diagnostic(probe) && adapter.checkinStatus.parse(json)) {
       const status: DayStatus = before.days?.[today]?.status === "manual" ? "manual" : "ok";
@@ -463,13 +485,9 @@ export async function httpCheckinWithCredential(
       };
     }
   }
-  const outcome = await httpRequest(adapter.checkinUrl(site), {
-    fetchImpl: ctx.fetchImpl,
+  const outcome = await authenticatedRequest(ctx, site, cred, adapter.checkinUrl(site), {
     method: "POST",
-    timeoutMs: ctx.settings.checkinTimeoutMs,
-    headers: { ...adapter.headers(site, cred), "Content-Type": "application/json" },
     body: "{}",
-    proxyUrl: await proxyForSite(ctx, site),
   });
   const diag = diagnostic(outcome);
   const verdict = adapter.parseCheckin(parseJsonBody(outcome.body), outcome);
@@ -517,12 +535,7 @@ export async function confirmBrowserCheckin(ctx: CheckinContext, site: Site, not
     const statusEndpoint = adapter.checkinStatus
       ? adapter.checkinStatus.url(site, ctx.now())
       : adapter.statusUrl(site);
-    const outcome = await httpRequest(statusEndpoint, {
-      fetchImpl: ctx.fetchImpl,
-      timeoutMs: ctx.settings.checkinTimeoutMs,
-      headers: adapter.headers(site, cred),
-      proxyUrl: await proxyForSite(ctx, site),
-    });
+    const outcome = await authenticatedRequest(ctx, site, cred, statusEndpoint);
     const json = parseJsonBody(outcome.body);
     const diag = diagnostic(outcome);
     const today = dayKey(ctx.now());

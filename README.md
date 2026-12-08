@@ -48,7 +48,7 @@ $bun = Join-Path $bun 'magpie-bun.exe'
 ```
 
 测试只访问本机随机端口 Mock 上游与 Mock 远端，**不访问任何真实公益站**；
-DPAPI 使用真实 PowerShell 往返。当前结果：**201 pass / 0 fail**（19 个文件）。
+DPAPI 使用真实 PowerShell 往返。当前结果：**343 pass / 0 fail**（34 个文件）。
 
 ### 构建发布入口
 
@@ -89,23 +89,27 @@ magpie plugin rm magpie-welfare-hub
 1. **识别站点**：在新增页粘贴网址，后端读取公开 `/api/status`，自动判断
    `new-api` / `one-api` / `veloera` / `sub2api`、协议、`quotaPerUsd`、
    登录方式和推荐签到模式；`/api/status` 返回 404 时再补一次只读
-   `/setup/status`，识别 `xingchiapi`。识别只发无凭据 GET。
+   `/setup/status`，识别 `xingchiapi`。已验证的精确主机名
+   `us-3.nianhuaapi.com`、`chuan.sylu.cc`、`alilexiwalker.dpdns.org` 和
+   `go.toter.me` 也会选用专用适配器。识别只发无凭据 GET。
 2. **登录或粘贴 cURL**：可用系统 Edge/Chrome 的独立 Profile 打开**普通登录
    窗口**（不带任何调试端口，能正常通过 Cloudflare 人机验证）。完成登录后
    **关闭该窗口**，再点读取——服务从 Profile 的 Cookie 库解密 Cookie。
-   登录会话 Cookie（无过期时间）不会落盘，遇到此类站点请改用下面的 cURL
-   粘贴。**不会启动带自动化标记的浏览器，也不会读取日常浏览器 Profile。**
+   登录会话 Cookie（无过期时间）不会从这个独立 Profile 离线读取，请改用 cURL
+   粘贴或伴侣扩展采集。**不会启动带自动化标记的浏览器，也不会读取日常浏览器 Profile。**
    以 `Authorization: Bearer` JWT 鉴权的站点（目前是 `xingchiapi`）登录态存在
    `localStorage`，Cookie 读取不到，页面会直接提示粘贴 cURL。这类站点还会
    多出一个「自动刷新」输入框：把站点 `localStorage` 里的 `refresh_token`
-   粘进去（或在 cURL 里带上 `/auth/refresh` 的 body），插件就会在令牌到期前
-   自动换新，24h 令牌不再需要每天重新登录。
+   粘进去（或在 cURL 里带上 `/auth/refresh` 的 body），令牌到期前会尝试续期；
+   `new-api-session` 则使用站点 Cookie 续期。两种续期都要求上游仍接受已保存的凭据，
+   不是保存用户名密码自动登录。若上游已撤销或拒绝 refresh，需要重新登录并采集。
 3. **显式选择部署目标**：`local_only` / `remote_only` / `both`。`both` 需二次
    确认多 IP 封号风险；没有 API Key 的站点不会出现在远端同步候选里。
 4. **先 dryRun**：`manual_link` 建站后执行一次当日 dryRun（只读适配器的 self
    接口：new-api 为 `/api/user/self`，xingchiapi 为 `/api/v1/auth/me`），成功后
-   才能在页面里切到 `http_auto`。Bearer 站点建议同时保存 `refresh_token`，
-   否则 24h 令牌过期后需要重新粘贴 cURL。
+   才能在页面里切到 `http_auto`。`xingchiapi` Bearer 站点应同时保存有效的
+   `refresh_token`；`new-api-session` 保存站点 Cookie。续期响应轮换的 Cookie 会
+   写回加密 vault。上游拒绝续期时，需要重新采集登录凭据。
 5. **签到**：
    - `http_auto`：调用 `${origin}${checkinPath}`；
    - `browser_assist`：打开签到页，用户完成后点“确认”，服务只读适配器的签到
@@ -164,6 +168,9 @@ v3.6.1 仅改 `extension/{background,popup}.{js,html,css}`（「测试连接」�
 | `none` | — | — | — |
 
 `ok` 与 `manual` 都计入连续天数。日期固定 UTC+8。同日重复签到/打卡幂等。
+计划任务与 Service 启动补签只处理 `http_auto` 站点；`manual_link`、
+`browser_assist` 与 `none` 不会自动请求签到接口。页面自身 24 小时 Service 会话
+token 与公益站登录凭据互不相关，前者只保持本地界面可用，不会延长上游登录。
 
 ## 安全设计
 
